@@ -1,0 +1,145 @@
+# IssueQ 近期实施计划（TODO）
+
+> 架构与接口约定见 `DESIGN.md`。
+> 策略：优先以 **Core + Supervisor Daemon + CLI (`--json`) + Skills** 跑通最小闭环，严格保持交互层薄封装，为后续 MCP / dsh-plugin 留出平滑扩展面。
+
+---
+
+## Milestone 0（Phase 0）：基础设施与最小执行闭环
+
+**阶段目标**：跑通 `issueq init` → 创建任务 → 后台 Supervisor 在独立 Worktree 中拉起 Coding/QA Worker → 客户端退出不丢状态 → 重新查询状态与事件日志。
+
+### 0.1 Monorepo 与工程基建
+- [ ] 初始化 pnpm workspace（`package.json`、`pnpm-workspace.yaml`、`tsconfig.base.json`）
+- [ ] 建立包骨架：`packages/protocol`、`packages/core`、`packages/git`、`packages/runtime`、`packages/cli`
+- [ ] 配置 Vitest 测试基建（支持创建临时 Git 仓库作为集成测试夹具）与基础 lint/typecheck 脚本
+- [ ] 更新 `.gitignore`（忽略 `.issueq/`、`dist/`、`node_modules/` 等）
+
+### 0.2 统一契约层（`packages/protocol`）
+- [ ] 定义基础枚举：TaskStatus、AgentRunStatus、QARunStatus、AgentRole、DependencyStage、ReadPolicy
+- [ ] 定义统一响应信封（`OkResponse` / `ErrResponse`）、统一错误码（`ErrorCode`）与 CLI 退出码映射
+- [ ] 使用 Zod 定义 Phase 0 核心命令的 Input / Output Schema：
+  - `workflow.init`、`daemon.status`
+  - `task.create`、`task.list`、`task.get`、`task.update`
+  - `run.spawn`、`run.status`、`run.cancel`
+  - `qa.submit`、`event.read`
+- [ ] 定义首批 Event Schema（`TASK_CREATED`、`TASK_STATE_CHANGED`、`RUN_CREATED`、`RUN_STARTED`、`RUN_COMPLETED`、`RUN_FAILED`、`QA_SCHEDULED`、`QA_PASSED`、`QA_FAILED`）
+- [ ] 定义本地 JSON-RPC 2.0 协议类型（Client ↔ Supervisor）
+
+### 0.3 存储、事件日志与状态机（`packages/core`）
+- [ ] 实现 SQLite 连接管理（WAL 模式、外键开启）与顺序化 SQL Migration 执行器
+- [ ] 创建 Phase 0 表结构：`events`、`tasks`、`task_dependencies`、`agent_runs`、`qa_runs`、`event_cursors`
+- [ ] 实现 `EventStore`：支持原子事务写入事件 + 幂等键去重 + 按 `seq` 游标增量读取
+- [ ] 实现三套状态机守卫（合法状态迁移表 + 非法迁移抛出 `INVALID_STATE_TRANSITION`）：
+  - `TaskStateMachine`（支持 Phase 0/1 快捷路径 `READY -> ACTION_READY -> EXECUTING`）
+  - `AgentRunStateMachine`
+  - `QARunStateMachine`
+- [ ] 实现 `IssueQService` 核心用例层（纯方法调用，不耦合 CLI 或 Socket）
+- [ ] 编写状态机与 EventStore 单元测试
+
+### 0.4 Git Worktree 管理（`packages/git`）
+- [ ] 封装基础 Git 操作（基于 `execFile("git", ...)`，避免 shell 注入）：仓库根检测、当前 HEAD Commit、分支检查
+- [ ] 实现 `WorktreeManager`：在 `.issueq/worktrees/<taskId>-<runId>` 创建/列举/清理独立 Worktree（含 detached/branch 模式）
+- [ ] 实现 Commit 捕获工具（读取 Worktree 变更状态、Diff 摘要与新生成 Commit SHA）
+- [ ] 编写临时 Git 仓库集成测试
+
+### 0.5 Supervisor Daemon 与 Agent Adapters（`packages/runtime`）
+- [ ] 实现 `AgentAdapter` 接口与 `AdapterRegistry`
+- [ ] 实现首批 3 个 Adapter：
+  - `MockAdapter`（可编程延迟/成功/失败/模拟提交，专供测试）
+  - `ShellAdapter`（执行确定性测试/检查脚本）
+  - `CliAgentAdapter`（通过配置化命令模板启动本机 Coding Agent CLI，日志落盘 `.issueq/logs/`）
+- [ ] 实现 `SupervisorDaemon`：
+  - 单例锁 + `.issueq/supervisor.pid` + Unix Domain Socket JSON-RPC Server
+  - Worker 子进程启动、心跳与租约（Lease）管理、超时终止、取消（`SIGTERM` -> `SIGKILL`）
+  - 启动时崩溃恢复：扫描未终结 `RUNNING` 的 Run，检测 PID 存活并处理孤儿任务
+- [ ] 实现 `DaemonClient`（含可选 `autoStart` 拉起后台 Daemon 逻辑）
+
+### 0.6 CLI 与初版 Skills（`packages/cli` + `skills/`）
+- [ ] 搭建 `issueq` CLI 入口，统一支持 `--json`（非 TTY 默认 JSON）与规范退出码
+- [ ] 实现 Phase 0 命令：
+  - `issueq init`
+  - `issueq daemon start | stop | status`
+  - `issueq task create | list | get | update`
+  - `issueq run spawn | status | wait | cancel`
+  - `issueq qa submit`
+  - `issueq event read [--cursor <name>] [--since <seq>]`
+- [ ] 编写第一版基础 Skills：
+  - `skills/issueq-planner/SKILL.md`（使用 `issueq task create` 录入结构化任务）
+  - `skills/issueq-worker/SKILL.md`（在隔离 Worktree 内工作与产出规范）
+  - `skills/issueq-review/SKILL.md`（独立 QA Worker 评审与结论输出规范）
+
+### 0.7 Milestone 0 验收标准（DoD）
+- [ ] 端到端集成测试通过：初始化仓库 → `task create` → `run spawn` 启动后台 Worker → CLI 立即返回 `runId` → 模拟客户端断开 → 后台 Worker 在独立 Worktree 完成执行并写事件 → 重新执行 `issueq task get --json` / `issueq event read --json` 可查到完整状态与日志
+- [ ] 崩溃恢复测试通过：强制 kill Supervisor 后重启，未完成的 Run 被正确识别并标记状态，无数据损坏
+
+---
+
+## Milestone 1（Phase 1）：乱序任务调度器（Out-of-Order Scheduling）
+
+**阶段目标**：引入 Task DAG、Resource Scoreboard 与自动调度循环，多个任务根据依赖与并发配额动态乱序发射，互不阻塞。
+
+- [ ] **Task DAG 与环检测**
+  - 实现 `task_dep_add` / `task_dep_remove` 与循环依赖检测（拒绝建环）
+  - 支持 `issueq task dep add <taskId> --on <depId> --stage action`
+  - 实现 `DependencyChecker`：计算任意任务的 `action` 依赖是否全部满足
+- [ ] **Resource Scoreboard 与并发控制**
+  - 在 `.issueq/config.json` 支持按角色配置并发上限（如 `coding`, `qa`, `repair`）与最大 Worktree 数
+  - 实现 `ResourceScoreboard`：实时追踪已占用槽位与背压（Backpressure）状态
+- [ ] **Priority Calculator 与 Issue Queue**
+  - 实现确定性优先级计算（下游扇出权重 + 显式优先级 + 等待时长防饥饿）
+  - 在 Supervisor 内接入事件驱动 + 周期 Tick 的 `SchedulerLoop`，自动将就绪任务从 `Issue Queue` 发射给空闲 Worker
+- [ ] **Completion Buffer 基础版**
+  - 记录乱序完成的 `taskId / runId / baseCommit / outputCommit / qaStatus / completedAt`
+  - 提供 `issueq status`（总览调度队列、活跃 Worker、完成缓冲）
+- [ ] **验收标准（DoD）**
+  - 构造 `A -> C`、`B -> E`、`C -> E`、`D` 的 5 任务测试图（A 慢、B/D 快）：验证 A/B/D 并发发射，B/D 乱序先于 A 完成，A 完成后自动触发 C，B+C 完成后自动触发 E
+
+---
+
+## Milestone 2（Phase 2）：Preparation / Action 两阶段与 RCU Snapshot
+
+**阶段目标**：允许下游任务在依赖未满足时提前做认知准备（Read / Analyze / Plan / Draft），并基于不可变 Snapshot 与 Read Set 在执行前做版本验证。
+
+- [ ] **Snapshot 管理器**
+  - 新增 SQLite 表 `snapshots`、`artifacts`、`read_sets`
+  - 实现 `snapshot_create` / `snapshot_get` 与引用计数（`ref_count`）管理；Writer 发布新 Snapshot 不阻塞旧 Reader
+- [ ] **两阶段状态流转与调度支持**
+  - 启用 `PREPARING -> PREPARED -> WAITING_DEPENDENCY -> VALIDATING -> ACTION_READY / REPREPARING`
+  - Scheduler 支持在 `action` 依赖未满足、但 `prep` 依赖已满足且在 Speculative Budget 内时，提前发射 `prep` Worker
+- [ ] **Read Set 与基础版本验证**
+  - 定义 `PreparedManifest` Schema（包含 `artifacts[]`、`read_set[]`、`deferred_resources[]`、`assumptions[]`）
+  - 新增 CLI 命令：`issueq task prepare`、`issueq task validate`、`issueq artifact register | list`
+  - 实现基础版本验证器：对比 `base_snapshot` 与最新 Snapshot 的文件哈希（支持 `eager` 与 `deferred` 策略）
+- [ ] **Preparation Skill**
+  - 编写 `skills/issueq-preparation/SKILL.md`，规范 Agent 如何只读分析、声明 Read Set、标记 Deferred 资源与未验证假设
+- [ ] **验收标准（DoD）**
+  - 模拟 `Task A -> Task B`：在 A 运行期间 B 自动完成 Preparation 并保存 Artifact 与 Read Set；A 完成后触发 B 的 Validation：
+    - 场景 1（A 未改动 B 的 Read Set）：B 直接复用 Preparation 结果进入 `ACTION_READY`
+    - 场景 2（A 改动了 B 的关键资源）：B 进入 `REPREPARING` 刷新后再执行
+
+---
+
+## Milestone 3（后续阶段规划概要）
+
+待 Milestone 0~2 跑稳后，按以下顺序推进并细化 TODO：
+
+- [ ] **Phase 3 — Artifact DAG 与选择性失效（Selective Invalidation）**
+  - 产物级依赖图，结合 Git Diff / AST 符号依赖，只重算受影响的单个认知产物
+- [ ] **Phase 4 — QA 与 Repair 自动闭环**
+  - `QA_FAILED` 自动调度 `Repair Worker`（带最大重试次数、独立 Worktree、旧 QA 自动置 `STALE`、修复后自动 Re-QA）
+  - 完善 `skills/issueq-repair/SKILL.md`
+- [ ] **Phase 5 — Integration Queue 与安全交付**
+  - 依赖顺序退休、临时 Merge Candidate 生成、冲突检测、集成后 CI、`issueq integration request / approve`、人工审批边界
+  - 完善 `skills/issueq-integrate/SKILL.md`
+- [ ] **Phase 6 — 推测执行优化与对照实验**
+  - Preparation Budget 动态调配、返工期望成本模型、过时推测任务取消与 Worktree GC
+  - 在 `benchmarks/` 跑通 Baseline / Speculative Eager / Selective / Deferred 四组对照指标测量
+
+---
+
+## 生态封装（按需启动，不阻塞 Core 演进）
+
+- [ ] **Harness Hooks 模板**：提供事件游标注入脚本示例（在 Coding Agent 空闲或工具调用后提示 `QA_FAILED` / `WAITING_APPROVAL`）
+- [ ] **`packages/mcp`（MCP Server 薄适配层）**：直接复用 `packages/protocol` 的 Zod Schema 与 `DaemonClient` 注册 MCP Tools 与事件通知
+- [ ] **`packages/dsh-plugin`**：复用同一套 `DaemonClient` 与 Schema 接入插件宿主
