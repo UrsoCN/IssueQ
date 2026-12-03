@@ -10,61 +10,61 @@
 **阶段目标**：跑通 `issueq init` → 创建任务 → 后台 Supervisor 在独立 Worktree 中拉起 Coding/QA Worker → 客户端退出不丢状态 → 重新查询状态与事件日志。
 
 ### 0.1 Monorepo 与工程基建
-- [ ] 初始化 pnpm workspace（`package.json`、`pnpm-workspace.yaml`、`tsconfig.base.json`）
-- [ ] 建立包骨架：`packages/protocol`、`packages/core`、`packages/git`、`packages/runtime`、`packages/cli`
-- [ ] 配置 Vitest 测试基建（支持创建临时 Git 仓库作为集成测试夹具）与基础 lint/typecheck 脚本
-- [ ] 更新 `.gitignore`（忽略 `.issueq/`、`dist/`、`node_modules/` 等）
+- [x] 初始化 pnpm workspace（`package.json`、`pnpm-workspace.yaml`、`tsconfig.base.json`）
+- [x] 建立包骨架：`packages/protocol`、`packages/core`、`packages/git`、`packages/runtime`、`packages/cli`
+- [x] 配置 Vitest 测试基建（支持创建临时 Git 仓库作为集成测试夹具）与基础 lint/typecheck 脚本
+- [x] 更新 `.gitignore`（忽略 `.issueq/`、`dist/`、`node_modules/` 等）
 
 ### 0.2 统一契约层（`packages/protocol`）
-- [ ] 定义基础枚举：TaskStatus、AgentRunStatus、QARunStatus、AgentRole、DependencyStage、ReadPolicy
-- [ ] 定义统一响应信封（`OkResponse` / `ErrResponse`）、统一错误码（`ErrorCode`）与 CLI 退出码映射
-- [ ] 使用 Zod 定义 Phase 0 核心命令的 Input / Output Schema：
+- [x] 定义基础枚举：TaskStatus、AgentRunStatus、QARunStatus、AgentRole、DependencyStage、ReadPolicy
+- [x] 定义统一响应信封（`OkResponse` / `ErrResponse`）、统一错误码（`ErrorCode`）与 CLI 退出码映射
+- [x] 使用 Zod 定义 Phase 0 核心命令的 Input / Output Schema：
   - `workflow.init`、`daemon.status`
   - `task.create`、`task.list`、`task.get`、`task.update`
   - `run.spawn`、`run.status`、`run.cancel`
   - `qa.submit`、`event.read`
-- [ ] 定义首批 Event Schema（`TASK_CREATED`、`TASK_STATE_CHANGED`、`RUN_CREATED`、`RUN_STARTED`、`RUN_COMPLETED`、`RUN_FAILED`、`QA_SCHEDULED`、`QA_PASSED`、`QA_FAILED`）
-- [ ] 定义本地 JSON-RPC 2.0 协议类型（Client ↔ Supervisor）
+- [x] 定义首批 Event Schema（`TASK_CREATED`、`TASK_STATE_CHANGED`、`RUN_CREATED`、`RUN_STARTED`、`RUN_COMPLETED`、`RUN_FAILED`、`QA_SCHEDULED`、`QA_PASSED`、`QA_FAILED`）
+- [x] 定义本地 JSON-RPC 2.0 协议类型（Client ↔ Supervisor）
 
 ### 0.3 存储、事件日志与状态机（`packages/core`）
-- [ ] 实现 SQLite 连接管理（WAL 模式、外键开启）与顺序化 SQL Migration 执行器
-- [ ] 创建 Phase 0 表结构：`events`、`tasks`、`task_dependencies`、`agent_runs`、`qa_runs`、`event_cursors`
-- [ ] 实现 `EventStore`：支持原子事务写入事件 + 幂等键去重 + 按 `seq` 游标增量读取
-- [ ] 实现三套状态机守卫（合法状态迁移表 + 非法迁移抛出 `INVALID_STATE_TRANSITION`）：
+- [x] 实现 SQLite 连接管理（WAL 模式、外键开启）与顺序化 SQL Migration 执行器
+- [x] 创建 Phase 0 表结构：`events`、`tasks`、`task_dependencies`、`agent_runs`、`qa_runs`、`event_cursors`
+- [x] 实现 `EventStore`：支持原子事务写入事件 + 幂等键去重 + 按 `seq` 游标增量读取
+- [x] 实现三套状态机守卫（合法状态迁移表 + 非法迁移抛出 `INVALID_STATE_TRANSITION`）：
   - `TaskStateMachine`（支持 Phase 0/1 快捷路径 `READY -> ACTION_READY -> EXECUTING`）
   - `AgentRunStateMachine`
   - `QARunStateMachine`
-- [ ] 实现 `IssueQService` 核心用例层（纯方法调用，不耦合 CLI 或 Socket）
-- [ ] 编写状态机与 EventStore 单元测试
+- [x] 实现 `IssueQService` 核心用例层（纯方法调用，不耦合 CLI 或 Socket）
+- [x] 编写状态机与 EventStore 单元测试
 
 ### 0.4 Git Worktree 管理（`packages/git`）
-- [ ] 封装基础 Git 操作（基于 `execFile("git", ...)`，避免 shell 注入）：仓库根检测、当前 HEAD Commit、分支检查
-- [ ] 实现 `WorktreeManager`：在 `.issueq/worktrees/<taskId>-<runId>` 创建/列举/清理独立 Worktree（含 detached/branch 模式）
+- [x] 封装基础 Git 操作（基于 `execFile("git", ...)`，避免 shell 注入）：仓库根检测、当前 HEAD Commit、分支检查
+- [x] 实现 `WorktreeManager`：在 `.issueq/worktrees/<taskId>-<runId>` 创建/列举/清理独立 Worktree（含 detached/branch 模式）
 - [ ] 实现 Commit 捕获工具（读取 Worktree 变更状态、Diff 摘要与新生成 Commit SHA）
-- [ ] 编写临时 Git 仓库集成测试
+- [x] 编写临时 Git 仓库集成测试
 
 ### 0.5 Supervisor Daemon 与 Agent Adapters（`packages/runtime`）
-- [ ] 实现 `AgentAdapter` 接口与 `AdapterRegistry`
+- [x] 实现 `AgentAdapter` 接口与 `AdapterRegistry`
 - [ ] 实现首批 3 个 Adapter：
-  - `MockAdapter`（可编程延迟/成功/失败/模拟提交，专供测试）
-  - `ShellAdapter`（执行确定性测试/检查脚本）
-  - `CliAgentAdapter`（通过配置化命令模板启动本机 Coding Agent CLI，日志落盘 `.issueq/logs/`）
+  - [x] `MockAdapter`（可编程延迟/成功/失败/模拟提交，专供测试）
+  - [x] `ShellAdapter`（执行确定性测试/检查脚本）
+  - [ ] `CliAgentAdapter`（通过配置化命令模板启动本机 Coding Agent CLI，日志落盘 `.issueq/logs/`）
 - [ ] 实现 `SupervisorDaemon`：
-  - 单例锁 + `.issueq/supervisor.pid` + Unix Domain Socket JSON-RPC Server
-  - Worker 子进程启动、心跳与租约（Lease）管理、超时终止、取消（`SIGTERM` -> `SIGKILL`）
-  - 启动时崩溃恢复：扫描未终结 `RUNNING` 的 Run，检测 PID 存活并处理孤儿任务
-- [ ] 实现 `DaemonClient`（含可选 `autoStart` 拉起后台 Daemon 逻辑）
+  - [x] `.issueq/supervisor.pid` + Unix Domain Socket JSON-RPC Server（待补单例锁）
+  - [ ] Worker 子进程启动、心跳与租约（Lease）管理、超时终止、取消（`SIGTERM` -> `SIGKILL`）（已实现基础启动/取消，待补心跳租约与强杀兜底）
+  - [x] 启动时崩溃恢复：扫描未终结 `RUNNING` 的 Run 并标记失败（待补 PID 存活检测）
+- [x] 实现 `DaemonClient`（含 CLI 侧 `autoStart` 自动拉起后台 Daemon 逻辑）
 
 ### 0.6 CLI 与初版 Skills（`packages/cli` + `skills/`）
-- [ ] 搭建 `issueq` CLI 入口，统一支持 `--json`（非 TTY 默认 JSON）与规范退出码
+- [x] 搭建 `issueq` CLI 入口，统一支持 `--json`（非 TTY 默认 JSON）与规范退出码
 - [ ] 实现 Phase 0 命令：
-  - `issueq init`
-  - `issueq daemon start | stop | status`
-  - `issueq task create | list | get | update`
-  - `issueq run spawn | status | wait | cancel`
-  - `issueq qa submit`
-  - `issueq event read [--cursor <name>] [--since <seq>]`
-- [ ] 编写第一版基础 Skills：
+  - [x] `issueq init`
+  - [x] `issueq daemon start | stop | status`
+  - [x] `issueq task create | list | get | update`
+  - [x] `issueq run spawn | status | cancel`（待补 `run wait`）
+  - [x] `issueq qa submit`
+  - [x] `issueq event read [--cursor <name>] [--since <seq>]`
+- [x] 编写第一版基础 Skills：
   - `skills/issueq-planner/SKILL.md`（使用 `issueq task create` 录入结构化任务）
   - `skills/issueq-worker/SKILL.md`（在隔离 Worktree 内工作与产出规范）
   - `skills/issueq-review/SKILL.md`（独立 QA Worker 评审与结论输出规范）

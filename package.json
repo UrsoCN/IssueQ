@@ -1,0 +1,24 @@
+{
+  "name": "issueq-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Asynchronous out-of-order multi-agent execution engine for Coding Agents",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "tsc -b packages/protocol packages/core packages/git packages/runtime packages/cli",
+    "typecheck": "tsc -b --noEmit packages/protocol packages/core packages/git packages/runtime packages/cli",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "clean": "tsc -b --clean packages/protocol packages/core packages/git packages/runtime packages/cli",
+    "issueq": "node packages/cli/dist/bin.js"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  }
+}

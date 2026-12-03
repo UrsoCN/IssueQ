@@ -1,0 +1,630 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import {
+  EventReadInputSchema,
+  IssueQError,
+  TaskCreateInputSchema,
+  TaskListInputSchema,
+  TaskUpdateInputSchema,
+  type AgentRole,
+  type AgentRunRecord,
+  type AgentRunStatus,
+  type EventReadInput,
+  type EventReadOutput,
+  type QARunRecord,
+  type QARunStatus,
+  type TaskCreateInput,
+  type TaskListInput,
+  type TaskRecord,
+  type TaskStatus,
+  type TaskUpdateInput,
+} from "@issueq/protocol";
+import { openDatabase, type IssueQDatabase } from "./db.js";
+import { EventStore } from "./event-store.js";
+import { resolveIssueQPaths, type IssueQPaths } from "./paths.js";
+import {
+  assertAgentRunTransition,
+  assertQARunTransition,
+  assertTaskTransition,
+} from "./state-machine.js";
+
+interface TaskRow {
+  id: string;
+  title: string;
+  description: string;
+  status: TaskStatus;
+  priority: number;
+  speculative_allowed: number;
+  acceptance_criteria_json: string;
+  assigned_worktree: string | null;
+  head_commit: string | null;
+  retry_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface AgentRunRow {
+  id: string;
+  task_id: string;
+  role: AgentRole;
+  adapter: string;
+  status: AgentRunStatus;
+  worktree_path: string | null;
+  base_commit: string | null;
+  output_commit: string | null;
+  pid: number | null;
+  exit_code: number | null;
+  log_path: string | null;
+  summary: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface QARunRow {
+  id: string;
+  task_id: string;
+  agent_run_id: string | null;
+  target_commit: string;
+  phase: "task_qa" | "integration_qa";
+  status: QARunStatus;
+  summary: string | null;
+  report_path: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function rowToTask(row: TaskRow): TaskRecord {
+  return {
+    id: row.id,
+    title: row.title,
+    description: row.description,
+    status: row.status,
+    priority: row.priority,
+    speculativeAllowed: row.speculative_allowed === 1,
+    acceptanceCriteria: JSON.parse(row.acceptance_criteria_json) as string[],
+    assignedWorktree: row.assigned_worktree,
+    headCommit: row.head_commit,
+    retryCount: row.retry_count,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToAgentRun(row: AgentRunRow): AgentRunRecord {
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    role: row.role,
+    adapter: row.adapter,
+    status: row.status,
+    worktreePath: row.worktree_path,
+    baseCommit: row.base_commit,
+    outputCommit: row.output_commit,
+    pid: row.pid,
+    exitCode: row.exit_code,
+    logPath: row.log_path,
+    summary: row.summary,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToQARun(row: QARunRow): QARunRecord {
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    agentRunId: row.agent_run_id,
+    targetCommit: row.target_commit,
+    phase: row.phase,
+    status: row.status,
+    summary: row.summary,
+    reportPath: row.report_path,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}-${crypto.randomBytes(4).toString("hex")}`;
+}
+
+export interface IssueQConfig {
+  version: number;
+  concurrency: {
+    coding: number;
+    prep: number;
+    qa: number;
+    repair: number;
+  };
+  defaultAdapter: string;
+}
+
+export const DEFAULT_CONFIG: IssueQConfig = {
+  version: 1,
+  concurrency: {
+    coding: 4,
+    prep: 3,
+    qa: 3,
+    repair: 2,
+  },
+  defaultAdapter: "mock",
+};
+
+export class IssueQService {
+  readonly paths: IssueQPaths;
+  readonly db: IssueQDatabase;
+  readonly events: EventStore;
+
+  private constructor(paths: IssueQPaths, db: IssueQDatabase) {
+    this.paths = paths;
+    this.db = db;
+    this.events = new EventStore(db);
+  }
+
+  static initWorkspace(
+    repoRoot: string,
+    options: { headCommit?: string | null; force?: boolean } = {},
+  ): { service: IssueQService; alreadyInitialized: boolean } {
+    const paths = resolveIssueQPaths(repoRoot);
+    const alreadyInitialized = fs.existsSync(paths.dbPath);
+
+    fs.mkdirSync(paths.stateDir, { recursive: true });
+    fs.mkdirSync(paths.worktreesDir, { recursive: true });
+    fs.mkdirSync(paths.artifactsDir, { recursive: true });
+    fs.mkdirSync(paths.logsDir, { recursive: true });
+
+    if (!fs.existsSync(paths.configPath) || options.force) {
+      fs.writeFileSync(
+        paths.configPath,
+        JSON.stringify(DEFAULT_CONFIG, null, 2) + "\n",
+        "utf8",
+      );
+    }
+
+    const db = openDatabase(paths.dbPath);
+    const service = new IssueQService(paths, db);
+
+    if (!alreadyInitialized) {
+      service.events.append({
+        type: "WORKFLOW_INITIALIZED",
+        entityType: "workflow",
+        entityId: "root",
+        payload: {
+          repoRoot: paths.repoRoot,
+          headCommit: options.headCommit ?? null,
+        },
+      });
+    }
+
+    return { service, alreadyInitialized };
+  }
+
+  static open(repoRoot: string, options: { readonly?: boolean } = {}): IssueQService {
+    const paths = resolveIssueQPaths(repoRoot);
+    if (!fs.existsSync(paths.dbPath)) {
+      throw new IssueQError(
+        "NOT_INITIALIZED",
+        `IssueQ workspace is not initialized at ${paths.repoRoot}. Run "issueq init" first.`,
+        { repoRoot: paths.repoRoot },
+      );
+    }
+    const db = openDatabase(paths.dbPath, options);
+    return new IssueQService(paths, db);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  // --- Tasks ---
+
+  createTask(rawInput: TaskCreateInput): TaskRecord {
+    const input = TaskCreateInputSchema.parse(rawInput);
+    const id = input.id ?? makeId("TASK");
+    const now = new Date().toISOString();
+
+    const tx = this.db.transaction(() => {
+      const exists = this.db
+        .prepare("SELECT id FROM tasks WHERE id = ?")
+        .get(id) as { id: string } | undefined;
+      if (exists) {
+        throw new IssueQError("ALREADY_EXISTS", `Task already exists: ${id}`, {
+          taskId: id,
+        });
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO tasks (
+             id, title, description, status, priority, speculative_allowed,
+             acceptance_criteria_json, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.title,
+          input.description,
+          input.initialStatus,
+          input.priority,
+          input.speculativeAllowed ? 1 : 0,
+          JSON.stringify(input.acceptanceCriteria),
+          now,
+          now,
+        );
+
+      this.events.append({
+        type: "TASK_CREATED",
+        entityType: "task",
+        entityId: id,
+        payload: {
+          title: input.title,
+          status: input.initialStatus,
+          priority: input.priority,
+        },
+      });
+
+      return this.getTask(id);
+    });
+
+    return tx();
+  }
+
+  getTask(taskId: string): TaskRecord {
+    const row = this.db
+      .prepare("SELECT * FROM tasks WHERE id = ?")
+      .get(taskId) as TaskRow | undefined;
+    if (!row) {
+      throw new IssueQError("NOT_FOUND", `Task not found: ${taskId}`, {
+        taskId,
+      });
+    }
+    return rowToTask(row);
+  }
+
+  listTasks(rawInput: Partial<TaskListInput> = {}): TaskRecord[] {
+    const input = TaskListInputSchema.parse(rawInput);
+    if (input.status) {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM tasks WHERE status = ? ORDER BY priority DESC, created_at ASC LIMIT ?`,
+        )
+        .all(input.status, input.limit) as TaskRow[];
+      return rows.map(rowToTask);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM tasks ORDER BY priority DESC, created_at ASC LIMIT ?`,
+      )
+      .all(input.limit) as TaskRow[];
+    return rows.map(rowToTask);
+  }
+
+  updateTask(rawInput: TaskUpdateInput): TaskRecord {
+    const input = TaskUpdateInputSchema.parse(rawInput);
+
+    const tx = this.db.transaction(() => {
+      const current = this.getTask(input.taskId);
+      const nextStatus = input.status ?? current.status;
+      if (input.status && input.status !== current.status) {
+        assertTaskTransition(current.status, input.status);
+      }
+
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `UPDATE tasks
+           SET title = ?,
+               description = ?,
+               priority = ?,
+               status = ?,
+               speculative_allowed = ?,
+               acceptance_criteria_json = ?,
+               head_commit = ?,
+               assigned_worktree = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          input.title ?? current.title,
+          input.description ?? current.description,
+          input.priority ?? current.priority,
+          nextStatus,
+          (input.speculativeAllowed ?? current.speculativeAllowed) ? 1 : 0,
+          JSON.stringify(input.acceptanceCriteria ?? current.acceptanceCriteria),
+          input.headCommit !== undefined ? input.headCommit : current.headCommit,
+          input.assignedWorktree !== undefined
+            ? input.assignedWorktree
+            : current.assignedWorktree,
+          now,
+          current.id,
+        );
+
+      if (nextStatus !== current.status) {
+        this.events.append({
+          type: "TASK_STATE_CHANGED",
+          entityType: "task",
+          entityId: current.id,
+          payload: { from: current.status, to: nextStatus },
+        });
+      } else {
+        this.events.append({
+          type: "TASK_UPDATED",
+          entityType: "task",
+          entityId: current.id,
+          payload: { fields: Object.keys(input).filter((k) => k !== "taskId") },
+        });
+      }
+
+      return this.getTask(current.id);
+    });
+
+    return tx();
+  }
+
+  // --- Agent Runs ---
+
+  createRunRecord(params: {
+    taskId: string;
+    role: AgentRole;
+    adapter: string;
+    worktreePath?: string | null;
+    baseCommit?: string | null;
+    logPath?: string | null;
+  }): AgentRunRecord {
+    const tx = this.db.transaction(() => {
+      this.getTask(params.taskId);
+      const id = makeId("RUN");
+      const now = new Date().toISOString();
+
+      this.db
+        .prepare(
+          `INSERT INTO agent_runs (
+             id, task_id, role, adapter, status, worktree_path, base_commit,
+             log_path, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, 'CREATED', ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          params.taskId,
+          params.role,
+          params.adapter,
+          params.worktreePath ?? null,
+          params.baseCommit ?? null,
+          params.logPath ?? null,
+          now,
+          now,
+        );
+
+      this.events.append({
+        type: "RUN_CREATED",
+        entityType: "agent_run",
+        entityId: id,
+        payload: {
+          taskId: params.taskId,
+          role: params.role,
+          adapter: params.adapter,
+        },
+      });
+
+      return this.getRun(id);
+    });
+
+    return tx();
+  }
+
+  getRun(runId: string): AgentRunRecord {
+    const row = this.db
+      .prepare("SELECT * FROM agent_runs WHERE id = ?")
+      .get(runId) as AgentRunRow | undefined;
+    if (!row) {
+      throw new IssueQError("NOT_FOUND", `Agent run not found: ${runId}`, {
+        runId,
+      });
+    }
+    return rowToAgentRun(row);
+  }
+
+  listActiveRuns(): AgentRunRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM agent_runs WHERE status IN ('CREATED', 'STARTING', 'RUNNING') ORDER BY created_at ASC`,
+      )
+      .all() as AgentRunRow[];
+    return rows.map(rowToAgentRun);
+  }
+
+  transitionRun(
+    runId: string,
+    to: AgentRunStatus,
+    patch: {
+      pid?: number | null;
+      exitCode?: number | null;
+      outputCommit?: string | null;
+      summary?: string | null;
+      worktreePath?: string | null;
+      logPath?: string | null;
+    } = {},
+  ): AgentRunRecord {
+    const tx = this.db.transaction(() => {
+      const current = this.getRun(runId);
+      assertAgentRunTransition(current.status, to);
+      const now = new Date().toISOString();
+
+      this.db
+        .prepare(
+          `UPDATE agent_runs
+           SET status = ?,
+               pid = ?,
+               exit_code = ?,
+               output_commit = ?,
+               summary = ?,
+               worktree_path = ?,
+               log_path = ?,
+               heartbeat_at = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          to,
+          patch.pid !== undefined ? patch.pid : current.pid,
+          patch.exitCode !== undefined ? patch.exitCode : current.exitCode,
+          patch.outputCommit !== undefined
+            ? patch.outputCommit
+            : current.outputCommit,
+          patch.summary !== undefined ? patch.summary : current.summary,
+          patch.worktreePath !== undefined
+            ? patch.worktreePath
+            : current.worktreePath,
+          patch.logPath !== undefined ? patch.logPath : current.logPath,
+          now,
+          now,
+          runId,
+        );
+
+      const eventTypeMap: Partial<Record<AgentRunStatus, "RUN_STARTED" | "RUN_COMPLETED" | "RUN_FAILED" | "RUN_CANCELLED" | "RUN_TIMEOUT">> = {
+        RUNNING: "RUN_STARTED",
+        COMPLETED: "RUN_COMPLETED",
+        FAILED: "RUN_FAILED",
+        CANCELLED: "RUN_CANCELLED",
+        TIMEOUT: "RUN_TIMEOUT",
+      };
+      const eventType = eventTypeMap[to];
+      if (eventType) {
+        this.events.append({
+          type: eventType,
+          entityType: "agent_run",
+          entityId: runId,
+          payload: {
+            taskId: current.taskId,
+            from: current.status,
+            to,
+            ...(patch.exitCode !== undefined ? { exitCode: patch.exitCode } : {}),
+            ...(patch.summary ? { summary: patch.summary } : {}),
+          },
+        });
+      }
+
+      return this.getRun(runId);
+    });
+
+    return tx();
+  }
+
+  // --- QA Runs ---
+
+  createQARun(params: {
+    taskId: string;
+    targetCommit: string;
+    agentRunId?: string | null;
+    phase?: "task_qa" | "integration_qa";
+  }): QARunRecord {
+    const tx = this.db.transaction(() => {
+      this.getTask(params.taskId);
+      const id = makeId("QA");
+      const now = new Date().toISOString();
+      const phase = params.phase ?? "task_qa";
+
+      this.db
+        .prepare(
+          `INSERT INTO qa_runs (
+             id, task_id, agent_run_id, target_commit, phase, status, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, 'QUEUED', ?, ?)`,
+        )
+        .run(
+          id,
+          params.taskId,
+          params.agentRunId ?? null,
+          params.targetCommit,
+          phase,
+          now,
+          now,
+        );
+
+      this.events.append({
+        type: "QA_SCHEDULED",
+        entityType: "qa_run",
+        entityId: id,
+        payload: {
+          taskId: params.taskId,
+          targetCommit: params.targetCommit,
+          phase,
+        },
+      });
+
+      return this.getQARun(id);
+    });
+
+    return tx();
+  }
+
+  getQARun(qaRunId: string): QARunRecord {
+    const row = this.db
+      .prepare("SELECT * FROM qa_runs WHERE id = ?")
+      .get(qaRunId) as QARunRow | undefined;
+    if (!row) {
+      throw new IssueQError("NOT_FOUND", `QA run not found: ${qaRunId}`, {
+        qaRunId,
+      });
+    }
+    return rowToQARun(row);
+  }
+
+  transitionQARun(
+    qaRunId: string,
+    to: QARunStatus,
+    patch: { summary?: string | null; reportPath?: string | null } = {},
+  ): QARunRecord {
+    const tx = this.db.transaction(() => {
+      const current = this.getQARun(qaRunId);
+      assertQARunTransition(current.status, to);
+      const now = new Date().toISOString();
+
+      this.db
+        .prepare(
+          `UPDATE qa_runs
+           SET status = ?, summary = ?, report_path = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          to,
+          patch.summary !== undefined ? patch.summary : current.summary,
+          patch.reportPath !== undefined
+            ? patch.reportPath
+            : current.reportPath,
+          now,
+          qaRunId,
+        );
+
+      const eventMap: Partial<Record<QARunStatus, "QA_STARTED" | "QA_PASSED" | "QA_FAILED" | "QA_STALE">> = {
+        RUNNING: "QA_STARTED",
+        PASSED: "QA_PASSED",
+        FAILED: "QA_FAILED",
+        STALE: "QA_STALE",
+      };
+      const eventType = eventMap[to];
+      if (eventType) {
+        this.events.append({
+          type: eventType,
+          entityType: "qa_run",
+          entityId: qaRunId,
+          payload: {
+            taskId: current.taskId,
+            targetCommit: current.targetCommit,
+            ...(patch.summary ? { summary: patch.summary } : {}),
+          },
+        });
+      }
+
+      return this.getQARun(qaRunId);
+    });
+
+    return tx();
+  }
+
+  // --- Events ---
+
+  readEvents(rawInput: Partial<EventReadInput> = {}): EventReadOutput {
+    const input = EventReadInputSchema.parse(rawInput);
+    return this.events.readSince(input);
+  }
+}

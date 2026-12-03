@@ -1,0 +1,99 @@
+import crypto from "node:crypto";
+import net from "node:net";
+import {
+  IssueQError,
+  JsonRpcResponseSchema,
+  type JsonRpcRequest,
+} from "@issueq/protocol";
+
+export class DaemonClient {
+  constructor(private readonly socketPath: string) {}
+
+  async call<TResult = unknown>(
+    method: string,
+    params?: unknown,
+    timeoutMs = 10_000,
+  ): Promise<TResult> {
+    const id = crypto.randomBytes(6).toString("hex");
+    const request: JsonRpcRequest = {
+      jsonrpc: "2.0",
+      id,
+      method,
+      ...(params !== undefined ? { params } : {}),
+    };
+
+    return new Promise<TResult>((resolve, reject) => {
+      const socket = net.createConnection({ path: this.socketPath });
+      let buffer = "";
+      let finished = false;
+
+      const timer = setTimeout(() => {
+        if (finished) return;
+        finished = true;
+        socket.destroy();
+        reject(
+          new IssueQError(
+            "DAEMON_UNAVAILABLE",
+            `Timed out waiting for daemon response on ${this.socketPath}`,
+          ),
+        );
+      }, timeoutMs);
+
+      const finish = (err: Error | null, value?: TResult) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        socket.end();
+        if (err) reject(err);
+        else resolve(value as TResult);
+      };
+
+      socket.on("connect", () => {
+        socket.write(JSON.stringify(request) + "\n");
+      });
+
+      socket.on("data", (chunk) => {
+        buffer += chunk.toString("utf8");
+        const idx = buffer.indexOf("\n");
+        if (idx === -1) return;
+        const line = buffer.slice(0, idx).trim();
+        try {
+          const parsed = JsonRpcResponseSchema.parse(JSON.parse(line));
+          if (parsed.error) {
+            const code = parsed.error.data?.code ?? "INTERNAL_ERROR";
+            finish(
+              new IssueQError(code, parsed.error.message, parsed.error.data?.details),
+            );
+          } else {
+            finish(null, parsed.result as TResult);
+          }
+        } catch (err) {
+          finish(
+            new IssueQError(
+              "INTERNAL_ERROR",
+              `Malformed daemon response: ${(err as Error).message}`,
+            ),
+          );
+        }
+      });
+
+      socket.on("error", (err) => {
+        finish(
+          new IssueQError(
+            "DAEMON_UNAVAILABLE",
+            `Cannot connect to IssueQ daemon at ${this.socketPath}: ${err.message}`,
+          ),
+        );
+      });
+    });
+  }
+
+  async isReachable(): Promise<boolean> {
+    try {
+      await this.call("daemon.status", undefined, 1500);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}

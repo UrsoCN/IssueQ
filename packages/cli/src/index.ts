@@ -1,0 +1,437 @@
+import { Command } from "commander";
+import { IssueQService, resolveIssueQPaths } from "@issueq/core";
+import { getHeadCommit, isGitRepo } from "@issueq/git";
+import {
+  AgentRoleSchema,
+  TaskStatusSchema,
+  type AgentRunRecord,
+  type DaemonStatusOutput,
+  type EventReadOutput,
+  type TaskRecord,
+  type WorkflowInitOutput,
+} from "@issueq/protocol";
+import { DaemonClient, SupervisorDaemon } from "@issueq/runtime";
+import { detectWorkspaceRoot, ensureDaemonRunning } from "./daemon-launcher.js";
+import { printError, printSuccess, type OutputOptions } from "./output.js";
+
+function collectList(value: string, prev: string[]): string[] {
+  return [...prev, value];
+}
+
+export function createProgram(): Command {
+  const program = new Command();
+  program
+    .name("issueq")
+    .description(
+      "Asynchronous out-of-order multi-agent execution engine for Coding Agents",
+    )
+    .version("0.1.0")
+    .option("--json", "Output structured JSON envelope")
+    .option("--cwd <dir>", "Target workspace directory");
+
+  const getGlobalOpts = () =>
+    program.opts<{ json?: boolean; cwd?: string }>();
+
+  const runAction = <TArgs extends unknown[]>(
+    fn: (...args: TArgs) => Promise<void>,
+  ) => {
+    return async (...args: TArgs) => {
+      const opts: OutputOptions = { json: getGlobalOpts().json };
+      try {
+        await fn(...args);
+      } catch (err) {
+        const exitCode = printError(err, opts);
+        process.exitCode = exitCode;
+      }
+    };
+  };
+
+  // --- issueq init ---
+  program
+    .command("init")
+    .description("Initialize IssueQ workspace (.issueq/) in the current repository")
+    .option("--force", "Overwrite existing config.json", false)
+    .action(
+      runAction(async (cmdOpts: { force: boolean }) => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const headCommit = (await isGitRepo(repoRoot))
+          ? await getHeadCommit(repoRoot)
+          : null;
+        const { service, alreadyInitialized } = IssueQService.initWorkspace(
+          repoRoot,
+          { headCommit, force: cmdOpts.force },
+        );
+        const output: WorkflowInitOutput = {
+          repoRoot: service.paths.repoRoot,
+          stateDir: service.paths.stateDir,
+          dbPath: service.paths.dbPath,
+          headCommit,
+          alreadyInitialized,
+        };
+        service.close();
+        printSuccess(output, globals, (d) =>
+          d.alreadyInitialized
+            ? `IssueQ already initialized at ${d.stateDir}`
+            : `Initialized IssueQ workspace at ${d.stateDir}`,
+        );
+      }),
+    );
+
+  // --- issueq daemon ---
+  const daemon = program
+    .command("daemon")
+    .description("Manage background Supervisor daemon");
+
+  daemon
+    .command("run")
+    .description("Run Supervisor daemon in the foreground")
+    .action(
+      runAction(async () => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const supervisor = new SupervisorDaemon({ repoRoot });
+        await supervisor.start();
+
+        const shutdown = () => {
+          void supervisor.stop().finally(() => process.exit(0));
+        };
+        process.on("SIGINT", shutdown);
+        process.on("SIGTERM", shutdown);
+      }),
+    );
+
+  daemon
+    .command("start")
+    .description("Start Supervisor daemon in the background")
+    .action(
+      runAction(async () => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const client = await ensureDaemonRunning(repoRoot);
+        const status = await client.call<DaemonStatusOutput>("daemon.status");
+        printSuccess(status, globals, (s) =>
+          `Supervisor running (pid=${s.pid}, socket=${s.socketPath})`,
+        );
+      }),
+    );
+
+  daemon
+    .command("status")
+    .description("Check Supervisor daemon status")
+    .action(
+      runAction(async () => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const paths = resolveIssueQPaths(repoRoot);
+        const client = new DaemonClient(paths.socketPath);
+        let status: DaemonStatusOutput;
+        if (await client.isReachable()) {
+          status = await client.call<DaemonStatusOutput>("daemon.status");
+        } else {
+          status = {
+            running: false,
+            pid: null,
+            socketPath: paths.socketPath,
+            startedAt: null,
+            activeRuns: 0,
+          };
+        }
+        printSuccess(status, globals, (s) =>
+          s.running
+            ? `RUNNING (pid=${s.pid}, activeRuns=${s.activeRuns})`
+            : `STOPPED (socket=${s.socketPath})`,
+        );
+      }),
+    );
+
+  daemon
+    .command("stop")
+    .description("Stop running Supervisor daemon")
+    .action(
+      runAction(async () => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const paths = resolveIssueQPaths(repoRoot);
+        const client = new DaemonClient(paths.socketPath);
+        if (!(await client.isReachable())) {
+          printSuccess({ stopped: true, wasRunning: false }, globals, () => "Daemon is not running");
+          return;
+        }
+        await client.call("daemon.stop");
+        printSuccess({ stopped: true, wasRunning: true }, globals, () => "Daemon stop requested");
+      }),
+    );
+
+  // --- issueq task ---
+  const task = program.command("task").description("Manage tasks");
+
+  task
+    .command("create")
+    .description("Create a new task")
+    .requiredOption("-t, --title <title>", "Task title")
+    .option("-d, --description <desc>", "Task description", "")
+    .option("-p, --priority <n>", "Priority 0-100", (v) => Number(v), 50)
+    .option("--id <id>", "Custom task ID")
+    .option("--backlog", "Start task in BACKLOG instead of READY", false)
+    .option("--no-speculative", "Disallow speculative preparation")
+    .option("-c, --criteria <item>", "Acceptance criteria (repeatable)", collectList, [])
+    .action(
+      runAction(
+        async (cmdOpts: {
+          title: string;
+          description: string;
+          priority: number;
+          id?: string;
+          backlog: boolean;
+          speculative: boolean;
+          criteria: string[];
+        }) => {
+          const globals = getGlobalOpts();
+          const repoRoot = await detectWorkspaceRoot(globals.cwd);
+          const service = IssueQService.open(repoRoot);
+          try {
+            const created = service.createTask({
+              id: cmdOpts.id,
+              title: cmdOpts.title,
+              description: cmdOpts.description,
+              priority: cmdOpts.priority,
+              speculativeAllowed: cmdOpts.speculative,
+              acceptanceCriteria: cmdOpts.criteria,
+              initialStatus: cmdOpts.backlog ? "BACKLOG" : "READY",
+            });
+            printSuccess(created, globals, (t) => `${t.id} [${t.status}] ${t.title}`);
+          } finally {
+            service.close();
+          }
+        },
+      ),
+    );
+
+  task
+    .command("list")
+    .description("List tasks")
+    .option("-s, --status <status>", "Filter by task status")
+    .option("-l, --limit <n>", "Max results", (v) => Number(v), 100)
+    .action(
+      runAction(async (cmdOpts: { status?: string; limit: number }) => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const service = IssueQService.open(repoRoot, { readonly: true });
+        try {
+          const tasks = service.listTasks({
+            status: cmdOpts.status
+              ? TaskStatusSchema.parse(cmdOpts.status)
+              : undefined,
+            limit: cmdOpts.limit,
+          });
+          printSuccess(tasks, globals, (list: TaskRecord[]) =>
+            list.length === 0
+              ? "No tasks found."
+              : list
+                  .map((t) => `${t.id}\t${t.status}\tp=${t.priority}\t${t.title}`)
+                  .join("\n"),
+          );
+        } finally {
+          service.close();
+        }
+      }),
+    );
+
+  task
+    .command("get")
+    .argument("<taskId>", "Task ID")
+    .description("Get task details")
+    .action(
+      runAction(async (taskId: string) => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const service = IssueQService.open(repoRoot, { readonly: true });
+        try {
+          const record = service.getTask(taskId);
+          printSuccess(record, globals);
+        } finally {
+          service.close();
+        }
+      }),
+    );
+
+  task
+    .command("update")
+    .argument("<taskId>", "Task ID")
+    .description("Update task fields or transition status")
+    .option("-s, --status <status>", "New task status")
+    .option("-t, --title <title>", "New title")
+    .option("-p, --priority <n>", "New priority", (v) => Number(v))
+    .action(
+      runAction(
+        async (
+          taskId: string,
+          cmdOpts: { status?: string; title?: string; priority?: number },
+        ) => {
+          const globals = getGlobalOpts();
+          const repoRoot = await detectWorkspaceRoot(globals.cwd);
+          const service = IssueQService.open(repoRoot);
+          try {
+            const updated = service.updateTask({
+              taskId,
+              status: cmdOpts.status
+                ? TaskStatusSchema.parse(cmdOpts.status)
+                : undefined,
+              title: cmdOpts.title,
+              priority: cmdOpts.priority,
+            });
+            printSuccess(updated, globals, (t) => `${t.id} [${t.status}] ${t.title}`);
+          } finally {
+            service.close();
+          }
+        },
+      ),
+    );
+
+  // --- issueq run ---
+  const run = program.command("run").description("Manage asynchronous Agent runs");
+
+  run
+    .command("spawn")
+    .description("Spawn an asynchronous worker run via Supervisor daemon")
+    .requiredOption("--task <taskId>", "Task ID")
+    .option("-r, --role <role>", "Agent role", "coding")
+    .option("-a, --adapter <name>", "Adapter name", "mock")
+    .option("-i, --instructions <text>", "Instructions or shell command", "")
+    .option("--no-worktree", "Run directly in repo root instead of isolated worktree")
+    .action(
+      runAction(
+        async (cmdOpts: {
+          task: string;
+          role: string;
+          adapter: string;
+          instructions: string;
+          worktree: boolean;
+        }) => {
+          const globals = getGlobalOpts();
+          const repoRoot = await detectWorkspaceRoot(globals.cwd);
+          const client = await ensureDaemonRunning(repoRoot);
+          const record = await client.call<AgentRunRecord>("run.spawn", {
+            taskId: cmdOpts.task,
+            role: AgentRoleSchema.parse(cmdOpts.role),
+            adapter: cmdOpts.adapter,
+            instructions: cmdOpts.instructions,
+            createWorktree: cmdOpts.worktree,
+          });
+          printSuccess(record, globals, (r) => `${r.id} [${r.status}] task=${r.taskId} adapter=${r.adapter}`);
+        },
+      ),
+    );
+
+  run
+    .command("status")
+    .argument("<runId>", "Run ID")
+    .description("Get status of an Agent run")
+    .action(
+      runAction(async (runId: string) => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const service = IssueQService.open(repoRoot, { readonly: true });
+        try {
+          const record = service.getRun(runId);
+          printSuccess(record, globals, (r) => `${r.id} [${r.status}] task=${r.taskId} ${r.summary ?? ""}`.trim());
+        } finally {
+          service.close();
+        }
+      }),
+    );
+
+  run
+    .command("cancel")
+    .argument("<runId>", "Run ID")
+    .description("Cancel an active Agent run")
+    .action(
+      runAction(async (runId: string) => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const client = await ensureDaemonRunning(repoRoot);
+        const record = await client.call<AgentRunRecord>("run.cancel", { runId });
+        printSuccess(record, globals, (r) => `${r.id} [${r.status}]`);
+      }),
+    );
+
+  // --- issueq qa ---
+  const qa = program.command("qa").description("Manage QA verification runs");
+
+  qa.command("submit")
+    .argument("<taskId>", "Task ID")
+    .description("Submit a task for asynchronous QA")
+    .option("-a, --adapter <name>", "Adapter name", "mock")
+    .option("-i, --instructions <text>", "QA instructions", "")
+    .option("--commit <sha>", "Target commit SHA")
+    .action(
+      runAction(
+        async (
+          taskId: string,
+          cmdOpts: { adapter: string; instructions: string; commit?: string },
+        ) => {
+          const globals = getGlobalOpts();
+          const repoRoot = await detectWorkspaceRoot(globals.cwd);
+          const client = await ensureDaemonRunning(repoRoot);
+          const result = await client.call("qa.submit", {
+            taskId,
+            adapter: cmdOpts.adapter,
+            instructions: cmdOpts.instructions,
+            targetCommit: cmdOpts.commit,
+          });
+          printSuccess(result, globals);
+        },
+      ),
+    );
+
+  // --- issueq event ---
+  const event = program.command("event").description("Read append-only event log");
+
+  event
+    .command("read")
+    .description("Read events since a sequence number or named cursor")
+    .option("--since <seq>", "Read events with seq > N", (v) => Number(v))
+    .option("--cursor <name>", "Named cursor to read and advance")
+    .option("--no-advance", "Do not advance named cursor")
+    .option("-l, --limit <n>", "Max events", (v) => Number(v), 50)
+    .action(
+      runAction(
+        async (cmdOpts: {
+          since?: number;
+          cursor?: string;
+          advance: boolean;
+          limit: number;
+        }) => {
+          const globals = getGlobalOpts();
+          const repoRoot = await detectWorkspaceRoot(globals.cwd);
+          const readonly = !cmdOpts.cursor || !cmdOpts.advance;
+          const service = IssueQService.open(repoRoot, { readonly });
+          try {
+            const output: EventReadOutput = service.readEvents({
+              since: cmdOpts.since,
+              cursor: cmdOpts.cursor,
+              advanceCursor: cmdOpts.advance,
+              limit: cmdOpts.limit,
+            });
+            printSuccess(output, globals, (o) =>
+              o.events.length === 0
+                ? `No new events (lastSeq=${o.lastSeq})`
+                : o.events
+                    .map((e) => `#${e.seq} ${e.type} ${e.entityType}:${e.entityId}`)
+                    .join("\n"),
+            );
+          } finally {
+            service.close();
+          }
+        },
+      ),
+    );
+
+  return program;
+}
+
+export async function runCli(argv: string[]): Promise<void> {
+  const program = createProgram();
+  await program.parseAsync(argv);
+}

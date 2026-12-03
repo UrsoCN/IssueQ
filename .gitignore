@@ -1,0 +1,7 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.issueq/
+.DS_Store
+*.log
+coverage/

@@ -1,0 +1,18 @@
+{
+  "name": "@issueq/runtime",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@issueq/core": "workspace:*",
+    "@issueq/git": "workspace:*",
+    "@issueq/protocol": "workspace:*"
+  }
+}

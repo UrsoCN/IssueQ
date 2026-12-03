@@ -1,0 +1,94 @@
+import fs from "node:fs";
+import path from "node:path";
+import { runGit } from "./git.js";
+
+export interface WorktreeInfo {
+  path: string;
+  head: string | null;
+  branch: string | null;
+}
+
+export class WorktreeManager {
+  constructor(
+    private readonly repoRoot: string,
+    private readonly worktreesDir: string,
+  ) {}
+
+  async create(options: {
+    name: string;
+    baseRef?: string;
+    branchName?: string;
+  }): Promise<WorktreeInfo> {
+    fs.mkdirSync(this.worktreesDir, { recursive: true });
+    const safeName = options.name.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const targetPath = path.join(this.worktreesDir, safeName);
+    const baseRef = options.baseRef ?? "HEAD";
+
+    if (options.branchName) {
+      await runGit(this.repoRoot, [
+        "worktree",
+        "add",
+        "-b",
+        options.branchName,
+        targetPath,
+        baseRef,
+      ]);
+    } else {
+      await runGit(this.repoRoot, [
+        "worktree",
+        "add",
+        "--detach",
+        targetPath,
+        baseRef,
+      ]);
+    }
+
+    const { stdout: head } = await runGit(targetPath, ["rev-parse", "HEAD"]);
+    return {
+      path: targetPath,
+      head: head || null,
+      branch: options.branchName ?? null,
+    };
+  }
+
+  async list(): Promise<WorktreeInfo[]> {
+    const { stdout } = await runGit(this.repoRoot, [
+      "worktree",
+      "list",
+      "--porcelain",
+    ]);
+    const blocks = stdout
+      .split(/\n\n+/)
+      .map((b) => b.trim())
+      .filter(Boolean);
+
+    const results: WorktreeInfo[] = [];
+    for (const block of blocks) {
+      let wtPath = "";
+      let head: string | null = null;
+      let branch: string | null = null;
+      for (const line of block.split("\n")) {
+        if (line.startsWith("worktree ")) {
+          wtPath = line.slice("worktree ".length).trim();
+        } else if (line.startsWith("HEAD ")) {
+          head = line.slice("HEAD ".length).trim();
+        } else if (line.startsWith("branch ")) {
+          branch = line.slice("branch ".length).trim();
+        }
+      }
+      if (wtPath) {
+        results.push({ path: wtPath, head, branch });
+      }
+    }
+    return results;
+  }
+
+  async remove(targetPath: string, options: { force?: boolean } = {}): Promise<void> {
+    const args = ["worktree", "remove"];
+    if (options.force) {
+      args.push("--force");
+    }
+    args.push(targetPath);
+    await runGit(this.repoRoot, args);
+  }
+}
