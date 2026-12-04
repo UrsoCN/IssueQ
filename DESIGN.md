@@ -35,9 +35,12 @@ flowchart TD
         DSH["dsh-plugin<br/>后续封装"]
     end
 
-    subgraph PROTO["契约与通信层 (@issueq/protocol)"]
-        SCHEMA["Zod Schemas & Error Codes"]
-        RPC["Local IPC (Unix Socket / JSON-RPC)<br/>或直连 Service API"]
+    subgraph RUNTIME["运行时与隔离层 (@issueq/runtime + @issueq/git)"]
+        CLIENT["DaemonClient (Unix Socket JSON-RPC 2.0)"]
+        SUP["Background Supervisor Daemon"]
+        AM["Worker Manager & Lease/Heartbeat"]
+        ADAPT["Agent Adapters<br/>Claude / Codex / OpenCode / Shell / Mock"]
+        GIT["Git Manager (@issueq/git)<br/>Worktree / Ref / Snapshot / Diff / Merge"]
     end
 
     subgraph CORE["核心引擎层 (@issueq/core)"]
@@ -50,21 +53,24 @@ flowchart TD
         STORE["Event Store + SQLite Projection"]
     end
 
-    subgraph RUNTIME["执行与隔离层 (@issueq/runtime + @issueq/git)"]
-        SUP["Background Supervisor Daemon"]
-        AM["Agent Manager & Lease/Heartbeat"]
-        ADAPT["Agent Adapters<br/>Claude / Codex / OpenCode / Shell / Mock"]
-        GIT["Git Manager<br/>Worktree / Snapshot / Diff / Merge"]
+    subgraph PROTO["契约层 (@issueq/protocol，零 IO，被各层向下引用)"]
+        SCHEMA["Zod Schemas / Enums / Error Codes / RPC Frame Types"]
     end
 
-    CLI --> RPC
-    MCP --> RPC
-    DSH --> RPC
+    CLI --> CLIENT
+    MCP --> CLIENT
+    DSH --> CLIENT
+    CLI -.init / 纯只读快速路径.-> SVC
     SKILLS -.指导调用.-> CLI
     HOOKS -.消费游标.-> CLI
 
-    RPC --> SVC
-    SCHEMA -.校验.-> RPC
+    CLIENT --> SUP
+    SUP --> SVC
+    SUP --> AM
+    AM --> ADAPT
+    SUP --> GIT
+    ADAPT --> GIT
+
     SVC --> SM
     SVC --> DAG
     SVC --> SCHED
@@ -72,22 +78,22 @@ flowchart TD
     SVC --> INT
     SVC --> STORE
 
-    SVC <--> SUP
-    SUP --> AM
-    AM --> ADAPT
-    SUP --> GIT
-    ADAPT --> GIT
+    CLIENT -.校验.-> SCHEMA
+    SUP -.校验.-> SCHEMA
+    SVC -.契约.-> SCHEMA
 ```
+
+> **严格单向依赖**：`cli/mcp/dsh-plugin -> runtime -> core & git -> protocol`。`@issueq/core` 绝不反向依赖 `@issueq/runtime` 或感知 Socket/子进程；`@issueq/protocol` 保持纯类型与 Zod 契约、零 IO。
 
 ### 各层职责边界
 
 | 层级 | 包名 | 职责 | 禁止事项 |
 | --- | --- | --- | --- |
-| 协议层 | `@issueq/protocol` | 所有命令/事件/Artifact 的 Zod Schema、TS 类型、统一错误码 | 不依赖任何 IO、SQLite 或运行时 |
-| 核心层 | `@issueq/core` | 状态机、DAG、调度算法、失效判定、SQLite Event Store、Service 门面 | 不直接 spawn 子进程、不解析 CLI 参数 |
-| Git 层 | `@issueq/git` | Git Worktree 创建/清理、Commit/Snapshot 捕获、Diff、Merge Candidate | 不直接操作任务状态机 |
-| 运行时层 | `@issueq/runtime` | Background Supervisor Daemon、IPC Server、Worker 进程管理、AgentAdapter、崩溃恢复 | 不混入交互渲染逻辑 |
-| CLI 层 | `@issueq/cli` | 命令解析、自动拉起/连接 Daemon、TTY 表格与 `--json` 渲染 | **严禁**直接写状态机、SQLite 或 Git 逻辑 |
+| 协议层 | `@issueq/protocol` | 所有命令/事件/Artifact/JSON-RPC 帧的 Zod Schema、TS 类型、统一错误码与退出码映射 | 不依赖任何 IO、SQLite、Socket 或子进程 |
+| 核心层 | `@issueq/core` | 状态机、DAG、调度算法、失效判定、SQLite Event Store、Service 门面 | 不直接 spawn 子进程、不监听 Socket、不解析 CLI 参数 |
+| Git 层 | `@issueq/git` | Git Worktree 创建/清理、Commit/Ref 锚定、Snapshot 捕获、Diff、Merge Candidate | 不直接操作任务状态机、禁止 shell 拼接 git 命令 |
+| 运行时层 | `@issueq/runtime` | Background Supervisor Daemon、Unix Socket IPC Server & `DaemonClient`、Worker 生命周期、AgentAdapter、崩溃恢复 | 不混入交互渲染逻辑 |
+| CLI 层 | `@issueq/cli` | 命令解析、自动拉起/连接 Daemon、TTY 与 `--json` 渲染（`init` 与无 Daemon 时的纯只读查询可直连 `IssueQService`） | **严禁**编写状态机流转、原始 SQL 或 Git 逻辑 |
 | Skills 层 | `skills/` | 自然语言工作方法（规划、推测准备、开发、Review、修复、集成） | 不替代确定性状态校验 |
 
 ---
@@ -100,15 +106,18 @@ flowchart TD
 
 1. **Supervisor Daemon（常驻后台进程）**
    - 唯一持有调度循环（Scheduler Tick）、Worker 子进程句柄与租约续期。
-   - 监听项目级 Unix Domain Socket（`.issueq/supervisor.sock`），提供本地 JSON-RPC 2.0 服务。
-   - 写入 `.issueq/supervisor.pid` 与锁文件，保证单仓库单实例。
-   - 收到 `SIGTERM` 或空闲超时（可配置）时优雅退出；启动时自动扫描 SQLite 中未终结的 `AgentRun` / `QARun`，检查存活进程或标记为 `TIMEOUT/FAILED` 并重新入队。
+   - 监听项目级 Unix Domain Socket（默认 `.issueq/supervisor.sock`，超长路径回退规则见 3.3），提供本地换行分隔 JSON-RPC 2.0 服务。
+   - 通过独占锁文件（`.issueq/supervisor.lock`）+ `.issueq/supervisor.pid` 存活校验保证**单仓库单实例**，启动时严禁在未确认旧实例已退出前删除现有 socket。
+   - **崩溃恢复策略（不强行 reattach）**：启动时扫描 SQLite 中未终结的 `AgentRun`（`CREATED | STARTING | RUNNING`）与 `QARun`（`RUNNING`）：若记录的 `pid` 仍存活且归属当前工作区，则发送 `SIGTERM -> SIGKILL` 清理孤儿进程；统一将未终结 `AgentRun` 标记为 `FAILED`（原因为 `supervisor_crash_recovery`），未终结 `QARun` 标记为 `INCONCLUSIVE`/`STALE`，并按重试策略决定是否重新入队。
+   - 收到 `SIGTERM` 或空闲超时（可配置）时优雅取消/等待活跃 Worker 并清理 PID/Socket 文件后退出。
 
 2. **薄客户端（CLI / 未来的 MCP / dsh-plugin）**
-   - 通过 `@issueq/runtime` 提供的 `DaemonClient` 经由 Unix Socket 调用 `IssueQService`。
-   - 写操作 / 异步触发操作默认**立即返回**（如 `{ runId, taskId, status }`），绝不阻塞等待 Agent 完成。
-   - 支持 `autoStart`：CLI 调用时若 Daemon 未启动，自动以 detached 后台模式拉起（也可通过 `issueq daemon start/stop/status` 显式控制）。
-   - 纯读命令在 Daemon 未运行时支持直接只读打开 SQLite（WAL 模式），降低查询延迟。
+   - 通过 `@issueq/runtime` 提供的 `DaemonClient` 经由 Unix Socket 调用 `SupervisorDaemon`。
+   - **读写路径约定**：
+     - **写操作与异步触发操作**（`task.create/update/dep`、`run.spawn/cancel`、`qa.submit`、`integration.*` 等）统一以走 `DaemonClient -> SupervisorDaemon` 为目标架构，保证内存态调度器、并发记分板与状态变更一致；写操作与异步触发操作默认**立即返回**（如 `{ runId, taskId, status }`），绝不阻塞等待 Agent 完成。
+     - **本地初始化与纯读路径**（`issueq init`，以及 Daemon 未运行时的 `task list/get`、`run status`、`event read --no-advance`）允许以 `{ readonly: true }`（WAL 模式）直接读取 SQLite，降低查询延迟。
+     - **调度器兜底一致性**：从 Phase 1 起，Daemon 的 `SchedulerLoop` 既响应 RPC 写事件，也以持久化 SQLite `events.seq` 游标做低频周期扫描兜底，确保即便外部工具直连写了数据库也不会漏调度。
+   - 支持 `autoStart`：CLI 调用 Daemon 命令时若 Daemon 未启动，自动以 detached 后台模式拉起（也可通过 `issueq daemon start/stop/status` 显式控制）。
 
 ### 3.2 拉/推事件衔接机制
 
@@ -125,12 +134,15 @@ CLI 天然是拉模式，但为了同时兼容当前 CLI + Hooks 与未来的 MC
 .issueq/
 ├── config.json          # 并发配额、默认 Adapter、Budget、集成策略
 ├── issueq.db            # SQLite 数据库（WAL 模式）
-├── supervisor.pid       # Daemon PID 与元信息
-├── supervisor.sock      # 本地 Unix Domain Socket
+├── supervisor.lock      # 单例互斥锁文件
+├── supervisor.pid       # Daemon PID、启动时间与实际 socketPath 元信息
+├── supervisor.sock      # 本地 Unix Domain Socket（默认路径）
 ├── worktrees/           # 隔离的 Git Worktree（按 taskId/runId 组织）
 ├── artifacts/           # Preparation 产物、Draft、QA 报告（按内容哈希或 ID 归档）
 └── logs/                # Supervisor 日志与各 AgentRun 原始 stdout/stderr 日志
 ```
+
+> **Unix Domain Socket 路径长度兜底**：Linux/macOS 对 `sun_path` 有 **104~108 字节**硬限制。若 `<repoRoot>/.issueq/supervisor.sock` 长度超过 96 字节，Daemon 自动回退至短路径 `<os.tmpdir()>/issueq-<sha256(repoRoot).slice(0,12)>.sock`，并将真实 `socketPath` 写入 `.issueq/supervisor.pid`，`DaemonClient` 按同一路径解析规则连接。
 
 ---
 
@@ -176,7 +188,21 @@ stateDiagram-v2
 - **QARun**：`QUEUED -> RUNNING -> PASSED | FAILED | INCONCLUSIVE | STALE`
   绑定被测的 `commit_sha`（及可选的 `merge_candidate_sha`）；一旦对应分支更新，未完成的旧 QA 自动标记为 `STALE`。
 
-### 4.3 SQLite 核心表设计
+### 4.3 三套状态机跨实体联动契约
+
+`Task`、`AgentRun`、`QARun` 保持正交持久化，由 `SupervisorDaemon` 在 Run 生命周期节点按以下确定性规则联动，避免各实体状态脱节：
+
+| 触发事件 | 涉及角色 | 联动行为与状态迁移 | 异常 / 边界分支 |
+| --- | --- | --- | --- |
+| Worker 启动成功 | `coding` | `AgentRun -> RUNNING`；若 Task 处于 `READY`（Phase 0/1 快捷路径）先转 `ACTION_READY`，再转 `EXECUTING`，记录 `assigned_worktree` | 启动失败则 `AgentRun -> FAILED`，Task 保持原态或回退 `ACTION_READY` |
+| Coding Run 结束 | `coding` | 捕获 Worktree 新 Commit 并锚定 Git Ref；若产出新 Commit，`task.head_commit = outputCommit` 且 `Task: EXECUTING -> QA_PENDING` | 若 `exitCode == 0` 但**未产出新 Commit**，或 `FAILED`/`TIMEOUT`：未达重试上限回退 `ACTION_READY`（`retry_count++`），耗尽则转 `BLOCKED`（记录 `blocked_reason`） |
+| QA 提交并启动 | `qa` | 在**独立临时 Worktree** 检出 `target_commit`（绝不直接在主工作区 `repoRoot` 执行）；`QARun: QUEUED -> RUNNING` | Worktree 创建失败则 `QARun -> INCONCLUSIVE`，不改变 Task 状态 |
+| QA Run 结束 | `qa` | 优先解析结构化 QA 结论（`.issueq/artifacts/<runId>.qa.json` 中的 `PASSED \| FAILED \| INCONCLUSIVE`），无报告时退化为按退出码判定；`PASSED` → `Task: QA_PENDING -> QA_PASSED`，`FAILED` → `Task: QA_PENDING -> QA_FAILED` | Worker 崩溃/超时/取消导致无有效结论时，`QARun -> INCONCLUSIVE`，**不误判为代码缺陷**（Task 留在 `QA_PENDING` 等待重试或人工介入） |
+| Repair 启动与结束 | `repair` | 启动时 `Task: QA_FAILED -> REPAIRING`；产出修复 Commit 后将旧 `QARun` 置 `STALE`，更新 `head_commit` 并 `Task: REPAIRING -> QA_PENDING` 触发 Re-QA | 超过最大 Repair 重试次数后转 `BLOCKED` 等待人工介入 |
+
+> **为什么 Task 不单独设 `FAILED` 态**：`AgentRun`/`QARun` 记录单次执行的终态失败（`FAILED`/`TIMEOUT`/`INCONCLUSIVE`）；`Task` 在自动重试耗尽后统一落入可人工恢复的 `BLOCKED`（附带事件原因），人工排查后可从 `BLOCKED -> READY / ACTION_READY` 恢复或 `CANCELLED` 终止。
+
+### 4.4 SQLite 核心表设计
 
 所有状态变更均遵循**同一事务内写 `events` 表 + 更新投影表**的原子模式：
 
@@ -214,23 +240,31 @@ Scheduler 以事件驱动 + 定时 Tick（例如每 1s）运行，完全确定�
 
 - **Snapshot 发布不阻塞旧 Reader**：Writer（某任务的 Action/Integration）生成新 Commit 与新 Snapshot `V2` 时，正在读取 `V1` 的 Preparation Worker 继续执行，不被中断。
 - **Read Set 与 Artifact DAG**：Preparation 阶段的 Agent 通过 Skill 规范产出结构化 `PreparedManifest`，显式声明每个 Artifact 依赖的资源 URI、读取时的哈希与 `read_policy`（`eager / selective / deferred`）。
+- **防静默脏读（Read Set 完整性保护）**：
+  - 仅依赖 LLM 自觉声明 `read_set` 存在漏报风险，可能导致 `VALIDATING` 误判为 `VALID`（Silent Stale Read）。
+  - 引擎采用**保守防御策略**：Preparation 除具体文件外须声明所属模块目录/契约文件边界；`VALIDATING` 不仅核对声明文件的哈希，还检查上游变更文件是否触及同目录契约/公共类型文件；后续可结合只读工具审计日志自动捕获实际读取的文件集合，逐步替代纯自报。
 - **Validation & Selective Invalidation**：
   - 当任务的所有 `action` 依赖满足时进入 `VALIDATING`。
   - 对比任务 `base_snapshot` 与最新 `head_snapshot` 的变更资源：
     - `eager` 且关键资源变更 → 标记关联 Artifact 为 `INVALID`；
-    - `selective` → 先做文件/符号级 Diff 匹配，仅失效受影响的 Artifact，其余直接复用；
+    - `selective` → **优先采用确定性文件/目录与显式契约文件哈希映射**（Phase 3 可按需接入外部代码图索引工具，不在 `@issueq/core` 内自研多语言 AST 解析器），仅失效受影响的 Artifact，其余直接复用；
     - `deferred` → 之前未读取的资源在此阶段按最新版本补读。
   - 若所有必要 Artifact 仍为 `VALID`，直接进入 `ACTION_READY`；否则进入 `REPREPARING` 只重算失效子图。
 
-### 5.3 Completion Buffer 与依赖顺序集成
+### 5.3 Completion Buffer、Git Ref 锚定与依赖顺序集成
 
+- **Git Ref 锚定与 Worktree GC**：
+  - Worker 在 detached HEAD Worktree 中产出的 Commit 若在 Worktree 清理后无引用指向，会被 `git gc` 回收。
+  - 每次捕获到新 `outputCommit` 后，`@issueq/git` 自动写入内部引用 `refs/issueq/runs/<runId>`（并更新任务最新指针 `refs/issueq/tasks/<taskId>`），确保 Worktree 安全清理后 Commit 依然永久可寻址；待任务 `DONE` 或 `CANCELLED` 后由 GC 策略统一回收过期 Worktree 与临时 ref。
 - **依赖顺序退休（而非全局 TODO 顺序）**：相互无依赖的已完成任务通过 QA 后即可独立进入 `Integration Queue`；存在共享依赖或冲突风险的任务按 `integration` 依赖顺序排队。
-- **两阶段验证**：Task 自身 `QA_PASSED` 仅证明其在各自 Base Commit 上正确。进入集成时：
-  1. 在临时集成 Worktree 中将 `source_commit` rebase/merge 到最新 `target_branch`，生成 `merge_candidate_commit`；
-  2. 检测冲突并执行集成 CI / 合并候选验证；
+- **目标分支保护与两阶段验证**：Task 自身 `QA_PASSED` 仅证明其在各自 Base Commit 上正确。进入集成时：
+  1. 在临时集成 Worktree 中将 `source_commit` rebase/merge 到最新 `target_branch`（默认推荐使用独立集成分支如 `issueq/integration`；若配置直接合入主分支，须校验主工作区 clean，避免污染用户正在编辑的本地工作树），生成 `merge_candidate_commit`；
+  2. 检测冲突并执行集成 CI / 合并候选验证；若发生合并冲突，生成冲突报告并按策略路由回 `REPAIRING` 或升级人工处理；
   3. 根据策略走自动批准或人工审批（`issueq integration approve`），审批通过后快进/合并到目标分支并发布新 Snapshot，触发下游依赖解锁。
 
 ### 5.4 异构 Agent Adapter
+
+`@issueq/runtime` 采用 **Handle 推送模型**（与当前实现对齐）：`start(req)` 启动 Worker 后立即返回 `AgentRunHandle`，Supervisor 持有 `pid`、监听 `done` 回调并在取消/超时时调用 `cancel()`。崩溃重启时不尝试跨进程 reattach，而是按 §3.1 探测清理孤儿进程后幂等重跑。
 
 ```typescript
 export type AgentRole =
@@ -246,36 +280,41 @@ export interface AgentRequest {
   taskId: string;
   role: AgentRole;
   workspace: string;        // 独立 Git Worktree 路径
-  baseCommit: string;
-  snapshotId: string;
+  baseCommit: string | null;
+  snapshotId?: string;
   instructions: string;     // 拼接 Skill 规范 + 任务上下文 + Artifact 引用
   timeoutMs: number;
+  logPath: string;
   env?: Record<string, string>;
 }
 
 export interface AgentRunResult {
   exitCode: number;
+  timedOut?: boolean;
   summary: string;
-  outputCommit?: string;
+  outputCommit?: string | null;
   artifacts?: Array<{ kind: string; path: string }>;
   tokenUsage?: { input: number; output: number };
   rawLogPath: string;
 }
 
+export interface AgentRunHandle {
+  pid?: number;
+  done: Promise<AgentRunResult>;
+  cancel(): Promise<void>;
+}
+
 export interface AgentAdapter {
   readonly name: string;
-  readonly capabilities: AgentRole[];
-  spawn(req: AgentRequest): Promise<{ pid?: number; externalId?: string }>;
-  poll(runId: string): Promise<"RUNNING" | "COMPLETED" | "FAILED" | "TIMEOUT">;
-  collectResult(runId: string): Promise<AgentRunResult>;
-  cancel(runId: string): Promise<void>;
+  readonly capabilities: readonly AgentRole[];
+  start(req: AgentRequest): Promise<AgentRunHandle>;
 }
 ```
 
 首批实现 3 类 Adapter：
 - `MockAdapter`：用于确定性单测、调度器压测与故障恢复测试（零 LLM 费用）。
-- `ShellAdapter`：用于执行确定性脚本（Lint、Test、CI Runner）。
-- `CliAgentAdapter`（配置化模板）：支持调用本机 CLI Coding Agent（如 `claude -p ...`、`codex exec ...`、`opencode ...`），通过标准输入/文件传 prompt、JSONL/stdout 落盘、退出码判定结果。
+- `ShellAdapter`：用于执行确定性本地脚本（Lint、Test、CI Runner），超时执行 `SIGTERM -> SIGKILL` 兜底并上报 `timedOut: true`。（安全边界：仅用于受控确定性命令，禁止把不受信任的外部文本直接拼入 shell 命令。）
+- `CliAgentAdapter`（配置化模板）：支持调用本机 CLI Coding Agent（如 `claude -p ...`、`codex exec ...`、`opencode ...`），通过标准输入/文件传 prompt、stdout/stderr 落盘 `.issueq/logs/`、优先解析结构化输出产物判定结果。
 
 ---
 
@@ -382,11 +421,13 @@ IssueQ/
 
 | 阶段 | 核心目标 | 关键交付 | 验收核心 |
 | --- | --- | --- | --- |
-| **Phase 0** | 最小执行闭环 | Monorepo、`protocol`、SQLite Event Store、Task/Run 状态机、Worktree、Supervisor Daemon、`issueq` CLI、Mock/CLI Adapter、基础 Skills | Main Agent 通过 CLI 创建任务并触发后台独立 QA Worker；终端退出后后台仍继续运行并可恢复查询 |
+| **Phase 0** | 最小执行闭环 | Monorepo、`protocol`、SQLite Event Store、三套状态机及联动、Worktree + Ref 锚定、Supervisor Daemon、`issueq` CLI、Mock/Shell/CLI Adapter、基础 Skills | Main Agent 通过 CLI 创建任务并触发后台独立 Coding/QA Worker；终端退出后后台仍继续运行并可恢复查询 |
 | **Phase 1** | 乱序任务调度 | Task DAG、Dependency Checker、Issue Queue、Resource Scoreboard、Worker Pool、Completion Buffer | 多任务按依赖与资源动态乱序发射，慢任务不阻塞独立任务 |
-| **Phase 2** | 两阶段推测执行 | `PREPARING/PREPARED/VALIDATING` 状态流转、Snapshot、Read Set、Deferred Read、Preparation Skill | Task B 在 Task A 未完成时提前准备；A 完成后自动验证 B 的 Read Set 再决定复用或重算 |
-| **Phase 3** | 选择性失效与增量重算 | Artifact DAG、Git/符号 Diff 映射、Selective Invalidation、局部 Reprepare | 上游资源变化仅失效受影响的认知 Artifact，未受影响产物直接复用 |
+| **Phase 2** | 两阶段推测执行 | `PREPARING/PREPARED/VALIDATING` 状态流转、Snapshot、Read Set 与保守防脏读校验、Deferred Read、Preparation Skill | Task B 在 Task A 未完成时提前准备；A 完成后自动验证 B 的 Read Set 再决定复用或重算 |
+| **Phase 3** | 选择性失效与增量重算 | Artifact DAG、文件/目录与契约哈希映射（按需接入外部代码图）、Selective Invalidation、局部 Reprepare | 上游资源变化仅失效受影响的认知 Artifact，未受影响产物直接复用 |
 | **Phase 4** | QA 与 Repair 自动闭环 | QA/Repair Worker 自动化流转、失败重试上限、STALE QA 取消、异常恢复 | QA 失败自动派发 Repair，修复提交后自动 Re-QA |
-| **Phase 5** | 安全集成与工程交付 | Integration Queue、Merge Candidate、冲突检测、集成后 CI、人工审批门禁 | 多乱序任务按依赖安全合并到目标分支并保留完整审计证据 |
+| **Phase 5** | 安全集成与工程交付 | Integration Queue、Merge Candidate、冲突检测、集成后 CI、独立集成分支/工作区保护、人工审批门禁 | 多乱序任务按依赖安全合并到目标分支并保留完整审计证据 |
 | **Phase 6** | 推测优化与基准评测 | Speculative Budget、返工成本模型、取消/回收、四组策略对比实验 | 用真实指标验证推测并行收益大于认知/返工成本 |
 | **生态扩展** | 跨宿主封装（按需穿插） | `packages/mcp`、`packages/dsh-plugin`、Harness Hooks 模板 | 零核心逻辑改动完成 MCP / 插件封装 |
+
+> **演进顺序说明**：Phase 0 → Phase 1 为必经地基。Phase 1 完成后可根据阶段目标灵活调整推进顺序：若优先验证「CPU 乱序 + RCU 推测准备」核心架构理念，按 Phase 2 → 3 → 4 → 5 推进；若优先在日常开发中尽早形成完整工程闭环，可将 Phase 4（基础 QA/Repair）与 Phase 5（基础安全集成）前置到 Phase 2 之前。

@@ -12,7 +12,8 @@
 ### 0.1 Monorepo 与工程基建
 - [x] 初始化 pnpm workspace（`package.json`、`pnpm-workspace.yaml`、`tsconfig.base.json`）
 - [x] 建立包骨架：`packages/protocol`、`packages/core`、`packages/git`、`packages/runtime`、`packages/cli`
-- [x] 配置 Vitest 测试基建（支持创建临时 Git 仓库作为集成测试夹具）与基础 lint/typecheck 脚本
+- [x] 配置 Vitest 测试基建（支持创建临时 Git 仓库作为集成测试夹具）与 `build`/`typecheck` 脚本
+- [ ] 配置基础代码 lint 脚本（按需接入 ESLint / Biome）
 - [x] 更新 `.gitignore`（忽略 `.issueq/`、`dist/`、`node_modules/` 等）
 
 ### 0.2 统一契约层（`packages/protocol`）
@@ -35,34 +36,35 @@
   - `AgentRunStateMachine`
   - `QARunStateMachine`
 - [x] 实现 `IssueQService` 核心用例层（纯方法调用，不耦合 CLI 或 Socket）
-- [x] 编写状态机与 EventStore 单元测试
+- [ ] 补全状态机与 EventStore 单元测试（已覆盖 `TaskStateMachine` 与 `EventStore` 游标读取；待补 `AgentRun`/`QARun` 状态机、`idempotencyKey` 去重与 `qa_runs` 迁移用例）
 
 ### 0.4 Git Worktree 管理（`packages/git`）
 - [x] 封装基础 Git 操作（基于 `execFile("git", ...)`，避免 shell 注入）：仓库根检测、当前 HEAD Commit、分支检查
 - [x] 实现 `WorktreeManager`：在 `.issueq/worktrees/<taskId>-<runId>` 创建/列举/清理独立 Worktree（含 detached/branch 模式）
-- [ ] 实现 Commit 捕获工具（读取 Worktree 变更状态、Diff 摘要与新生成 Commit SHA）
+- [ ] 实现 Commit 捕获、Git Ref 锚定与清理工具（读取 Worktree 变更状态/Diff 摘要/新 Commit SHA，写入 `refs/issueq/runs/<runId>` 防 detached commit 被 `git gc` 回收，并支持过期 Worktree 清理）
 - [x] 编写临时 Git 仓库集成测试
 
 ### 0.5 Supervisor Daemon 与 Agent Adapters（`packages/runtime`）
-- [x] 实现 `AgentAdapter` 接口与 `AdapterRegistry`
+- [x] 实现 `AgentAdapter`（Handle 推送模型：`start(req) -> AgentRunHandle`）与 `AdapterRegistry`
 - [ ] 实现首批 3 个 Adapter：
   - [x] `MockAdapter`（可编程延迟/成功/失败/模拟提交，专供测试）
-  - [x] `ShellAdapter`（执行确定性测试/检查脚本）
-  - [ ] `CliAgentAdapter`（通过配置化命令模板启动本机 Coding Agent CLI，日志落盘 `.issueq/logs/`）
-- [ ] 实现 `SupervisorDaemon`：
-  - [x] `.issueq/supervisor.pid` + Unix Domain Socket JSON-RPC Server（待补单例锁）
-  - [ ] Worker 子进程启动、心跳与租约（Lease）管理、超时终止、取消（`SIGTERM` -> `SIGKILL`）（已实现基础启动/取消，待补心跳租约与强杀兜底）
-  - [x] 启动时崩溃恢复：扫描未终结 `RUNNING` 的 Run 并标记失败（待补 PID 存活检测）
-- [x] 实现 `DaemonClient`（含 CLI 侧 `autoStart` 自动拉起后台 Daemon 逻辑）
+  - [ ] `ShellAdapter`（已实现基础执行与日志落盘；待补超时 `SIGTERM -> SIGKILL` 强杀兜底与 `timedOut` 上报）
+  - [ ] `CliAgentAdapter`（通过配置化命令模板启动本机 Coding Agent CLI，日志落盘 `.issueq/logs/`，支持结构化输出解析）
+- [ ] 实现 `SupervisorDaemon` 与状态机联动闭环：
+  - [ ] `.issueq/supervisor.lock` 单例锁 + `.issueq/supervisor.pid` 存活检测 + Unix Socket 路径长度超 96 字节回退 `<tmpdir>/issueq-<hash>.sock`（已实现基础 PID/Socket 服务）
+  - [ ] 三套状态机跨实体联动：`run.spawn(coding)` 驱动 `Task`（`READY/ACTION_READY -> EXECUTING -> QA_PENDING` / 失败回退）并回写 `headCommit`；`qa.submit` 在独立 Worktree 检出目标 Commit 执行，按结构化结论（回退退出码）驱动 `QARun`（`QUEUED -> RUNNING -> PASSED/FAILED/INCONCLUSIVE`）并联动 `Task`
+  - [ ] Worker 心跳租约（Lease）、超时终止（标记 `TIMEOUT`）与取消强杀兜底（已实现基础启动/取消）
+  - [ ] 启动时崩溃恢复：扫描未终结 `AgentRun`/`QARun`，对存活孤儿 PID 执行 `SIGTERM -> SIGKILL` 后标记失败/未决（已实现基础扫描标 `FAILED`，待补 PID 存活探测清理与 `QARun` 恢复）
+- [x] 实现 `DaemonClient`（含 CLI 侧 `autoStart` 自动拉起后台 Daemon 逻辑；待补按 PID/回退路径解析真实 `socketPath`）
 
 ### 0.6 CLI 与初版 Skills（`packages/cli` + `skills/`）
 - [x] 搭建 `issueq` CLI 入口，统一支持 `--json`（非 TTY 默认 JSON）与规范退出码
 - [ ] 实现 Phase 0 命令：
   - [x] `issueq init`
-  - [x] `issueq daemon start | stop | status`
-  - [x] `issueq task create | list | get | update`
-  - [x] `issueq run spawn | status | cancel`（待补 `run wait`）
-  - [x] `issueq qa submit`
+  - [x] `issueq daemon start | stop | status | run`
+  - [x] `issueq task create | list | get | update`（待对齐写路径：Daemon 运行时优先走 RPC，保持与 Phase 1 调度一致性）
+  - [ ] `issueq run spawn | status | cancel | wait`（已实现 `spawn`/`status`/`cancel`，待补 `run wait`）
+  - [ ] `issueq qa submit`（CLI 入口与 RPC 已接通，待 0.5 补齐后端 `QARun` 状态闭环）
   - [x] `issueq event read [--cursor <name>] [--since <seq>]`
 - [x] 编写第一版基础 Skills：
   - `skills/issueq-planner/SKILL.md`（使用 `issueq task create` 录入结构化任务）
@@ -70,8 +72,8 @@
   - `skills/issueq-review/SKILL.md`（独立 QA Worker 评审与结论输出规范）
 
 ### 0.7 Milestone 0 验收标准（DoD）
-- [ ] 端到端集成测试通过：初始化仓库 → `task create` → `run spawn` 启动后台 Worker → CLI 立即返回 `runId` → 模拟客户端断开 → 后台 Worker 在独立 Worktree 完成执行并写事件 → 重新执行 `issueq task get --json` / `issueq event read --json` 可查到完整状态与日志
-- [ ] 崩溃恢复测试通过：强制 kill Supervisor 后重启，未完成的 Run 被正确识别并标记状态，无数据损坏
+- [ ] **CLI 跨进程端到端集成测试通过**：通过子进程调用 `node packages/cli/dist/bin.js` 跑通：`init` → `task create` → `run spawn`（自动拉起后台 Daemon 并立即返回 `runId`）→ 客户端退出 → 后台 Worker 在独立 Worktree 完成执行、捕获 Commit 并更新 Task/Run 状态与事件 → 重新执行 `issueq task get --json` / `issueq event read --json` 可查到完整闭环状态；并验证 `qa submit` 完成后 `qa_runs` 正确落态为 `PASSED/FAILED`
+- [ ] **崩溃恢复测试通过**：强制 `SIGKILL` Supervisor 后重启，孤儿进程被清理，未完成的 `AgentRun`/`QARun` 被正确识别并标记状态，无数据损坏，无重复拉起双 Daemon 冲突
 
 ---
 
@@ -95,6 +97,8 @@
 - [ ] **验收标准（DoD）**
   - 构造 `A -> C`、`B -> E`、`C -> E`、`D` 的 5 任务测试图（A 慢、B/D 快）：验证 A/B/D 并发发射，B/D 乱序先于 A 完成，A 完成后自动触发 C，B+C 完成后自动触发 E
 
+> **Milestone 1 之后的路线取舍**：若优先尽早在日常开发中形成完整工程闭环，可在完成 Milestone 1 后先将 **Phase 4（基础 QA/Repair 闭环）与 Phase 5（基础安全集成）**前置到 Milestone 2 之前；若优先验证「CPU 乱序 + RCU 推测执行」核心架构构想，则按下方 Milestone 2 → Milestone 3 顺序推进。
+
 ---
 
 ## Milestone 2（Phase 2）：Preparation / Action 两阶段与 RCU Snapshot
@@ -107,16 +111,16 @@
 - [ ] **两阶段状态流转与调度支持**
   - 启用 `PREPARING -> PREPARED -> WAITING_DEPENDENCY -> VALIDATING -> ACTION_READY / REPREPARING`
   - Scheduler 支持在 `action` 依赖未满足、但 `prep` 依赖已满足且在 Speculative Budget 内时，提前发射 `prep` Worker
-- [ ] **Read Set 与基础版本验证**
-  - 定义 `PreparedManifest` Schema（包含 `artifacts[]`、`read_set[]`、`deferred_resources[]`、`assumptions[]`）
+- [ ] **Read Set、防静默脏读与基础版本验证**
+  - 定义 `PreparedManifest` Schema（包含 `artifacts[]`、`read_set[]`、`watched_boundaries[]`、`deferred_resources[]`、`assumptions[]`）
   - 新增 CLI 命令：`issueq task prepare`、`issueq task validate`、`issueq artifact register | list`
-  - 实现基础版本验证器：对比 `base_snapshot` 与最新 Snapshot 的文件哈希（支持 `eager` 与 `deferred` 策略）
+  - 实现基础版本验证器：对比 `base_snapshot` 与最新 Snapshot 的文件哈希（支持 `eager` 与 `deferred` 策略），并对同模块契约/公共类型目录变更执行保守校验，防范 LLM 漏报 Read Set 导致的静默脏读
 - [ ] **Preparation Skill**
-  - 编写 `skills/issueq-preparation/SKILL.md`，规范 Agent 如何只读分析、声明 Read Set、标记 Deferred 资源与未验证假设
+  - 编写 `skills/issueq-preparation/SKILL.md`，规范 Agent 如何只读分析、声明 Read Set 与模块边界、标记 Deferred 资源与未验证假设
 - [ ] **验收标准（DoD）**
   - 模拟 `Task A -> Task B`：在 A 运行期间 B 自动完成 Preparation 并保存 Artifact 与 Read Set；A 完成后触发 B 的 Validation：
-    - 场景 1（A 未改动 B 的 Read Set）：B 直接复用 Preparation 结果进入 `ACTION_READY`
-    - 场景 2（A 改动了 B 的关键资源）：B 进入 `REPREPARING` 刷新后再执行
+    - 场景 1（A 未改动 B 的 Read Set 与声明边界）：B 直接复用 Preparation 结果进入 `ACTION_READY`
+    - 场景 2（A 改动了 B 的关键资源或契约边界）：B 进入 `REPREPARING` 刷新后再执行
 
 ---
 
@@ -125,15 +129,15 @@
 待 Milestone 0~2 跑稳后，按以下顺序推进并细化 TODO：
 
 - [ ] **Phase 3 — Artifact DAG 与选择性失效（Selective Invalidation）**
-  - 产物级依赖图，结合 Git Diff / AST 符号依赖，只重算受影响的单个认知产物
+  - 产物级依赖图，优先基于确定性文件/目录与显式契约文件哈希（按需接入外部代码图索引，避免在 core 中自研多语言 AST 解析器），只重算受影响的单个认知产物
 - [ ] **Phase 4 — QA 与 Repair 自动闭环**
-  - `QA_FAILED` 自动调度 `Repair Worker`（带最大重试次数、独立 Worktree、旧 QA 自动置 `STALE`、修复后自动 Re-QA）
+  - `QA_FAILED` 自动调度 `Repair Worker`（带最大重试次数、独立 Worktree、旧 QA 自动置 `STALE`、修复后自动 Re-QA，重试耗尽统一转 `BLOCKED`）
   - 完善 `skills/issueq-repair/SKILL.md`
 - [ ] **Phase 5 — Integration Queue 与安全交付**
-  - 依赖顺序退休、临时 Merge Candidate 生成、冲突检测、集成后 CI、`issueq integration request / approve`、人工审批边界
+  - 依赖顺序退休、临时 Merge Candidate 生成、冲突检测与冲突路由、集成后 CI、独立集成分支/工作区 clean 保护、`issueq integration request / approve`、人工审批边界
   - 完善 `skills/issueq-integrate/SKILL.md`
 - [ ] **Phase 6 — 推测执行优化与对照实验**
-  - Preparation Budget 动态调配、返工期望成本模型、过时推测任务取消与 Worktree GC
+  - Preparation Budget 动态调配、返工期望成本模型、过时推测任务取消与 Worktree / Ref GC
   - 在 `benchmarks/` 跑通 Baseline / Speculative Eager / Selective / Deferred 四组对照指标测量
 
 ---
