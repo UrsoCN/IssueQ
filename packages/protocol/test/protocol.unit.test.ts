@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { CliAdapterTemplateSchema, ERROR_EXIT_CODE, EventTypeSchema, IssueQError, QAReportSchema, QaSubmitInputSchema, RunWaitInputSchema, TaskCreateInputSchema, type TaskCreateInput, okEnvelope, IntegrationConfigSchema, IntegrationRequestInputSchema, IntegrationApproveInputSchema } from "@issueq/protocol";
+import { ReadSetEntryInputSchema } from "@issueq/protocol";
 
 describe("@issueq/protocol", () => {
+  it("allows root-directory inputs but rejects root files and unsupported non-file deferred reads", () => {
+    expect(ReadSetEntryInputSchema.parse({ resourceUri: "./", resourceKind: "directory" }).resourceUri).toBe(".");
+    expect(ReadSetEntryInputSchema.safeParse({ resourceUri: "." }).success).toBe(false);
+    for (const resourceKind of ["directory", "contract"]) expect(ReadSetEntryInputSchema.safeParse({ resourceUri: "src", resourceKind, readPolicy: "deferred" }).success).toBe(false);
+  });
   it("validates integration refs, exact approval identifiers and bounded literal CI configuration", () => {
     expect(IntegrationConfigSchema.parse({})).toEqual({ targetRef: "refs/heads/issueq/integration", timeoutMs: 600000 });
     for (const targetRef of ["HEAD", "refs/remotes/origin/main", "refs/heads/../main", "refs/heads/.hidden", "refs/heads/main.lock", "refs/heads/main@{1}", "refs/heads/main\n"]) {

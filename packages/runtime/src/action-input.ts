@@ -24,7 +24,7 @@ export function prepareActionInput(service: IssueQService, runId: string, snapsh
   const artifacts = prep.manifest.artifacts.map((art) => {
     const record = available.find((item) => item.kind === art.kind && item.contentPath === art.contentPath);
     if (!record?.contentHash) throw new IssueQError("INVALID_INPUT", "Preparation artifact has no validated content hash; prepare again", { contentPath: art.contentPath });
-    return { id: record.id, kind: record.kind, contentPath: record.contentPath, contentHash: record.contentHash };
+    return { id: record.id, ...(record.logicalKey ? { logicalKey: record.logicalKey, version: record.version } : {}), kind: record.kind, contentPath: record.contentPath, contentHash: record.contentHash };
   });
   const manifest: ActionInputManifest = { version: 1, taskId: run.taskId, runId, snapshotId: snapshot.id,
     gitCommit: snapshot.gitCommit, preparationSnapshotId: prep.baseSnapshotId, artifacts, assumptions: prep.assumptions, deferredResources: [] };
@@ -38,7 +38,7 @@ export function prepareActionInput(service: IssueQService, runId: string, snapsh
     fs.writeFileSync(contentPath, bytes);
     return { ...art, contentPath };
   });
-  const deferred = new Set([...prep.deferredResources, ...service.listReadSets(run.taskId).filter((read) => read.readPolicy === "deferred").map((read) => read.resourceUri)]);
+  const deferred = new Set([...prep.deferredResources, ...service.listReadSets(run.taskId).filter((read) => read.readPolicy === "deferred" && (!read.resourceKind || read.resourceKind === "file")).map((read) => read.resourceUri)]);
   for (const resource of deferred) {
     const resourceUri = normalizeRepositoryPath(resource);
     const resourceHash = snapshot.manifest.files[resourceUri] ?? null;

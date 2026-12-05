@@ -27,6 +27,7 @@ import {
   type TaskAutomationInput,
   type TaskAutomationStatus,
   ExecutionInputSchema,
+  PreparedManifestSchema,
   type ExecutionInput,
   TaskRedoInputSchema,
   type TaskRedoInput,
@@ -81,6 +82,7 @@ import { SnapshotValidator } from "./validator.js";
 import { automaticTaskEligible, automationBudgetBlocker, workflowRetryAt } from "./automation.js";
 import { captureExecutionInput } from "./execution-input.js";
 import { IntegrationStore } from "./integration.js";
+import { ArtifactGraphStore } from "./artifact-graph.js";
 
 interface TaskRow {
   result_valid?: number;
@@ -252,6 +254,7 @@ export class IssueQService {
   readonly events: EventStore;
   readonly snapshots: SnapshotManager;
   readonly integrations: IntegrationStore;
+  readonly artifactGraph: ArtifactGraphStore;
 
   private constructor(paths: IssueQPaths, db: IssueQDatabase) {
     this.paths = paths;
@@ -259,6 +262,7 @@ export class IssueQService {
     this.events = new EventStore(db);
     this.snapshots = new SnapshotManager(db, this.events);
     this.integrations = new IntegrationStore(this);
+    this.artifactGraph = new ArtifactGraphStore(this);
   }
 
   static initWorkspace(
@@ -365,7 +369,8 @@ export class IssueQService {
     if (run.inputValid === false) return false;
     if (!run.inputVersions) return this.listTaskDependencies({ taskId: run.taskId, depStage: "action" }).length === 0;
     const current = this.getExecutionInput(run.taskId, run.inputVersions.rootCommit);
-    return current.inputKey === run.inputVersions.inputKey && current.dependencies.every(dep => dep.resultValid);
+    return current.inputKey === run.inputVersions.inputKey && current.dependencies.every(dep => dep.resultValid) &&
+      (current.artifactVersions ?? []).every(version => this.artifactGraph.getVersion(version.id).status === "VALID");
   }
 
   assertTaskResultCurrent(taskId: string): void {
@@ -407,6 +412,11 @@ export class IssueQService {
     }
   }
 
+  /** Graph version replacement uses the same durable result/QA invalidation as commit changes. */
+  invalidateArtifactInputs(taskId: string, reason: string): void {
+    this.invalidateDownstreamResults(taskId, true, reason);
+  }
+
   reconcileResultValidity(): void {
     this.db.transaction(() => {
       const rows = this.db.prepare(`SELECT * FROM tasks WHERE result_valid = 1 AND status NOT IN ('DONE', 'CANCELLED', 'SPECULATIVE_DISCARDED') AND
@@ -431,7 +441,8 @@ export class IssueQService {
       if (this.listActiveRuns().some(run => run.taskId === taskId)) throw new IssueQError("INVALID_STATE_TRANSITION", "Stop active workers before task redo", { taskId });
       this.invalidateDownstreamResults(taskId, false, "upstream_result_redone");
       this.markTaskQARunsStale(taskId);
-      this.db.prepare("DELETE FROM read_sets WHERE task_id = ?").run(taskId);
+      this.artifactGraph.clear(taskId);
+      this.db.prepare("DELETE FROM read_sets WHERE task_id = ? AND (artifact_id IS NULL OR artifact_id IN (SELECT id FROM artifacts WHERE logical_key IS NULL))").run(taskId);
       this.db.prepare("DELETE FROM task_preparations WHERE task_id = ?").run(taskId);
       this.db.prepare("UPDATE artifacts SET status = 'DISCARDED' WHERE task_id = ?").run(taskId);
       this.db.prepare(`UPDATE tasks SET head_commit = NULL, assigned_worktree = NULL, result_valid = 1, result_run_id = NULL, result_invalid_reason = NULL,
@@ -533,6 +544,10 @@ export class IssueQService {
       UNION SELECT base_snapshot_id FROM task_preparations UNION SELECT validated_snapshot_id FROM task_preparations
       UNION SELECT snapshot_id FROM read_sets UNION SELECT snapshot_id FROM artifacts WHERE status != 'DISCARDED'
       UNION SELECT snapshot_id FROM snapshot_pins WHERE released_at IS NULL`).all() as Array<{ id: string | null }>).map(row => row.id));
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'artifact_heads'").get()) {
+      for (const row of this.db.prepare(`SELECT validated_snapshot_id AS id FROM artifacts WHERE status != 'DISCARDED'
+        UNION SELECT json_extract(reprepare_json, '$.targetSnapshotId') FROM task_preparations`).all() as Array<{ id: string | null }>) protectedSnapshots.add(row.id);
+    }
     const protectedCommits = new Set((this.db.prepare(`SELECT head_commit AS value FROM tasks WHERE head_commit IS NOT NULL
       UNION SELECT output_commit FROM completion_buffer`).all() as Array<{ value: string }>).map(row => row.value));
     const pinnedRuns = new Set((this.db.prepare("SELECT run_id FROM snapshot_pins WHERE released_at IS NULL").all() as Array<{ run_id: string }>).map(row => row.run_id));
@@ -1649,16 +1664,25 @@ export class IssueQService {
       if (!row) throw new IssueQError("NOT_FOUND", "Run finalization intent is missing", { runId });
       const current = this.getRun(runId);
       if (row.applied_at) return current;
-      const outcome = RunFinalizationSchema.parse(JSON.parse(row.outcome_json));
+      let outcome = RunFinalizationSchema.parse(JSON.parse(row.outcome_json));
       if (outcome.capturePending) throw new IssueQError("INVALID_STATE_TRANSITION", "External result capture is still pending", { runId });
-      if (!isTerminalAgentRunStatus(current.status)) this.transitionRun(runId, outcome.status, {
-        exitCode: outcome.exitCode, outputCommit: outcome.outputCommit, summary: outcome.summary, resultJson: outcome.resultJson,
-      });
-      else if (current.status === "COMPLETED" && outcome.status === "COMPLETED" && !current.outputCommit && outcome.outputCommit) this.transitionRun(runId, "COMPLETED", { outputCommit: outcome.outputCommit });
       const task = this.getTask(current.taskId);
       // Late legacy repairs cannot advance or replace the current attempt's Task / preparation.
       const newer = this.db.prepare(`SELECT 1 FROM agent_runs WHERE task_id = ? AND role IN ('coding', 'repair', 'prep')
         AND rowid > (SELECT rowid FROM agent_runs WHERE id = ?) LIMIT 1`).get(task.id, runId);
+      if (current.role === "prep" && outcome.status === "COMPLETED" && outcome.preparation && !newer && ["PREPARING", "REPREPARING"].includes(task.status)) {
+        try { this.recordPreparedManifest(task.id, outcome.preparation.baseSnapshotId, outcome.preparation.manifest); }
+        catch (error) {
+          if (!(error instanceof IssueQError)) throw error;
+          outcome = { ...outcome, status: "FAILED", exitCode: 1, summary: error.message, reason: "preparation_projection_rejected",
+            resultJson: { ...outcome.resultJson, error: { code: error.code, message: error.message, details: error.details } } };
+          this.db.prepare("UPDATE run_finalizations SET outcome_json = ? WHERE run_id = ?").run(JSON.stringify(outcome), runId);
+        }
+      }
+      if (!isTerminalAgentRunStatus(current.status)) this.transitionRun(runId, outcome.status, {
+        exitCode: outcome.exitCode, outputCommit: outcome.outputCommit, summary: outcome.summary, resultJson: outcome.resultJson,
+      });
+      else if (current.status === "COMPLETED" && outcome.status === "COMPLETED" && !current.outputCommit && outcome.outputCommit) this.transitionRun(runId, "COMPLETED", { outputCommit: outcome.outputCommit });
       const successful = outcome.status === "COMPLETED";
       if ((current.role === "coding" || current.role === "repair") && successful && outcome.outputCommit) {
         const resultValid = this.isRunInputCurrent(runId);
@@ -1678,7 +1702,6 @@ export class IssueQService {
         }
       } else if (current.role === "prep" && successful && outcome.preparation && !newer &&
           (task.status === "PREPARING" || task.status === "REPREPARING")) {
-        this.recordPreparedManifest(task.id, outcome.preparation.baseSnapshotId, outcome.preparation.manifest);
         this.transitionTask(task.id, "PREPARED", { reason: "prep_completed", extraPayload: { runId, baseSnapshotId: outcome.preparation.baseSnapshotId } });
         const deps = this.checkTaskDependencies(task.id, "action", { requireQaForDependencies: outcome.requireQaForDependencies });
         if (!deps.satisfied) this.transitionTask(task.id, "WAITING_DEPENDENCY", { reason: "action_deps_unmet", extraPayload: { blockingTaskIds: deps.blockingTaskIds } });
@@ -1740,7 +1763,12 @@ export class IssueQService {
     artifacts: ArtifactRecord[];
     readSets: ReadSetRecord[];
   } {
-    return this.snapshots.recordPreparedManifest(taskId, baseSnapshotId, manifest);
+    const parsed = PreparedManifestSchema.parse(manifest);
+    if (parsed.mode === "patch" || parsed.artifacts.some(artifact => artifact.logicalKey !== undefined || artifact.read_set !== undefined || artifact.dependsOn !== undefined)) return this.artifactGraph.record(taskId, baseSnapshotId, parsed);
+    return this.db.transaction(() => {
+      this.artifactGraph.clear(taskId);
+      return this.snapshots.recordPreparedManifest(taskId, baseSnapshotId, parsed);
+    })();
   }
 
   getTaskPreparation(taskId: string): TaskPreparationRecord | null {
@@ -1796,7 +1824,8 @@ export class IssueQService {
         });
       }
 
-      const decision = SnapshotValidator.validate({
+      const graph = Object.keys(this.artifactGraph.getHeads(taskId)).length > 0;
+      const decision = graph ? this.artifactGraph.validate(taskId, targetSnapshot) : SnapshotValidator.validate({
         baseSnapshot,
         targetSnapshot,
         readSets,
@@ -1810,7 +1839,7 @@ export class IssueQService {
       this.db.prepare("UPDATE task_preparations SET validated_snapshot_id = ? WHERE task_id = ?")
         .run(decision.valid ? targetSnapshot.id : null, taskId);
 
-      this.db
+      if (!graph) this.db
         .prepare(
           `UPDATE artifacts
            SET status = ?
@@ -1826,6 +1855,7 @@ export class IssueQService {
           invalidatedReadSets: decision.invalidatedReadSets,
           boundaryViolations: decision.boundaryViolations,
           deferredRefreshed: decision.deferredRefreshed,
+          ...(graph ? { invalidatedArtifactKeys: decision.invalidatedArtifactKeys, reusedArtifactKeys: decision.reusedArtifactKeys } : {}),
         },
       });
 
@@ -1842,6 +1872,7 @@ export class IssueQService {
           boundaryViolations: decision.boundaryViolations,
           deferredRefreshed: decision.deferredRefreshed,
           reasons: decision.reasons,
+          ...(graph ? { invalidatedArtifactKeys: decision.invalidatedArtifactKeys, reusedArtifactKeys: decision.reusedArtifactKeys } : {}),
         },
       });
 
@@ -1857,6 +1888,7 @@ export class IssueQService {
         boundaryViolations: decision.boundaryViolations,
         deferredRefreshed: decision.deferredRefreshed,
         reasons: decision.reasons,
+        ...(graph ? { invalidatedArtifactKeys: decision.invalidatedArtifactKeys, reusedArtifactKeys: decision.reusedArtifactKeys } : {}),
       };
     });
 

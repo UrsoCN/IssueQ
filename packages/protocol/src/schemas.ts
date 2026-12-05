@@ -54,6 +54,7 @@ export const TaskResultStateSchema = z.object({ valid: z.boolean(), runId: z.str
 export type TaskResultState = z.infer<typeof TaskResultStateSchema>;
 
 export const ExecutionInputSchema = z.object({
+  artifactVersions: z.array(z.object({ taskId: z.string(), logicalKey: z.string(), id: z.string(), contentHash: z.string().nullable() })).optional(),
   taskId: z.string(),
   rootCommit: z.string().nullable(),
   dependencies: z.array(z.object({ taskId: z.string(), commit: z.string(), resultValid: z.boolean() })),
@@ -641,6 +642,9 @@ export const SnapshotListInputSchema = z.object({
 export type SnapshotListInput = z.input<typeof SnapshotListInputSchema>;
 
 export const ArtifactRecordSchema = z.object({
+  logicalKey: z.string().optional(),
+  version: z.number().int().positive().optional(),
+  validatedSnapshotId: z.string().nullable().optional(),
   contentHash: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
   id: z.string(),
   taskId: z.string(),
@@ -674,15 +678,20 @@ export const ReadSetImportanceSchema = z.enum(["critical", "medium", "low"]);
 export type ReadSetImportance = z.infer<typeof ReadSetImportanceSchema>;
 
 export const ReadSetEntryInputSchema = z.object({
-  resourceUri: RepositoryFileSchema,
+  resourceKind: z.enum(["file", "directory", "contract"]).optional(),
+  resourceUri: RepositoryPathSchema,
   resourceHash: z.string().min(1).optional(),
   importance: ReadSetImportanceSchema.default("medium"),
   readPolicy: ReadPolicySchema.default("eager"),
   artifactId: z.string().min(1).nullable().optional(),
+}).superRefine((read, ctx) => {
+  if (read.resourceUri === "." && read.resourceKind !== "directory") ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["resourceUri"], message: "Only directory inputs may name the repository root" });
+  if (read.readPolicy === "deferred" && read.resourceKind && read.resourceKind !== "file") ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["readPolicy"], message: "Deferred refresh supports file resources only" });
 });
 export type ReadSetEntryInput = z.input<typeof ReadSetEntryInputSchema>;
 
 export const ReadSetRecordSchema = z.object({
+  resourceKind: z.enum(["file", "directory", "contract"]).optional(),
   id: z.string(),
   taskId: z.string(),
   artifactId: z.string().nullable(),
@@ -696,12 +705,17 @@ export const ReadSetRecordSchema = z.object({
 export type ReadSetRecord = z.infer<typeof ReadSetRecordSchema>;
 
 export const PreparedManifestArtifactSchema = z.object({
+  logicalKey: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/).optional(),
+  read_set: z.array(ReadSetEntryInputSchema).optional(),
+  dependsOn: z.array(z.string().min(1)).optional(),
   contentHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   kind: ArtifactKindSchema,
   contentPath: z.string().min(1),
 });
 
 export const PreparedManifestSchema = z.object({
+  mode: z.enum(["full", "patch"]).optional(),
+  expectedHeads: z.record(z.string(), z.string().min(1)).optional(),
   snapshotId: z.string().min(1).optional(),
   artifacts: z.array(PreparedManifestArtifactSchema).default([]),
   read_set: z.array(ReadSetEntryInputSchema).default([]),
@@ -720,6 +734,7 @@ export const PreparationReportSchema = PreparedManifestSchema.extend({
 });
 
 export const TaskPreparationRecordSchema = z.object({
+  reprepare: z.object({ targetSnapshotId: z.string(), invalidKeys: z.array(z.string()), expectedHeads: z.record(z.string(), z.string()) }).nullable().optional(),
   taskId: z.string(),
   baseSnapshotId: z.string(),
   validatedSnapshotId: z.string().nullable().default(null),
@@ -735,11 +750,20 @@ export type TaskPreparationRecord = z.infer<typeof TaskPreparationRecordSchema>;
 export const ActionInputManifestSchema = z.object({
   version: z.literal(1), taskId: z.string(), runId: z.string(),
   snapshotId: z.string(), gitCommit: z.string(), preparationSnapshotId: z.string(),
-  artifacts: z.array(z.object({ id: z.string(), kind: ArtifactKindSchema, contentPath: z.string(), contentHash: z.string().regex(/^[a-f0-9]{64}$/) })),
+  artifacts: z.array(z.object({ id: z.string(), logicalKey: z.string().optional(), version: z.number().int().positive().optional(), kind: ArtifactKindSchema, contentPath: z.string(), contentHash: z.string().regex(/^[a-f0-9]{64}$/) })),
   assumptions: z.array(z.string()),
   deferredResources: z.array(z.object({ resourceUri: z.string(), resourceHash: z.string().nullable(), contentPath: z.string().nullable() })),
 });
 export type ActionInputManifest = z.infer<typeof ActionInputManifestSchema>;
+
+export const ReprepareInputManifestSchema = z.object({
+  version: z.literal(1), taskId: z.string(), runId: z.string(), targetSnapshotId: z.string(),
+  invalidKeys: z.array(z.string()), expectedHeads: z.record(z.string(), z.string()),
+  executionInput: ExecutionInputSchema,
+  retainedArtifacts: z.array(z.object({ id: z.string(), logicalKey: z.string(), version: z.number().int().positive(),
+    snapshotId: z.string(), contentPath: z.string(), contentHash: z.string().regex(/^[a-f0-9]{64}$/), dependsOn: z.array(z.string()) })),
+});
+export type ReprepareInputManifest = z.infer<typeof ReprepareInputManifestSchema>;
 
 export const TaskPrepareInputSchema = z.object({
   idempotencyKey: z.string().min(1).max(200).optional(),
@@ -759,6 +783,8 @@ export const TaskValidateInputSchema = z.object({
 export type TaskValidateInput = z.input<typeof TaskValidateInputSchema>;
 
 export const TaskValidationOutputSchema = z.object({
+  invalidatedArtifactKeys: z.array(z.string()).optional(),
+  reusedArtifactKeys: z.array(z.string()).optional(),
   taskId: z.string(),
   valid: z.boolean(),
   baseSnapshotId: z.string(),

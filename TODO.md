@@ -1,6 +1,6 @@
 # IssueQ 近期实施计划（TODO）
 
-> 架构与接口约定见 `DESIGN.md`，已完成记录见 `RELEASE_NOTE.md`（Milestone 0–2 / Tags `0.1`–`0.3`；P1 / P2 Review 与运维补强 / Tag `0.4`；Milestone 3–4 / 未发布）。
+> 架构与接口约定见 `DESIGN.md`，已完成记录见 `RELEASE_NOTE.md`（Milestone 0–2 / Tags `0.1`–`0.3`；P1 / P2 Review 与运维补强 / Tag `0.4`；Milestone 3–5 / 未发布）。
 > 策略：优先以 **Core + Supervisor Daemon + CLI (`--json`) + Skills** 跑通最小闭环，严格保持交互层薄封装，为后续 MCP / dsh-plugin 留出平滑扩展面。
 
 ---
@@ -8,13 +8,6 @@
 ## 实施顺序与验收
 
 以 0.4 为基线，先完成自动工程闭环，再实现安全交付与认知产物优化。以下只保留未完成任务；完成后移入 `RELEASE_NOTE.md`。每项先固化行为回归，里程碑通过全量测试、覆盖率与 release 门禁后提交。
-
-## Milestone 5 — Artifact DAG 与局部重算（原 Phase 3）
-
-- [ ] **M5.1 — 产物身份与依赖建模**：稳定逻辑键、不可变版本、明确的 Read Set 归属与 Artifact → Artifact 边，环检测及旧清单兼容；采用文件 / 目录 / 契约哈希，外部代码图按需接入。
-- [ ] **M5.2 — 选择性失效**：按变更资源传播失效子图，为每个产物记录有效输入版本；缺失依赖声明或边界不确定时保守失效，禁止静默复用旧认知。
-- [ ] **M5.3 — 局部 Reprepare 与交付**：只重算失效子图并复用未受影响版本；Action 清单组装有效产物，验证 / 重算 / GC / 启动竞争仍满足原子性与引用保护。
-- [ ] **M5.4 — 行为验收与 Skill 更新**：覆盖两份独立产物、传递失效、契约边界、deferred 刷新、多轮重算及重启；更新 Preparation / Worker 指南并验证实际消费内容。
 
 ## 推测测量与优化（原 Phase 6，贯穿上述里程碑）
 

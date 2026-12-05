@@ -239,12 +239,14 @@ export class DependencyChecker {
   }
 
   private loadCurrentArtifacts(): Set<string> {
+    const graph = this.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'artifact_heads'").get();
     const rows = this.db.prepare(`SELECT DISTINCT a.task_id, a.kind FROM artifacts a
       JOIN tasks t ON t.id = a.task_id JOIN snapshots s ON s.id = a.snapshot_id
       LEFT JOIN task_preparations p ON p.task_id = a.task_id
       WHERE a.status = 'VALID' AND (
-        (a.snapshot_id = p.base_snapshot_id AND p.validated_snapshot_id IS NOT NULL)
-        OR (s.kind = 'task_result' AND s.git_commit = t.head_commit)
+        (a.snapshot_id = p.base_snapshot_id AND p.validated_snapshot_id IS NOT NULL ${graph ? "AND a.logical_key IS NULL" : ""})
+        ${graph ? "OR (EXISTS (SELECT 1 FROM artifact_heads h WHERE h.artifact_id = a.id) AND a.validated_snapshot_id = p.validated_snapshot_id)" : ""}
+        OR (s.kind = 'task_result' AND s.git_commit = t.head_commit ${graph ? "AND a.logical_key IS NULL" : ""})
       )`).all() as Array<{ task_id: string; kind: string }>;
     return new Set(rows.filter(row => !this.invalidResults.has(row.task_id)).map(row => JSON.stringify([row.task_id, row.kind])));
   }

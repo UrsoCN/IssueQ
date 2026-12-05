@@ -29,6 +29,14 @@ export function captureExecutionInput(db: IssueQDatabase, taskId: string, rootCo
     for (let index = adjacent.length - 1; index >= 0; index--) stack.push({ id: adjacent[index]!.depends_on_task_id, expanded: false });
   }
   const actionEdges = edges.filter(edge => visited.has(edge.task_id)).map(edge => ({ taskId: edge.task_id, dependsOnTaskId: edge.depends_on_task_id, requiredArtifactType: edge.required_artifact_type }));
-  const inputKey = crypto.createHash("sha256").update(JSON.stringify({ rootCommit, dependencies, actionEdges })).digest("hex");
-  return { taskId, rootCommit, dependencies, actionEdges, inputKey };
+  const artifactVersions: NonNullable<ExecutionInput["artifactVersions"]> = [];
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'artifact_heads'").get()) {
+    const heads = db.prepare(`SELECT a.task_id AS taskId, h.logical_key AS logicalKey, a.id, a.content_hash AS contentHash
+      FROM artifact_heads h JOIN artifacts a ON a.id = h.artifact_id ORDER BY h.task_id, h.logical_key`).all() as typeof artifactVersions;
+    artifactVersions.push(...heads.filter(head => visited.has(head.taskId)));
+  }
+  // Keep released legacy keys byte-for-byte stable when no graph versions are involved.
+  const graphInput = artifactVersions.length ? { artifactVersions } : {};
+  const inputKey = crypto.createHash("sha256").update(JSON.stringify({ rootCommit, dependencies, actionEdges, ...graphInput })).digest("hex");
+  return { taskId, rootCommit, dependencies, actionEdges, ...graphInput, inputKey };
 }

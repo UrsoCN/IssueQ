@@ -326,6 +326,28 @@ const MIGRATIONS: readonly Migration[] = [
     name: "014_qa_specification_binding",
     sql: `ALTER TABLE qa_runs ADD COLUMN specification_key TEXT;`,
   },
+  {
+    version: 15,
+    name: "015_immutable_artifact_graph",
+    sql: `
+      ALTER TABLE artifacts ADD COLUMN logical_key TEXT;
+      ALTER TABLE artifacts ADD COLUMN version INTEGER;
+      ALTER TABLE artifacts ADD COLUMN validated_snapshot_id TEXT REFERENCES snapshots(id);
+      ALTER TABLE artifacts ADD COLUMN declaration_json TEXT;
+      CREATE UNIQUE INDEX artifacts_logical_version ON artifacts(task_id, logical_key, version);
+      CREATE TABLE artifact_heads (
+        task_id TEXT NOT NULL REFERENCES tasks(id), logical_key TEXT NOT NULL,
+        artifact_id TEXT NOT NULL UNIQUE REFERENCES artifacts(id), PRIMARY KEY(task_id, logical_key)
+      );
+      CREATE TABLE artifact_dependencies (
+        artifact_id TEXT NOT NULL REFERENCES artifacts(id), depends_on_artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+        PRIMARY KEY(artifact_id, depends_on_artifact_id)
+      );
+      CREATE INDEX artifact_consumers ON artifact_dependencies(depends_on_artifact_id);
+      ALTER TABLE read_sets ADD COLUMN resource_kind TEXT NOT NULL DEFAULT 'file';
+      ALTER TABLE task_preparations ADD COLUMN reprepare_json TEXT;
+    `,
+  },
 ];
 
 export type IssueQDatabase = Database.Database;

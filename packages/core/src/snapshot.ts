@@ -22,6 +22,7 @@ import {
 } from "@issueq/protocol";
 import type { IssueQDatabase } from "./db.js";
 import type { EventStore } from "./event-store.js";
+import { snapshotResourceHash } from "./validator.js";
 
 interface SnapshotRow {
   kind: SnapshotRecord["kind"];
@@ -34,6 +35,9 @@ interface SnapshotRow {
 }
 
 interface ArtifactRow {
+  logical_key?: string | null;
+  version?: number | null;
+  validated_snapshot_id?: string | null;
   content_hash: string | null;
   id: string;
   task_id: string;
@@ -45,6 +49,7 @@ interface ArtifactRow {
 }
 
 interface ReadSetRow {
+  resource_kind?: ReadSetRecord["resourceKind"];
   id: string;
   task_id: string;
   artifact_id: string | null;
@@ -57,6 +62,7 @@ interface ReadSetRow {
 }
 
 interface TaskPreparationRow {
+  reprepare_json?: string | null;
   validated_snapshot_id: string | null;
   task_id: string;
   base_snapshot_id: string;
@@ -88,6 +94,7 @@ function rowToSnapshot(row: SnapshotRow): SnapshotRecord {
 
 function rowToArtifact(row: ArtifactRow): ArtifactRecord {
   return {
+    ...(row.logical_key ? { logicalKey: row.logical_key, version: row.version!, validatedSnapshotId: row.validated_snapshot_id ?? null } : {}),
     contentHash: row.content_hash,
     id: row.id,
     taskId: row.task_id,
@@ -107,6 +114,7 @@ function rowToReadSet(row: ReadSetRow): ReadSetRecord {
     snapshotId: row.snapshot_id,
     resourceUri: normalizeRepositoryPath(row.resource_uri),
     resourceHash: row.resource_hash,
+    ...(row.resource_kind && row.resource_kind !== "file" ? { resourceKind: row.resource_kind } : {}),
     importance: row.importance,
     readPolicy: row.read_policy,
     createdAt: row.created_at,
@@ -115,6 +123,7 @@ function rowToReadSet(row: ReadSetRow): ReadSetRecord {
 
 function rowToTaskPreparation(row: TaskPreparationRow): TaskPreparationRecord {
   return {
+    ...(row.reprepare_json ? { reprepare: JSON.parse(row.reprepare_json) as TaskPreparationRecord["reprepare"] } : {}),
     taskId: row.task_id,
     baseSnapshotId: row.base_snapshot_id,
     validatedSnapshotId: row.validated_snapshot_id,
@@ -400,6 +409,12 @@ export class SnapshotManager {
   }
 
   listPreparationArtifacts(taskId: string): ArtifactRecord[] {
+    const graph = this.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'artifact_heads'").get();
+    if (graph && this.db.prepare("SELECT 1 FROM artifact_heads WHERE task_id = ?").get(taskId)) {
+      return (this.db.prepare(`SELECT a.* FROM artifacts a JOIN artifact_heads h ON h.artifact_id = a.id
+        JOIN task_preparations p ON p.task_id = h.task_id
+        WHERE h.task_id = ? AND a.status = 'VALID' AND a.validated_snapshot_id = p.validated_snapshot_id ORDER BY h.logical_key`).all(taskId) as ArtifactRow[]).map(rowToArtifact);
+    }
     return (this.db.prepare(`SELECT a.* FROM artifacts a JOIN task_preparations p
       ON p.task_id = a.task_id AND p.base_snapshot_id = a.snapshot_id
       WHERE a.task_id = ? AND a.status = 'VALID' ORDER BY a.rowid`).all(taskId) as ArtifactRow[]).map(rowToArtifact);
@@ -453,7 +468,7 @@ export class SnapshotManager {
       }
 
       // Replace task read_sets with fresh entries anchored to baseSnapshot
-      this.db.prepare("DELETE FROM read_sets WHERE task_id = ?").run(taskId);
+      this.db.prepare("DELETE FROM read_sets WHERE task_id = ? AND (artifact_id IS NULL OR artifact_id IN (SELECT id FROM artifacts WHERE logical_key IS NULL))").run(taskId);
       const readSets: ReadSetRecord[] = [];
       const defaultArtifactId = artifacts[0]?.id ?? null;
 
@@ -461,8 +476,7 @@ export class SnapshotManager {
         const rsId = makeId("RS");
         const resolvedHash =
           entry.resourceHash ??
-          snapshot.manifest.files[entry.resourceUri] ??
-          "MISSING";
+          snapshotResourceHash(snapshot, entry.resourceUri, entry.resourceKind);
         const artifactId =
           entry.artifactId !== undefined ? entry.artifactId : defaultArtifactId;
 
@@ -470,8 +484,8 @@ export class SnapshotManager {
           .prepare(
             `INSERT INTO read_sets (
                id, task_id, artifact_id, snapshot_id, resource_uri, resource_hash,
-               importance, read_policy, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               importance, read_policy, created_at, resource_kind
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             rsId,
@@ -483,6 +497,7 @@ export class SnapshotManager {
             entry.importance,
             entry.readPolicy,
             now,
+            entry.resourceKind ?? "file",
           );
 
         const row = this.db
@@ -504,6 +519,7 @@ export class SnapshotManager {
            ) VALUES (?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(task_id) DO UPDATE SET
              validated_snapshot_id = NULL,
+             reprepare_json = NULL,
              base_snapshot_id = excluded.base_snapshot_id,
              manifest_json = excluded.manifest_json,
              watched_boundaries_json = excluded.watched_boundaries_json,
@@ -557,8 +573,10 @@ export class SnapshotManager {
   }
 
   listReadSets(taskId: string): ReadSetRecord[] {
+    const graph = this.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'artifact_heads'").get();
+    const currentOnly = graph && this.db.prepare("SELECT 1 FROM artifact_heads WHERE task_id = ?").get(taskId);
     const rows = this.db
-      .prepare("SELECT * FROM read_sets WHERE task_id = ? ORDER BY created_at ASC")
+      .prepare(`SELECT * FROM read_sets WHERE task_id = ? ${currentOnly ? "AND artifact_id IN (SELECT artifact_id FROM artifact_heads WHERE task_id = read_sets.task_id)" : graph ? "AND (artifact_id IS NULL OR artifact_id IN (SELECT id FROM artifacts WHERE logical_key IS NULL))" : ""} ORDER BY created_at ASC, rowid`)
       .all(taskId) as ReadSetRow[];
     return rows.map(row => {
       const record = rowToReadSet(row);

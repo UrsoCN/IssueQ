@@ -2,6 +2,17 @@
 
 本文档归档已完成的里程碑；未完成工作仅保留在 `TODO.md`。版本与 Tag 规则见 `README.md` 与 `AGENTS.md`。
 
+## 未发布 — Milestone 5 Artifact DAG 与局部重准备（2026-12-06）
+
+- **不可变产物图**：稳定逻辑键、版本 heads、精确 Artifact 输入边与 inline Read Set 归属；文件 / 目录成员 / 契约哈希及跨版本环检测，旧全量清单兼容。
+- **选择性复用与过时保护**：逐产物验证、保守契约 / 缺失声明检查、传递失效与外部消费者结果撤销；保留版本记录独立 source / validated Snapshot，Action 输入绑定当前不可变版本。
+- **实际局部交付**：持久化失效子图和 expectedHeads，Prep 接收 SHA-256-verified retained bytes，只替换失效版本；启动 / 激活 / 晚到报告重验，拒绝后终结 Run 并释放 pin，引用与 GC 互斥保护。
+- **验收与升级**：追加 migration 015；48 个测试文件 / 237 个用例、build/typecheck/lint/覆盖率及 release 门禁（OpenCode / DeepSeek Harness 真实 Coding → QA smoke）通过，覆盖多轮局部重算、实际 Action / deferred 内容、外部传播、原子回滚、晚到结果、启动竞争、重启及 GC。Preparation / Worker Skills 已更新并校验，详细契约见 `docs/ARTIFACTS.md`。
+
+M5.1–M5.4 已完成，未创建新发布 Tag；推测测量与优化 B1–B3 仍保留在 `TODO.md`。
+
+---
+
 ## 未发布 — Milestone 4 安全集成与交付（2026-12-06）
 
 - **独立集成领域**：持久化请求、不可变候选 / CI、精确审批及交付意图；CLI / RPC `integration request/status/list/approve` 与离线总览。同目标 action/integration 上游按匹配 source 版本交付后解锁，支持逆序请求与多目标。

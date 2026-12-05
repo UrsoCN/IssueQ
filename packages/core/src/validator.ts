@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type {
   ReadSetRecord,
   SnapshotRecord,
@@ -6,12 +7,24 @@ import type {
 import { normalizeRepositoryPath as normalizePath } from "@issueq/protocol";
 
 export interface ValidationDecision {
+  invalidatedArtifactKeys?: string[];
+  reusedArtifactKeys?: string[];
   valid: boolean;
   changedFiles: string[];
   invalidatedReadSets: string[];
   boundaryViolations: string[];
   deferredRefreshed: string[];
   reasons: string[];
+}
+
+/** Hash the declared resource, including directory membership additions/deletions. */
+export function snapshotResourceHash(snapshot: SnapshotRecord, uri: string, kind: ReadSetRecord["resourceKind"] = "file"): string {
+  const normalized = normalizePath(uri);
+  if (kind === "directory") {
+    const entries = Object.entries(snapshot.manifest.files).filter(([file]) => matchesBoundary(file, normalized)).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+    return crypto.createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+  }
+  return (kind === "contract" ? snapshot.manifest.contractHashes[normalized] : undefined) ?? snapshot.manifest.files[normalized] ?? "MISSING";
 }
 
 const CONTRACT_FILE_PATTERNS: readonly RegExp[] = [
@@ -92,7 +105,7 @@ export class SnapshotValidator {
       preparation.deferredResources.map(normalizePath),
     );
     for (const rs of readSets) {
-      if (rs.readPolicy === "deferred") {
+      if (rs.readPolicy === "deferred" && (!rs.resourceKind || rs.resourceKind === "file")) {
         deferredSet.add(normalizePath(rs.resourceUri));
       }
     }
@@ -110,13 +123,13 @@ export class SnapshotValidator {
     const readModuleDirs = new Set<string>();
     for (const rs of readSets) {
       const uri = normalizePath(rs.resourceUri);
-      const dir = parentDir(uri);
+      const dir = rs.resourceKind === "directory" ? `${uri}/` : parentDir(uri);
       if (dir) readModuleDirs.add(dir);
 
-      const targetHash = targetSnapshot.manifest.files[uri] ?? "MISSING";
+      const targetHash = snapshotResourceHash(targetSnapshot, uri, rs.resourceKind);
       const fileChanged = targetHash !== rs.resourceHash || changedSet.has(uri);
 
-      if (rs.readPolicy === "deferred" || deferredSet.has(uri)) {
+      if ((!rs.resourceKind || rs.resourceKind === "file") && (rs.readPolicy === "deferred" || deferredSet.has(uri))) {
         if (fileChanged && !deferredRefreshedSet.has(uri)) {
           deferredRefreshedSet.add(uri);
           deferredRefreshed.push(uri);

@@ -7,6 +7,7 @@ import {
   ResourceScoreboard,
   isTerminalAgentRunStatus,
   isTerminalQARunStatus,
+  snapshotResourceHash,
 } from "@issueq/core";
 import {
   WorktreeManager,
@@ -33,6 +34,7 @@ import {
   IssueQError,
   JsonRpcRequestSchema,
   PreparationReportSchema,
+  ReprepareInputManifestSchema,
   QAReportSchema,
   QaGetInputSchema,
   QaListInputSchema,
@@ -74,6 +76,7 @@ import {
   type TaskStatus,
   type WorkflowStatusOutput,
 } from "@issueq/protocol";
+import { prepareReprepareInput, assertReprepareInputCurrent } from "./reprepare-input.js";
 import {
   AdapterRegistry,
   CliAgentAdapter,
@@ -471,14 +474,21 @@ export class SupervisorDaemon {
     }
     if (manifest.snapshotId !== entry.baseSnapshotId) return fail("Preparation report snapshotId does not match the pinned input");
     const snapshot = this.service.getSnapshot(entry.baseSnapshotId!);
-    manifest.read_set = manifest.read_set.map((read) => {
+    if (manifest.mode === "patch") {
+      const inputPath = path.join(this.service.paths.artifactsDir, entry.runId, "reprepare", "input.json");
+      try { assertReprepareInputCurrent(this.service, ReprepareInputManifestSchema.parse(JSON.parse(fs.readFileSync(inputPath, "utf8")))); }
+      catch (error) { return fail("Partial Reprepare input is no longer current", { cause: toIssueQError(error).message }); }
+    }
+    const verifyRead = (read: PreparedManifest["read_set"][number]) => {
       const resourceUri = read.resourceUri; // PreparationReportSchema canonicalizes all repository paths.
-      const hash = snapshot.manifest.files[resourceUri];
-      if (read.readPolicy === "eager" && (!hash || (read.resourceHash && read.resourceHash !== hash))) {
+      const hash = snapshotResourceHash(snapshot, resourceUri, read.resourceKind);
+      if ((read.resourceHash && read.resourceHash !== hash) || (read.readPolicy === "eager" && hash === "MISSING")) {
         return fail("Read Set hash does not match the pinned Snapshot", { resourceUri, expected: hash, actual: read.resourceHash });
       }
-      return { ...read, resourceUri, ...(hash ? { resourceHash: hash } : {}) };
-    });
+      return { ...read, resourceUri, resourceHash: hash };
+    };
+    manifest.read_set = manifest.read_set.map(verifyRead);
+    manifest.artifacts = manifest.artifacts.map(artifact => ({ ...artifact, ...(artifact.read_set ? { read_set: artifact.read_set.map(verifyRead) } : {}) }));
     // Archive validated files before the temporary Prep worktree is removed.
     const sources = manifest.artifacts.map((artifact) => {
       const source = path.resolve(entry.workspace, artifact.contentPath);
@@ -494,6 +504,7 @@ export class SupervisorDaemon {
       const contentPath = path.join(archive, `${index}-${path.basename(sources[index]!)}`);
       fs.copyFileSync(sources[index]!, contentPath);
       const contentHash = crypto.createHash("sha256").update(fs.readFileSync(contentPath)).digest("hex");
+      if (artifact.contentHash && artifact.contentHash !== contentHash) return fail("Artifact hash does not match its reported bytes", { contentPath });
       return { ...artifact, contentPath, contentHash };
     });
     return manifest;
@@ -1152,6 +1163,10 @@ export class SupervisorDaemon {
       const wt = await wtManager.create({ name: `prep-${input.taskId}-${run.id}`, baseRef: baseSnapshot.gitCommit });
       workspace = wt.path;
       createdWorktree = true;
+      const rootCommit = await getHeadCommit(repoRoot);
+      if (!rootCommit) throw new IssueQError("GIT_ERROR", "Reprepare requires committed HEAD");
+      const partial = task.status === "REPREPARING" ? prepareReprepareInput(this.service, task.id, run.id, baseSnapshot, rootCommit) : null;
+      const assertInputs = () => { this.assertStartupState(run.id); if (partial) assertReprepareInputCurrent(this.service, partial.manifest); };
 
       this.service.transitionRun(run.id, "STARTING", {
         worktreePath: workspace,
@@ -1167,6 +1182,7 @@ export class SupervisorDaemon {
         extra: {
           ISSUEQ_BASE_SNAPSHOT_ID: baseSnapshot.id,
           ISSUEQ_PREP_MANIFEST_PATH: prepManifestPath,
+          ...(partial ? { ISSUEQ_REPREPARE_INPUT_PATH: partial.manifestPath } : {}),
         },
       });
 
@@ -1199,8 +1215,9 @@ export class SupervisorDaemon {
         });
       }
 
-      await handle.activate?.(() => this.assertStartupState(run.id));
-      this.assertStartupState(run.id);
+      if (partial && await getHeadCommit(repoRoot) !== rootCommit) throw new IssueQError("DEPENDENCY_UNSATISFIED", "HEAD changed before partial Prep activation");
+      await handle.activate?.(assertInputs);
+      assertInputs();
       const entry: ActiveRunEntry = {
         runId: run.id,
         taskId: input.taskId,
@@ -1556,6 +1573,13 @@ export class SupervisorDaemon {
         throw new IssueQError("INVALID_INPUT", "Preparation modified tracked files or created a commit", { stage: "preparation_readonly", runId: entry.runId });
       }
       const manifest = this.readStructuredPrepManifest(entry);
+      if (manifest.mode === "patch") {
+        const partial = ReprepareInputManifestSchema.parse(JSON.parse(fs.readFileSync(path.join(this.service.paths.artifactsDir, entry.runId, "reprepare", "input.json"), "utf8")));
+        if (await getHeadCommit(this.service.paths.repoRoot) !== partial.executionInput.rootCommit) {
+          throw new IssueQError("DEPENDENCY_UNSATISFIED", "Repository input moved while partial Prep was running", { runId: entry.runId });
+        }
+        assertReprepareInputCurrent(this.service, partial);
+      }
       outcome.preparation = { baseSnapshotId: entry.baseSnapshotId!, manifest: { ...manifest, snapshotId: entry.baseSnapshotId! } };
     } else if (entry.role === "integrator") {
       const record = this.service.integrations.forRun(entry.runId);

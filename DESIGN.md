@@ -259,6 +259,7 @@ Scheduler 以事件驱动 + 定时 Tick（例如每 1s）运行，完全确定�
 - **Snapshot 发布不阻塞旧 Reader**：Writer（某任务的 Action/Integration）生成新 Commit 与新 Snapshot `V2` 时，正在读取 `V1` 的 Preparation Worker 继续执行，不被中断。
 - **Reader 生命周期（Review R3）**：Prep / Action 通过持久化 `snapshot_pins` 按 runId 持有输入，重复释放是幂等操作，引用数不得低于活跃 pin 数。取消、超时、完成及恢复竞争同一个 finalizer，进程停止后释放读取引用，统一归还配额并删除临时 Prep / QA 工作区；正常停止等待未完成启动回滚后再关闭数据库。用户取消 Prep 将 Task 置 `BLOCKED`，不消耗重试次数；显式恢复 `READY` 后重新准备。
 - **Read Set 与 Artifact DAG**：Preparation 阶段的 Agent 通过 Skill 规范产出结构化 `PreparedManifest`，显式声明每个 Artifact 依赖的资源 URI、读取时的哈希与 `read_policy`（`eager / selective / deferred`）。
+- **不可变版本与局部重算（Milestone 5）**：`artifact_heads(task_id, logical_key)` 指向不可变 Artifact 版本，`artifact_dependencies` 固定输入版本 ID，Read Sets 按版本归属。文件 / 目录成员集合 / 契约哈希与保守边界检查逐产物判定并传播失效；遗漏输入数组保守失效。REPREPARING 持久化目标 / invalidKeys / expectedHeads，Worker 接收 verified retained bytes，只替换精确失效子图；激活与晚到报告重验上下文，拒绝后原子终结并释放 pin。保留产物保存原 source Snapshot 与独立 validatedSnapshot，Action 和依赖门禁只选当前有效版本；输入版本替换撤销旧结果。旧全量清单和无图执行哈希兼容，详见 `docs/ARTIFACTS.md`。
 - **防静默脏读（Read Set 完整性保护）**：
   - 仅依赖 LLM 自觉声明 `read_set` 存在漏报风险，可能导致 `VALIDATING` 误判为 `VALID`（Silent Stale Read）。
   - 引擎采用**保守防御策略**：Preparation 除具体文件外须声明所属模块目录/契约文件边界；`VALIDATING` 不仅核对声明文件的哈希，还检查上游变更文件是否触及同目录契约/公共类型文件；后续可结合只读工具审计日志自动捕获实际读取的文件集合，逐步替代纯自报。
