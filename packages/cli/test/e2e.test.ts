@@ -7,15 +7,18 @@ import { afterEach, describe, expect, it } from "vitest";
 import { getHeadCommit, resolveRef, runGit } from "@issueq/git";
 import type {
   AgentRunRecord,
+  ArtifactRecord,
   DaemonStatusOutput,
   EventReadOutput,
   QARunRecord,
   QaSubmitOutput,
   ResponseEnvelope,
   SchedulerStateOutput,
+  SnapshotRecord,
   TaskDependencyCheckOutput,
   TaskDependencyRecord,
   TaskRecord,
+  TaskValidationOutput,
   WorkflowInitOutput,
   WorkflowStatusOutput,
 } from "@issueq/protocol";
@@ -685,5 +688,180 @@ describe("@issueq/cli cross-process E2E", () => {
       "--json",
     ]);
     expect(schedStatus.body.ok).toBe(true);
+  }, 25_000);
+
+  it("supports Milestone 2 snapshot, artifact, task prepare, and task validate CLI commands", async () => {
+    const repo = await makeTempGitRepo();
+    await runCliJson(["init", "--cwd", repo, "--json"]);
+
+    const snap1Res = await runCliJson<SnapshotRecord>([
+      "snapshot",
+      "create",
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(snap1Res.body.ok).toBe(true);
+    if (!snap1Res.body.ok) return;
+    const snap1Id = snap1Res.body.data.id;
+    expect(snap1Res.body.data.manifest.files["README.md"]).toMatch(/^[0-9a-f]{40}$/);
+
+    const snapGetRes = await runCliJson<SnapshotRecord>([
+      "snapshot",
+      "get",
+      snap1Id,
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(snapGetRes.body.ok).toBe(true);
+
+    // Create upstream A and downstream B (B depends on A)
+    await runCliJson([
+      "task",
+      "create",
+      "--cwd",
+      repo,
+      "--id",
+      "UP-A",
+      "--title",
+      "Upstream A",
+      "--json",
+    ]);
+    await runCliJson([
+      "task",
+      "create",
+      "--cwd",
+      repo,
+      "--id",
+      "DOWN-B",
+      "--title",
+      "Downstream B",
+      "--json",
+    ]);
+    await runCliJson([
+      "task",
+      "dep",
+      "add",
+      "DOWN-B",
+      "--on",
+      "UP-A",
+      "--stage",
+      "action",
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+
+    // Register a manual artifact
+    const artRes = await runCliJson<ArtifactRecord>([
+      "artifact",
+      "register",
+      "--cwd",
+      repo,
+      "--task",
+      "DOWN-B",
+      "--kind",
+      "analysis",
+      "--snapshot",
+      snap1Id,
+      "--path",
+      ".issueq/artifacts/notes.md",
+      "--json",
+    ]);
+    expect(artRes.body.ok).toBe(true);
+
+    const artList = await runCliJson<ArtifactRecord[]>([
+      "artifact",
+      "list",
+      "--cwd",
+      repo,
+      "--task",
+      "DOWN-B",
+      "--json",
+    ]);
+    expect(artList.body.ok).toBe(true);
+    if (artList.body.ok) {
+      expect(artList.body.data).toHaveLength(1);
+    }
+
+    // Run task prepare for DOWN-B using shell adapter writing PreparedManifest
+    const prepScript = [
+      'node -e \'const fs=require("node:fs"); fs.writeFileSync(process.env.ISSUEQ_PREP_MANIFEST_PATH, JSON.stringify({ artifacts: [{ kind: "plan", contentPath: ".issueq/artifacts/b-plan.md" }], read_set: [{ resourceUri: "README.md", importance: "critical", readPolicy: "eager" }], watched_boundaries: ["README.md"] }));\'',
+    ].join(" && ");
+
+    const prepRun = await runCliJson<AgentRunRecord>([
+      "task",
+      "prepare",
+      "DOWN-B",
+      "--cwd",
+      repo,
+      "--adapter",
+      "shell",
+      "--snapshot",
+      snap1Id,
+      "--instructions",
+      prepScript,
+      "--json",
+    ]);
+    expect(prepRun.body.ok).toBe(true);
+    if (!prepRun.body.ok) return;
+
+    await runCliJson([
+      "run",
+      "wait",
+      prepRun.body.data.id,
+      "--cwd",
+      repo,
+      "--timeout",
+      "10000",
+      "--json",
+    ]);
+
+    // DOWN-B should now be WAITING_DEPENDENCY
+    const bAfterPrep = await runCliJson<TaskRecord>([
+      "task",
+      "get",
+      "DOWN-B",
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(bAfterPrep.body.ok).toBe(true);
+    if (bAfterPrep.body.ok) {
+      expect(bAfterPrep.body.data.status).toBe("WAITING_DEPENDENCY");
+    }
+
+    // Commit a change to README.md and publish snapshot 2 -> task validate should invalidate DOWN-B -> REPREPARING
+    fs.writeFileSync(path.join(repo, "README.md"), "# Modified README\n", "utf8");
+    await runGit(repo, ["add", "README.md"]);
+    await runGit(repo, ["commit", "-m", "docs: modify README"]);
+
+    const snap2Res = await runCliJson<SnapshotRecord>([
+      "snapshot",
+      "create",
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(snap2Res.body.ok).toBe(true);
+    if (!snap2Res.body.ok) return;
+
+    const valRes = await runCliJson<TaskValidationOutput>([
+      "task",
+      "validate",
+      "DOWN-B",
+      "--snapshot",
+      snap2Res.body.data.id,
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(valRes.body.ok).toBe(true);
+    if (valRes.body.ok) {
+      expect(valRes.body.data.valid).toBe(false);
+      expect(valRes.body.data.nextStatus).toBe("REPREPARING");
+      expect(valRes.body.data.invalidatedReadSets).toContain("README.md");
+    }
   }, 25_000);
 });
