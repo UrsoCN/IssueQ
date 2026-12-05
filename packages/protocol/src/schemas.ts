@@ -188,6 +188,8 @@ export type TaskDependencyCheckOutput = z.infer<
 export const RunErrorSchema = z.object({ code: ErrorCodeSchema, message: z.string(), details: z.record(z.unknown()).optional() });
 
 export const AgentRunRecordSchema = z.object({
+  speculative: z.boolean().optional(),
+  preparationSpecificationKey: z.string().nullable().optional(),
   inputVersions: ExecutionInputSchema.nullable().optional(),
   inputValid: z.boolean().optional(),
   automatic: z.boolean().optional(),
@@ -357,11 +359,26 @@ export const WorkflowConfigSchema = z.object({
   repairInstructions: z.string().default(""),
 }).strict();
 export type WorkflowConfig = z.infer<typeof WorkflowConfigSchema>;
+export const SpeculationPolicySchema = z.object({
+  mode: z.enum(["static", "measured"]).default("static"),
+  minSamples: z.number().int().min(1).max(200).default(3),
+  windowSize: z.number().int().min(1).max(200).default(20),
+  wasteBudgetMs: z.number().finite().nonnegative().max(3_600_000).default(500),
+}).strict().refine(policy => policy.minSamples <= policy.windowSize, "minSamples must not exceed windowSize");
+export type SpeculationPolicy = z.infer<typeof SpeculationPolicySchema>;
+export const SpeculationDecisionSchema = z.object({
+  mode: z.enum(["static", "measured"]), configuredBudget: z.number().int().nonnegative(), effectiveBudget: z.number().int().nonnegative(),
+  samples: z.number().int().nonnegative(), invalidatedSamples: z.number().int().nonnegative(),
+  medianPrepMs: z.number().nullable(), riskRate: z.number().nullable(),
+  reason: z.enum(["static", "insufficient_evidence", "measured"]),
+});
+export type SpeculationDecision = z.infer<typeof SpeculationDecisionSchema>;
 export const SchedulerConfigSchema = z.object({
   enabled: z.boolean().default(false), tickIntervalMs: z.number().finite().int().min(50).default(500),
   requireQaForDependencies: z.boolean().default(false), downstreamWeight: z.number().finite().nonnegative().default(15),
   waitTimeBoostPerSec: z.number().finite().nonnegative().default(0.5), maxWaitTimeBoost: z.number().finite().nonnegative().default(40),
   speculativePrepEnabled: z.boolean().default(false), speculativeBudget: quota.default(2),
+  speculationPolicy: SpeculationPolicySchema.default({}),
 }).strict();
 export type SchedulerConfig = z.infer<typeof SchedulerConfigSchema>;
 export const IssueQConfigSchema = z.object({
@@ -481,6 +498,7 @@ export const IssueQueueItemSchema = z.object({
 export type IssueQueueItem = z.infer<typeof IssueQueueItemSchema>;
 
 export const SchedulerStateOutputSchema = z.object({
+  speculation: SpeculationDecisionSchema.optional(),
   enabled: z.boolean(),
   running: z.boolean(),
   tickIntervalMs: z.number().int().positive(),
@@ -753,6 +771,7 @@ export const PreparationReportSchema = PreparedManifestSchema.extend({
 });
 
 export const TaskPreparationRecordSchema = z.object({
+  specificationKey: z.string().nullable().optional(),
   reprepare: z.object({ targetSnapshotId: z.string(), invalidKeys: z.array(z.string()), expectedHeads: z.record(z.string(), z.string()) }).nullable().optional(),
   taskId: z.string(),
   baseSnapshotId: z.string(),

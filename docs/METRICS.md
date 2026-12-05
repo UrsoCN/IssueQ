@@ -59,3 +59,7 @@ The projection scans durable history; querying very large repositories is not a
 constant-time operation. Missing pre-upgrade evidence cannot be recovered from
 the current state alone. Controlled Worker benchmarks and real harness results
 must be reported separately, with workload, correctness and coverage disclosed.
+
+Optional measured speculative admission uses bounded durable observations,
+not inferred Token pricing; its rules and specification protection are documented
+in `docs/SPECULATION.md`.

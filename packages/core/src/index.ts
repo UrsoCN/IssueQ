@@ -3,6 +3,7 @@ export * from "./automation.js";
 export * from "./integration.js";
 export * from "./artifact-graph.js";
 export * from "./metrics.js";
+export * from "./speculation.js";
 export * from "./db.js";
 export * from "./event-store.js";
 export * from "./paths.js";

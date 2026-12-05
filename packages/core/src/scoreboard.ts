@@ -228,6 +228,7 @@ export class ResourceScoreboard {
         key: run.id,
         role: run.role,
         usesWorktree,
+        speculative: run.speculative,
       });
     }
   }

@@ -1,6 +1,6 @@
 # IssueQ 近期实施计划（TODO）
 
-> 架构与接口约定见 `DESIGN.md`，已完成记录见 `RELEASE_NOTE.md`（Milestone 0–2 / Tags `0.1`–`0.3`；P1 / P2 Review 与运维补强 / Tag `0.4`；Milestone 3–5 / 未发布）。
+> 架构与接口约定见 `DESIGN.md`，已完成记录见 `RELEASE_NOTE.md`（Milestone 0–2 / Tags `0.1`–`0.3`；P1 / P2 Review 与运维补强 / Tag `0.4`；Milestone 3–5 与 B1–B3 / 未发布）。
 > 策略：优先以 **Core + Supervisor Daemon + CLI (`--json`) + Skills** 跑通最小闭环，严格保持交互层薄封装，为后续 MCP / dsh-plugin 留出平滑扩展面。
 
 ---
@@ -8,12 +8,6 @@
 ## 实施顺序与验收
 
 以 0.4 为基线，先完成自动工程闭环，再实现安全交付与认知产物优化。以下只保留未完成任务；完成后移入 `RELEASE_NOTE.md`。每项先固化行为回归，里程碑通过全量测试、覆盖率与 release 门禁后提交。
-
-## 推测测量与优化（原 Phase 6，贯穿上述里程碑）
-
-- [ ] **B3 — 预算与过时推测控制**：基于已测得的准备成本和失效概率动态调配 Budget，取消过时推测并复用现有 pin / Worktree / Ref GC；有确定性规则、预算边界和收益回归。
-
----
 
 ## 生态封装（按需启动，不阻塞 Core 演进）
 

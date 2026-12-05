@@ -2,6 +2,14 @@
 
 本文档归档已完成的里程碑；未完成工作仅保留在 `TODO.md`。版本与 Tag 规则见 `README.md` 与 `AGENTS.md`。
 
+## 未发布 — B3 有界预算与过时推测保护（2026-12-06）
+
+- **证据驱动准入**：默认 static，opt-in measured 以近期 Prep 跟踪耗时 / 保守失效估计在静态硬上限内调配新增推测；覆盖率不足回退，必需 Prep 不被限流，判定幂等归档。不承诺 LLM 收益或 Token / 美元预算，规则见 `docs/SPECULATION.md`。
+- **规格与 RCU 保护**：migration 016 绑定任务描述 / 验收标准；启动、晚到投影与 Action 门禁拒绝旧认知，完成后规格变化要求全量重准备。真实过时进程经共享 finalizer 停止并释放 pin / Worktree，不花重试或暂停；无关提交不取消 Reader，旧无绑定 Prep 升级后重准备一次。
+- **验收**：53 个测试文件 / 258 个用例、覆盖率与 release 门禁通过；补齐窗口 / 缺失证据 / 重放、动态及手动准入、热配额、真实进程回收、升级和 claim / startup / late-result 回归。M3–M5、B1–B3 全部归档，TODO 仅保留按需生态封装；未创建新 Tag。
+
+---
+
 ## 未发布 — B2 四组工作流对照（2026-12-06）
 
 - **可重复实验**：Baseline / Eager / Selective / Deferred，链 / 扇出 / 混合变更，以真实 Supervisor、子进程和隔离 Git Worktree 验证 archived / deferred 输入及最终内容；错误内容使实验失败，汇总 raw B1 指标与时延范围。

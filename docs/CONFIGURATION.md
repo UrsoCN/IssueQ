@@ -18,6 +18,10 @@ pnpm issueq config show --json
 
 修改配置后先运行 `config validate`。运行中的非法配置不会被默认值替代；相关操作返回明确错误，修复文件后重试。需要重启的改动通过 `daemon stop` 后的下一次异步命令自动拉起 daemon 生效。
 
+## 有界推测策略
+
+`scheduler.speculationPolicy.mode` 默认 `static`；显式选择 `measured` 后，用近期已评估 Prep 的跟踪耗时和保守失效估计限制新增推测，静态 `speculativeBudget` 仍为硬上限。数据不足回退静态规则，必需 Prep 不受此策略限制，降低预算不取消现有 Worker。策略需重启生效，完整字段、测量边界与任务规格变更取消规则见 `docs/SPECULATION.md`。它不是 Token / 美元预算，也不保证真实 LLM 收益。
+
 ## 自动 QA / Repair（显式启用）
 
 `workflow.autoQa` 和 `workflow.autoRepair` 默认均为 `false`，兼容 0.4 的手动流程。启用后，运行中的 Scheduler 分别派发 `QA_PENDING` 的 QA 和 `QA_FAILED` 的 Repair。可分别指定 `qaAdapter` / `repairAdapter`，省略时使用默认 Adapter；对应 Adapter 必须具备角色能力。Shell 必须显式配置对应的 `qaInstructions` / `repairInstructions`，其他 Adapter 可使用默认指令。

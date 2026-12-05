@@ -223,12 +223,12 @@ export class SupervisorDaemon {
         options.scheduler?.speculativePrepEnabled ??
         config.scheduler.speculativePrepEnabled,
       speculativeBudget:
-        options.scheduler?.speculativeBudget ??
-        config.scheduler.speculativeBudget,
+        options.scheduler?.speculativeBudget,
       needsWorktree: this.schedulerCreateWorktree,
       validateReadyPreparations: async () => {
         if (this.maintenanceRunning) return 0;
         this.service.reconcileResultValidity();
+        await this.reconcileObsoletePreparationWorkers();
         await this.reconcileInvalidResultWorkers();
         await this.reconcileStaleQaWorkers();
         return this.validateReadyPreparations();
@@ -400,6 +400,7 @@ export class SupervisorDaemon {
     if (this.stopping || this.maintenanceRunning) return;
     void this.integrationCoordinator.drain();
     this.service.reconcileResultValidity();
+    await this.reconcileObsoletePreparationWorkers();
     await this.reconcileInvalidResultWorkers();
     await this.reconcileStaleQaWorkers();
     for (const outcome of this.service.listPendingRunFinalizations()) {
@@ -1018,11 +1019,13 @@ export class SupervisorDaemon {
     const adapter = this.adapters.get(request.adapter);
     if (!adapter.capabilities.includes(request.role)) throw new IssueQError("ADAPTER_ERROR", `Adapter ${adapter.name} does not support ${request.role}`);
     const config = this.service.loadConfig();
+    const speculationDecision = this.service.speculation.decide(this.speculativeBudgetOverride ?? config.scheduler.speculativeBudget);
     this.scoreboard.updateLimits({ concurrency: config.concurrency, maxWorktrees: config.maxWorktrees,
-      speculativeBudget: this.speculativeBudgetOverride ?? config.scheduler.speculativeBudget });
+      speculativeBudget: speculationDecision.effectiveBudget });
     const task = this.service.getTask(request.taskId);
     const speculative = options.speculative ?? (request.role === "prep" && task.status !== "REPREPARING" &&
       !this.service.checkTaskDependencies(task.id, "action", { requireQaForDependencies: this.requireQaForDependencies }).satisfied);
+    if (speculative) this.service.speculation.record(speculationDecision);
     const token = options.reservationToken ?? `launch:${crypto.randomUUID()}`;
     if (!this.scoreboard.has(token) && !this.scoreboard.acquire(token, request.role, request.createWorktree, { speculative })) {
       const reason = this.scoreboard.canSchedule(request.role, request.createWorktree, { speculative }).reason;
@@ -1032,6 +1035,7 @@ export class SupervisorDaemon {
     try {
       run = this.service.createRunRecord({ taskId: task.id, role: request.role, adapter: adapter.name,
         automatic: options.automatic,
+        speculative,
         baseCommit: request.role === "qa" ? request.targetCommit ?? task.headCommit : null,
         requestKey: request.idempotencyKey, requestHash,
         allowedTaskStatuses: request.role === "coding" ? ["READY", "ACTION_READY"] :
@@ -1067,6 +1071,7 @@ export class SupervisorDaemon {
   private assertStartupState(runId: string, allowedStatuses?: readonly TaskStatus[]): void {
     const run = this.service.getRun(runId);
     const task = this.service.getTask(run.taskId);
+    if (run.role === "prep" && run.preparationSpecificationKey !== this.service.getTaskSpecificationKey(task.id)) throw new IssueQError("DEPENDENCY_UNSATISFIED", "Preparation task specification changed before activation");
     if (this.stopping || isTerminalAgentRunStatus(run.status) || (allowedStatuses && !allowedStatuses.includes(task.status))) {
       throw new IssueQError("INVALID_STATE_TRANSITION", "Worker claim was cancelled or task changed before startup", { runId, taskId: task.id, status: task.status });
     }
@@ -1253,7 +1258,8 @@ export class SupervisorDaemon {
         this.releaseRunSnapshotBestEffort(run.id);
       }
       const failure = toIssueQError(err);
-      this.service.finishInterruptedRun(run.id, "FAILED", failure.message, "prep_startup_failed", { resultJson: { error: { code: failure.code, message: failure.message, details: failure.details } } });
+      const obsolete = this.service.getRun(run.id).preparationSpecificationKey !== this.service.getTaskSpecificationKey(task.id);
+      this.service.finishInterruptedRun(run.id, obsolete ? "CANCELLED" : "FAILED", failure.message, obsolete ? "preparation_specification_changed" : "prep_startup_failed", { resultJson: { error: { code: failure.code, message: failure.message, details: failure.details } } });
       if (createdWorktree) {
         await this.cleanupWorktreeBestEffort(workspace);
       }
@@ -1667,6 +1673,12 @@ export class SupervisorDaemon {
     if (!isTerminalAgentRunStatus(run.status) && (workflow.autoQa || workflow.autoRepair)) this.service.pauseTaskAutomation(run.taskId);
     await this.interruptRun(runId, "CANCELLED", "Cancelled by user request", "run_cancelled");
     return this.service.getRun(runId);
+  }
+
+  private async reconcileObsoletePreparationWorkers(): Promise<void> {
+    for (const run of this.service.listActiveRuns()) if (run.role === "prep" && run.preparationSpecificationKey !== this.service.getTaskSpecificationKey(run.taskId)) {
+      await this.interruptRun(run.id, "CANCELLED", "Preparation task specification became obsolete", "preparation_specification_changed");
+    }
   }
 
   private async reconcileInvalidResultWorkers(): Promise<void> {

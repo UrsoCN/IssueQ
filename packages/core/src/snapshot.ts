@@ -62,6 +62,7 @@ interface ReadSetRow {
 }
 
 interface TaskPreparationRow {
+  specification_key?: string | null;
   reprepare_json?: string | null;
   validated_snapshot_id: string | null;
   task_id: string;
@@ -123,6 +124,7 @@ function rowToReadSet(row: ReadSetRow): ReadSetRecord {
 
 function rowToTaskPreparation(row: TaskPreparationRow): TaskPreparationRecord {
   return {
+    specificationKey: row.specification_key ?? null,
     ...(row.reprepare_json ? { reprepare: JSON.parse(row.reprepare_json) as TaskPreparationRecord["reprepare"] } : {}),
     taskId: row.task_id,
     baseSnapshotId: row.base_snapshot_id,

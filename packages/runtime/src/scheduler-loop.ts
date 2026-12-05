@@ -7,6 +7,7 @@ import type {
   AgentRunRecord,
   IssueQueueItem,
   SchedulerStateOutput,
+  SpeculationDecision,
 } from "@issueq/protocol";
 
 export interface SchedulerLoopOptions {
@@ -49,6 +50,7 @@ export class SchedulerLoop {
   private dispatchedCount = 0;
   private lastProcessedSeq = 0;
   private disposed = false;
+  private lastSpeculationDecision: SpeculationDecision;
 
   constructor(options: SchedulerLoopOptions) {
     this.service = options.service;
@@ -62,6 +64,7 @@ export class SchedulerLoop {
     this.speculativeBudget = options.speculativeBudget;
     this.needsWorktree = options.needsWorktree ?? true;
     this.refreshResources = options.refreshResources;
+    this.lastSpeculationDecision = this.service.speculation.decide(this.speculativeBudget ?? this.service.loadConfig().scheduler.speculativeBudget);
   }
 
   start(): SchedulerStateOutput {
@@ -119,6 +122,7 @@ export class SchedulerLoop {
       lastTickAt: this.lastTickAt,
       dispatchedCount: this.dispatchedCount,
       lastProcessedSeq: this.lastProcessedSeq,
+      speculation: this.lastSpeculationDecision,
     };
   }
 
@@ -148,8 +152,6 @@ export class SchedulerLoop {
       this.scoreboard.updateLimits({
         concurrency: config.concurrency,
         maxWorktrees: config.maxWorktrees,
-        speculativeBudget:
-          this.speculativeBudget ?? config.scheduler.speculativeBudget,
       });
 
       // Consume incremental event cursor so even external SQLite writes advance state cleanly
@@ -172,6 +174,10 @@ export class SchedulerLoop {
         }
       }
 
+      const speculation = this.service.speculation.decide(this.speculativeBudget ?? config.scheduler.speculativeBudget);
+      this.lastSpeculationDecision = speculation;
+      this.service.speculation.record(speculation);
+      this.scoreboard.updateLimits({ speculativeBudget: speculation.effectiveBudget });
       const queue = this.getQueueSnapshot();
       this.lastTickAt = new Date().toISOString();
 

@@ -348,6 +348,16 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE task_preparations ADD COLUMN reprepare_json TEXT;
     `,
   },
+  {
+    version: 16,
+    name: "016_preparation_specification_and_speculation",
+    sql: `
+      ALTER TABLE agent_runs ADD COLUMN speculative INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE agent_runs ADD COLUMN preparation_specification_key TEXT;
+      ALTER TABLE task_preparations ADD COLUMN specification_key TEXT;
+      CREATE INDEX speculative_observations ON agent_runs(speculative, status, updated_at);
+    `,
+  },
 ];
 
 export type IssueQDatabase = Database.Database;

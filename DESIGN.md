@@ -247,9 +247,9 @@ Scheduler 以事件驱动 + 定时 Tick（例如每 1s）运行，完全确定�
 2. **Resource Scoreboard**：维护当前资源槽位与配额：
    - 按角色划分并发上限（如 `coding: 4`, `prep: 3`, `qa: 3`, `repair: 2`）；
    - 全局 Worktree 上限与磁盘阈值；
-   - **Speculative Budget**：推测性 Preparation 任务数上限、Token/成本配额与优先级折扣，防止推测任务饿死真正可执行的 Action 任务。
+   - **Speculative Budget**：推测性 Preparation 的并发硬上限与优先级折扣；默认静态，opt-in measured 用实测跟踪耗时与保守失效估计限制预计浪费，数据不足回退静态规则。这不是 Token / 美元配额，见 `docs/SPECULATION.md`。
 3. **Priority Calculator**：第一版采用确定性规则评分：
-   `Action Ready（且阻塞下游任务越多分越高） > Repair > QA > Speculative Preparation`；后续在 Phase 6 引入返工期望成本模型。
+   `Action Ready（且阻塞下游任务越多分越高） > Repair > QA > Speculative Preparation`；必需重准备优先于新推测，Phase 6 的预算限制不弱化有效性与工程交付门禁。
 4. **Issue Queue**：从可执行候选中按优先级与资源可用性动态发射任务，创建 `AgentRun` 并交给 Supervisor 执行。
 
 ### 5.2 RCU-inspired Snapshot 与两阶段推测执行
@@ -459,7 +459,9 @@ IssueQ/
 | **Phase 3** | 选择性失效与增量重算 | Artifact DAG、文件/目录与契约哈希映射（按需接入外部代码图）、Selective Invalidation、局部 Reprepare | 上游资源变化仅失效受影响的认知 Artifact，未受影响产物直接复用 |
 | **Phase 4** | QA 与 Repair 自动闭环 | QA/Repair Worker 自动化流转、失败重试上限、STALE QA 取消、异常恢复 | QA 失败自动派发 Repair，修复提交后自动 Re-QA |
 | **Phase 5** | 安全集成与工程交付 | Integration Queue、Merge Candidate、冲突检测、集成后 CI、独立集成分支/工作区保护、人工审批门禁 | 多乱序任务按依赖安全合并到目标分支并保留完整审计证据 |
-| **Phase 6** | 推测优化与基准评测 | Speculative Budget、返工成本模型、取消/回收、四组策略对比实验 | 用真实指标验证推测并行收益大于认知/返工成本 |
+| **Phase 6** | 推测优化与基准评测 | durable 指标、可选有界预算、规格过时取消/回收、四组真实子进程策略对照 | 校验内容与测量成本；收益不足时不扩大推测，不将受控 workload 宣称为 LLM 收益 |
 | **生态扩展** | 跨宿主封装（按需穿插） | `packages/mcp`、`packages/dsh-plugin`、Harness Hooks 模板 | 零核心逻辑改动完成 MCP / 插件封装 |
 
 > **0.4 后的实施顺序（2026-12-06）**：保留 Phase 编号描述能力，Milestone 按交付目标重新划分：Milestone 3 优先完成 Phase 4 的自动 QA/Repair、独立循环预算、取消恢复与下游结果版本有效性；Milestone 4 完成 Phase 5 的隔离候选、CI、版本绑定审批和可恢复交付；Milestone 5 完成 Phase 3 的产物级依赖、选择性失效与局部重算。Phase 6 的端到端测量贯穿上述阶段，动态推测预算在对照数据基础上实现。具体未完成任务见 `TODO.md`，完成记录归档到 `RELEASE_NOTE.md`。
+
+开发分支 M3–M5 与 B1–B3 已完成并归档，尚未创建新 Tag。测量表明并非所有推测策略都更快，因此默认保持静态预算；B3 不取消无关版本变更下的旧 Snapshot Reader，但任务规格变更必须全量重准备并拒绝晚到旧报告。

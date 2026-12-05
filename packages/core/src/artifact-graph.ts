@@ -243,4 +243,12 @@ export class ArtifactGraphStore {
     return decision;
     })();
   }
+
+  /** A changed task contract invalidates every artifact, not just a file-based subgraph. */
+  invalidateSpecification(taskId: string): string[] {
+    const heads = this.getHeads(taskId); const invalid = new Set(Object.values(heads).filter(artifact => artifact.status !== "INVALID").map(artifact => artifact.id));
+    for (const artifact of Object.values(heads)) this.service.db.prepare("UPDATE artifacts SET status = 'INVALID', validated_snapshot_id = NULL WHERE id = ?").run(artifact.id);
+    this.invalidateConsumers(invalid);
+    return Object.keys(heads).sort();
+  }
 }
