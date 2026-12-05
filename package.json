@@ -1,7 +1,7 @@
 {
   "name": "issueq-monorepo",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.261205",
   "description": "Asynchronous out-of-order multi-agent execution engine for Coding Agents",
   "type": "module",
   "engines": {
@@ -11,6 +11,7 @@
     "build": "tsc -b packages/protocol packages/core packages/git packages/runtime packages/cli",
     "typecheck": "tsc -b --noEmit packages/protocol packages/core packages/git packages/runtime packages/cli",
     "lint": "node scripts/lint.mjs",
+    "release": "node scripts/release.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "clean": "tsc -b --clean packages/protocol packages/core packages/git packages/runtime packages/cli",

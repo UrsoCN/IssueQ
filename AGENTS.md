@@ -30,6 +30,7 @@ pnpm build                # Compile all packages via TypeScript project referenc
 pnpm typecheck            # Type-check all packages without emitting
 pnpm lint                 # Check ESM .js imports and package layer boundaries
 pnpm test                 # Run all Vitest suites
+pnpm release              # Run build/typecheck/lint/test and sync package.json versions
 pnpm clean                # Remove tsbuildinfo and build outputs
 pnpm issueq --help        # Run the built CLI binary (node packages/cli/dist/bin.js)
 ```
@@ -49,14 +50,23 @@ pnpm vitest run -t "spawns async mock worker"
 
 The repository is a strict-ESM TypeScript monorepo (`moduleResolution: "NodeNext"` — relative imports **must** include `.js` extensions; `strict: true`; `noUncheckedIndexedAccess: true`). Packages follow a strict downward dependency graph designed so CLI, and future `packages/mcp` / `packages/dsh-plugin` adapters, remain thin transports over the same core and daemon:
 
-```text
-packages/cli (and future mcp / dsh-plugin)
-  ├── packages/runtime   (SupervisorDaemon, DaemonClient, Unix socket JSON-RPC, AgentAdapters)
-  │     ├── packages/core  (IssueQService, SQLite EventStore, State Machines)
-  │     └── packages/git   (execFile git helpers, WorktreeManager)
-  ├── packages/core      (currently used directly for init, read-only queries, Phase 0 task CRUD)
-  ├── packages/git       (repo root & HEAD detection in CLI/launcher)
-  └── packages/protocol  (Zod schemas, error/exit codes, envelopes, RPC types)
+```mermaid
+flowchart TB
+    cli["packages/cli<br/>(and future mcp / dsh-plugin)"]
+    runtime["packages/runtime<br/>SupervisorDaemon · DaemonClient · RPC · AgentAdapters"]
+    core["packages/core<br/>IssueQService · SQLite EventStore · State Machines"]
+    git["packages/git<br/>execFile git helpers · WorktreeManager"]
+    protocol["packages/protocol<br/>Zod schemas · error/exit codes · envelopes · RPC types"]
+
+    cli --> runtime
+    cli -.->|"init / read-only / Phase 0 CRUD"| core
+    cli -.->|"repo root & HEAD detection"| git
+    cli --> protocol
+    runtime --> core
+    runtime --> git
+    runtime --> protocol
+    core --> protocol
+    git --> protocol
 ```
 
 ### Package Boundaries & Key Mechanics
@@ -86,8 +96,12 @@ Running `issueq init` creates `.issueq/` (gitignored) in the target repository r
 - **Schema-first changes**: When adding a command, RPC method, or event, start in `@issueq/protocol` (enums + Zod input/output schemas), then implement atomic persistence in `@issueq/core`, wire RPC handling in `SupervisorDaemon` (`@issueq/runtime`), and finally expose the thin command in `@issueq/cli`.
 - **Append-only SQL migrations**: Never modify an existing entry in `MIGRATIONS` (`packages/core/src/db.ts`); always append a new numbered migration version.
 - **No shell-interpolated Git calls**: Always route Git commands through `runGit` (`execFile("git", args)`) in `@issueq/git`.
-- **Test hygiene**: Create isolated temporary directories/Git repos under `os.tmpdir()` and remove them in `afterEach`. Remember to run `pnpm build && pnpm typecheck && pnpm test` before finishing changes.
+- **Documentation diagrams**: Prefer **Mermaid** code blocks (` ```mermaid `) over ASCII art for architecture diagrams, dependency graphs, state machines, and sequence flows across repository documentation (`README.md`, `DESIGN.md`, `AGENTS.md`, `docs/`). Reserve plain-text trees for simple directory/file layouts.
+- **Test hygiene**: Create isolated temporary directories/Git repos under `os.tmpdir()` and remove them in `afterEach`. Remember to run `pnpm build && pnpm typecheck && pnpm lint && pnpm test` (or `pnpm release` prior to committing) before finishing changes.
 
 ## Submission and Release
 
-- Update documentation and create a Git commit after each completed, verifiable milestone. Stage only the files involved in the current change; do not commit `.env`, `node_modules`, tarballs, temporary logs, or other transient artifacts.
+- **Git tag format**: All Git tags MUST follow the `MAJOR.MINOR` format (e.g., `0.1`, `0.2`, `1.0` — no `v` prefix and no patch segment).
+- **Package version convention**: Every `package.json` in the monorepo (root and `packages/*`) MUST have its `version` synced to `MAJOR.MINOR.LAST_COMMIT_DATE` (e.g., `0.1.261205`), where `MAJOR.MINOR` comes from the latest reachable Git tag and `PATCH` is the `YYMMDD` date of the latest commit (`git log -1 --format=%cd --date=format:%y%m%d`). Never hand-edit package versions.
+- **Pre-commit release script**: Manually run `pnpm release` (`scripts/release.mjs`) before committing. It validates the Git tag format, runs `pnpm build && pnpm typecheck && pnpm lint && pnpm test`, and synchronizes `version` across all workspace `package.json` files (use `pnpm release --dry-run` to verify without writing).
+- Update documentation (including `RELEASE_NOTE.md` at milestone checkpoints) and create a Git commit after each completed, verifiable milestone. Stage only the files involved in the current change; do not commit `.env`, `node_modules`, tarballs, temporary logs, or other transient artifacts.

@@ -8,54 +8,62 @@ IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU
 
 ---
 
-## 当前状态（Phase 0 预备 Demo 骨架）
+## 当前状态（Milestone 0 / Phase 0 已完成）
 
-项目目前处于 **Milestone 0（Phase 0）基础闭环搭建阶段**，已具备可编译、可测试、可运行的 Monorepo 垂直骨架：
+项目已完成 **Milestone 0（Phase 0）最小执行闭环**（Checkpoint Tag：`0.1`，详见 `RELEASE_NOTE.md`），具备完整的编译、静态校验、单元测试与跨进程端到端集成测试：
 
-- **已跑通**：
-  - 统一契约层 `@issueq/protocol`（Zod Schema、领域枚举、统一 JSON 信封、错误码与退出码映射、JSON-RPC 2.0 帧）
-  - 核心引擎层 `@issueq/core`（SQLite WAL + 版本化 SQL Migration、Append-only `EventStore` 与命名游标、`Task` / `AgentRun` / `QARun` 三套正交状态机、事务化 `IssueQService`）
-  - Git 隔离层 `@issueq/git`（基于 `execFile("git", ...)` 的安全封装与 `WorktreeManager`）
-  - 运行时层 `@issueq/runtime`（`SupervisorDaemon` Unix Domain Socket JSON-RPC 服务、启动期孤儿 Run 恢复、`DaemonClient`、`AdapterRegistry`、`MockAdapter`、`ShellAdapter`）
-  - 命令行层 `@issueq/cli`（`init` / `daemon` / `task` / `run` / `qa` / `event`，支持自动拉起后台 Daemon 与 `--json` 结构化输出）
+- **已完成（Milestone 0）**：
+  - 统一契约层 `@issueq/protocol`（Zod Schema、领域枚举、统一 JSON 信封、错误码与退出码映射、JSON-RPC 2.0 帧、QA 报告与 CLI Adapter 配置 Schema）
+  - 核心引擎层 `@issueq/core`（SQLite WAL + 版本化 SQL Migration、Append-only `EventStore` 幂等键与命名游标、`Task` / `AgentRun` / `QARun` 三套正交状态机、事务化 `IssueQService`、租约心跳与超长 Socket 路径回退）
+  - Git 隔离层 `@issueq/git`（基于 `execFile("git", ...)` 的安全封装、`WorktreeManager` 与过期回收、Commit 捕获与 `refs/issueq/*` Ref 锚定）
+  - 运行时层 `@issueq/runtime`（`SupervisorDaemon` 单例锁、Unix Domain Socket JSON-RPC 服务、三套状态机跨实体联动、独立 QA Worktree 评审闭环、租约心跳与超时强杀、重启期孤儿进程 `SIGTERM -> SIGKILL` 崩溃恢复、`DaemonClient`、`MockAdapter` / `ShellAdapter` / `CliAgentAdapter`）
+  - 命令行层 `@issueq/cli`（`init` / `daemon` / `task` / `run`（含 `wait`） / `qa` / `event`，支持自动拉起后台 Daemon、运行期 RPC 写路由与 `--json` 结构化输出）
   - 初版跨 Harness Skills（`skills/issueq-planner`、`skills/issueq-worker`、`skills/issueq-review`）
-- **建设中（Milestone 0 剩余收口项，详见 `TODO.md`）**：
-  - `Task` / `AgentRun` / `QARun` 之间的自动状态联动与 Worktree Commit 捕获
-  - `CliAgentAdapter`（接入本机 Claude / Codex / OpenCode 等 Coding Agent CLI）
-  - Daemon 单例锁、Worker 心跳租约与超时强杀兜底、`issueq run wait`、CLI 端到端集成测试
+- **下一阶段（Milestone 1 — 乱序任务调度器，详见 `TODO.md`）**：
+  - Task DAG 与环检测、Resource Scoreboard 并发控制、Priority Calculator 与 `SchedulerLoop`、Completion Buffer 基础版
 
 ---
 
 ## 架构总览
 
-```text
-+-------------------------------------------------------------------+
-| 交互与指导层（薄适配层）                                           |
-|   @issueq/cli (Commander, TTY / --json)     skills/*/SKILL.md     |
-|   [后续规划] @issueq/mcp  |  @issueq/dsh-plugin  |  Harness Hooks |
-+-------------------------------+-----------------------------------+
-                                | Unix Socket JSON-RPC 2.0 (DaemonClient)
-                                | (当前 Phase 0 本地 init / 只读 / CRUD 直连 Service)
-                                v
-+-------------------------------------------------------------------+
-| 运行时与隔离层                                                     |
-|   @issueq/runtime: SupervisorDaemon / AdapterRegistry             |
-|                    MockAdapter / ShellAdapter (/ CliAgentAdapter) |
-|   @issueq/git:     execFile("git") / WorktreeManager              |
-+-------------------------------+-----------------------------------+
-                                |
-                                v
-+-------------------------------------------------------------------+
-| 核心引擎层 (@issueq/core)                                          |
-|   IssueQService (单事务: 写 events + 更新 SQLite 投影表)           |
-|   State Machines (Task / AgentRun / QARun) | EventStore (WAL)     |
-+-------------------------------+-----------------------------------+
-                                |
-                                v
-+-------------------------------------------------------------------+
-| 契约层 (@issueq/protocol，零 IO)                                   |
-|   Zod Schemas / Enums / IssueQError & Exit Codes / RPC Envelopes  |
-+-------------------------------------------------------------------+
+```mermaid
+flowchart TB
+    subgraph L1["交互与指导层（薄适配层）"]
+        direction LR
+        CLI["@issueq/cli<br/>Commander · TTY / --json"]
+        Skills["skills/*/SKILL.md<br/>Planner · Worker · Review"]
+        Future["后续规划扩展<br/>@issueq/mcp · @issueq/dsh-plugin · Harness Hooks"]
+    end
+
+    subgraph L2["运行时与隔离层"]
+        direction LR
+        Runtime["@issueq/runtime<br/>SupervisorDaemon · DaemonClient<br/>AdapterRegistry（Mock / Shell / CliAgent）"]
+        Git["@issueq/git<br/>execFile git · WorktreeManager<br/>Commit 捕获与 Ref 锚定"]
+    end
+
+    subgraph L3["核心引擎层（@issueq/core）"]
+        direction LR
+        Service["IssueQService<br/>单事务：写 events + 更新投影表"]
+        Store["三套状态机（Task / AgentRun / QARun）<br/>EventStore（SQLite WAL · 命名游标 · 幂等键）"]
+    end
+
+    subgraph L4["契约层（@issueq/protocol，零 IO）"]
+        Protocol["Zod Schemas · 领域枚举<br/>IssueQError 与退出码 · JSON-RPC 2.0 信封"]
+    end
+
+    Skills -.->|"指导调用"| CLI
+    CLI -->|"Unix Socket JSON-RPC 2.0"| Runtime
+    CLI -.->|"init / 只读查询"| Service
+    Future -.->|"复用 Client 与契约"| Runtime
+
+    Runtime --> Git
+    Runtime --> Service
+    Service --- Store
+    Service --> Protocol
+    Store --> Protocol
+    Git --> Protocol
+
+    style Future stroke-dasharray: 5 5
 ```
 
 ### 包结构与职责
@@ -149,8 +157,22 @@ pnpm issueq --cwd /path/to/repo daemon stop
 
 ---
 
+## 版本与发布规范
+
+- **Git Tag 格式**：所有里程碑 / 版本 Tag 统一采用 `MAJOR.MINOR` 格式（如 `0.1`、`0.2`、`1.0`），不添加 `v` 前缀或第三位修订号。
+- **包版本号规则**：根目录与 `packages/*` 下所有 `package.json` 的 `version` 统一采用 `MAJOR.MINOR.LAST_COMMIT_DATE` 格式（例如 `0.1.261205`），其中 `MAJOR.MINOR` 取自当前可达的最近 Git Tag，`PATCH` 为最近一次提交的 `YYMMDD` 日期。请勿手工修改各子包版本号。
+- **提交 / 发布前检查**：提交前手动运行发布脚本：
+
+```bash
+pnpm release            # 依次执行 build / typecheck / lint / test，并同步所有 package.json 版本
+pnpm release --dry-run  # 仅运行全部检查并预览目标版本，不改写 package.json
+```
+
+---
+
 ## 文档导航
 
+- [RELEASE_NOTE.md](./RELEASE_NOTE.md) — 各里程碑发布摘要与阶段性 Checkpoint 记录
 - [DESIGN.md](./DESIGN.md) — 整体分层架构、三套状态机、SQLite 表结构、乱序调度与推测执行设计
 - [TODO.md](./TODO.md) — 分阶段实施路线（Milestone 0 ~ 3 与生态封装）
 - [AGENTS.md](./AGENTS.md) — 面向 Coding Agent 的仓库开发约束与工程约定

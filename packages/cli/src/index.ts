@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { Command } from "commander";
 import {
   IssueQService,
@@ -26,6 +27,19 @@ import {
 } from "./daemon-launcher.js";
 import { printError, printSuccess, type OutputOptions } from "./output.js";
 
+function readCliVersion(): string {
+  try {
+    const raw = fs.readFileSync(
+      new URL("../package.json", import.meta.url),
+      "utf8",
+    );
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    return typeof parsed.version === "string" ? parsed.version : "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
+
 function collectList(value: string, prev: string[]): string[] {
   return [...prev, value];
 }
@@ -37,7 +51,7 @@ export function createProgram(): Command {
     .description(
       "Asynchronous out-of-order multi-agent execution engine for Coding Agents",
     )
-    .version("0.1.0")
+    .version(readCliVersion())
     .option("--json", "Output structured JSON envelope")
     .option("--cwd <dir>", "Target workspace directory");
 
