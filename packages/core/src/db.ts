@@ -261,6 +261,11 @@ const MIGRATIONS: readonly Migration[] = [
     `,
   },
 
+  {
+    version: 9,
+    name: "009_artifact_content_hash",
+    sql: `ALTER TABLE artifacts ADD COLUMN content_hash TEXT;`,
+  },
 ];
 
 export type IssueQDatabase = Database.Database;

@@ -4,6 +4,14 @@
 
 ---
 
+## Engineering Checkpoint (2026-12-05) — R7 Action 输入交付
+
+- Migration 009 保存产物 SHA-256；Action 复核有效归档产物并生成独立输入清单，携带假设和执行快照中重新读取的 deferred 内容。
+- 所有 Adapter 请求可读取清单；Shell 通过 `ISSUEQ_ACTION_INPUT_PATH`，CLI Agent 另有自动注入的消费提示；更新 Coding Worker 指南。
+- 旧产物没有可信哈希时要求重新准备；缺失 / 替换产物拒绝启动。3 个新回归及全量 27 文件 / 132 用例通过。
+
+---
+
 ## Engineering Checkpoint (2026-12-05) — P1 复审补充
 
 - CLI bootstrap 在退出证据之前保存结构化 stdout，恢复时重建 verdict / 提交等结果，防止 `FAILED + exit 0` 在报告写入前崩溃被误判通过。

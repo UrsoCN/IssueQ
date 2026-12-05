@@ -33,6 +33,7 @@ interface SnapshotRow {
 }
 
 interface ArtifactRow {
+  content_hash: string | null;
   id: string;
   task_id: string;
   kind: ArtifactKind;
@@ -86,6 +87,7 @@ function rowToSnapshot(row: SnapshotRow): SnapshotRecord {
 
 function rowToArtifact(row: ArtifactRow): ArtifactRecord {
   return {
+    contentHash: row.content_hash,
     id: row.id,
     taskId: row.task_id,
     kind: row.kind,
@@ -323,8 +325,8 @@ export class SnapshotManager {
       this.db
         .prepare(
           `INSERT INTO artifacts (
-             id, task_id, kind, snapshot_id, content_path, status, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+             id, task_id, kind, snapshot_id, content_path, status, created_at, content_hash
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -334,6 +336,7 @@ export class SnapshotManager {
           input.contentPath,
           input.status,
           now,
+          input.contentHash ?? null,
         );
 
       this.events.append({
@@ -395,6 +398,12 @@ export class SnapshotManager {
     return res.changes;
   }
 
+  listPreparationArtifacts(taskId: string): ArtifactRecord[] {
+    return (this.db.prepare(`SELECT a.* FROM artifacts a JOIN task_preparations p
+      ON p.task_id = a.task_id AND p.base_snapshot_id = a.snapshot_id
+      WHERE a.task_id = ? AND a.status = 'VALID' ORDER BY a.rowid`).all(taskId) as ArtifactRow[]).map(rowToArtifact);
+  }
+
   recordPreparedManifest(
     taskId: string,
     baseSnapshotId: string,
@@ -436,6 +445,7 @@ export class SnapshotManager {
           kind: art.kind,
           snapshotId: baseSnapshotId,
           contentPath: art.contentPath,
+          contentHash: art.contentHash,
           status: "NEEDS_VALIDATION",
         });
         artifacts.push(created);

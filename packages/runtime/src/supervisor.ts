@@ -83,6 +83,7 @@ import {
   terminateProcessTree,
 } from "./process-utils.js";
 import { SchedulerLoop } from "./scheduler-loop.js";
+import { prepareActionInput, verifyActionArtifacts } from "./action-input.js";
 
 export interface SupervisorSchedulerOptions {
   enabled?: boolean;
@@ -469,7 +470,8 @@ export class SupervisorDaemon {
     manifest.artifacts = manifest.artifacts.map((artifact, index) => {
       const contentPath = path.join(archive, `${index}-${path.basename(sources[index]!)}`);
       fs.copyFileSync(sources[index]!, contentPath);
-      return { ...artifact, contentPath };
+      const contentHash = crypto.createHash("sha256").update(fs.readFileSync(contentPath)).digest("hex");
+      return { ...artifact, contentPath, contentHash };
     });
     return manifest;
   }
@@ -1221,6 +1223,8 @@ export class SupervisorDaemon {
         workspace,
         baseCommit,
       });
+      const actionInput = inputSnapshot ? prepareActionInput(this.service, run.id, inputSnapshot, workspace) : null;
+      if (actionInput) env["ISSUEQ_ACTION_INPUT_PATH"] = actionInput.manifestPath;
 
       if (inputSnapshot?.kind === "dependency_input") {
         const rootCommit = inputSnapshot.manifest.metadata?.["rootCommit"] as string;
@@ -1237,6 +1241,7 @@ export class SupervisorDaemon {
         workspace,
         baseCommit,
         snapshotId: inputSnapshot?.id,
+        actionInput: actionInput?.manifest,
         instructions: input.instructions,
         timeoutMs: input.timeoutMs,
         logPath,
@@ -1272,7 +1277,10 @@ export class SupervisorDaemon {
 
       // Adapters may wait for bootstrap readiness. Check at the execution barrier too.
       await this.assertActionInput(run.id, inputSnapshot);
-      await handle.activate?.(() => this.assertActionInput(run.id, inputSnapshot));
+      await handle.activate?.(async () => {
+        await this.assertActionInput(run.id, inputSnapshot);
+        if (actionInput) verifyActionArtifacts(actionInput.manifest);
+      });
       this.assertStartupState(run.id);
       const entry: ActiveRunEntry = {
         runId: run.id,

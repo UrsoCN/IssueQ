@@ -450,6 +450,7 @@ export const SnapshotListInputSchema = z.object({
 export type SnapshotListInput = z.input<typeof SnapshotListInputSchema>;
 
 export const ArtifactRecordSchema = z.object({
+  contentHash: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
   id: z.string(),
   taskId: z.string(),
   kind: ArtifactKindSchema,
@@ -461,6 +462,7 @@ export const ArtifactRecordSchema = z.object({
 export type ArtifactRecord = z.infer<typeof ArtifactRecordSchema>;
 
 export const ArtifactRegisterInputSchema = z.object({
+  contentHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   taskId: z.string().min(1),
   kind: ArtifactKindSchema,
   snapshotId: z.string().min(1).nullable().optional(),
@@ -503,6 +505,7 @@ export const ReadSetRecordSchema = z.object({
 export type ReadSetRecord = z.infer<typeof ReadSetRecordSchema>;
 
 export const PreparedManifestArtifactSchema = z.object({
+  contentHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   kind: ArtifactKindSchema,
   contentPath: z.string().min(1),
 });
@@ -536,6 +539,16 @@ export const TaskPreparationRecordSchema = z.object({
   updatedAt: z.string(),
 });
 export type TaskPreparationRecord = z.infer<typeof TaskPreparationRecordSchema>;
+
+/** Immutable inputs handed to a Coding Worker after validation. Hashes are SHA-256 for artifacts, Git blob hashes for resources. */
+export const ActionInputManifestSchema = z.object({
+  version: z.literal(1), taskId: z.string(), runId: z.string(),
+  snapshotId: z.string(), gitCommit: z.string(), preparationSnapshotId: z.string(),
+  artifacts: z.array(z.object({ id: z.string(), kind: ArtifactKindSchema, contentPath: z.string(), contentHash: z.string().regex(/^[a-f0-9]{64}$/) })),
+  assumptions: z.array(z.string()),
+  deferredResources: z.array(z.object({ resourceUri: z.string(), resourceHash: z.string().nullable(), contentPath: z.string().nullable() })),
+});
+export type ActionInputManifest = z.infer<typeof ActionInputManifestSchema>;
 
 export const TaskPrepareInputSchema = z.object({
   idempotencyKey: z.string().min(1).max(200).optional(),

@@ -7,6 +7,7 @@ import {
   QAVerdictSchema,
   PreparedManifestSchema,
   type AgentRole,
+  type ActionInputManifest,
   type CliAdapterTemplateInput,
   type PreparedManifestInput,
   type QAVerdict,
@@ -21,6 +22,7 @@ export interface AgentRequest {
   workspace: string;
   baseCommit: string | null;
   snapshotId?: string;
+  actionInput?: ActionInputManifest;
   instructions: string;
   timeoutMs: number;
   logPath: string;
@@ -529,6 +531,7 @@ export class CliAgentAdapter implements AgentAdapter {
   async start(req: AgentRequest): Promise<AgentRunHandle> {
     fs.mkdirSync(path.dirname(req.logPath), { recursive: true });
     const logStream = fs.createWriteStream(req.logPath, { flags: "a" });
+    if (req.actionInput) req = { ...req, instructions: `${req.instructions}\n\nRead the validated Action input manifest at ${req.env?.["ISSUEQ_ACTION_INPUT_PATH"]}. Consume its artifacts, check assumptions, and use refreshed deferredResources from this Action snapshot before implementing.` };
     const renderedArgs = this.renderArgs(req);
 
     const { child, activate } = spawnManagedWorker(req, this.command, renderedArgs,
