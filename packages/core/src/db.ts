@@ -248,6 +248,19 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE UNIQUE INDEX idx_qa_task_attempt ON qa_runs(task_id, attempt);
     `,
   },
+  {
+    version: 8,
+    name: "008_durable_run_finalizations",
+    sql: `
+      CREATE TABLE run_finalizations (
+        run_id TEXT PRIMARY KEY REFERENCES agent_runs(id) ON DELETE CASCADE,
+        outcome_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        applied_at TEXT
+      );
+    `,
+  },
+
 ];
 
 export type IssueQDatabase = Database.Database;

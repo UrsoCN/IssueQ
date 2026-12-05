@@ -4,6 +4,15 @@
 
 ---
 
+## Engineering Checkpoint (2026-12-05) — Review R6 原子结果与崩溃恢复
+
+- Migration 008 记录 Run 完成意图；Git 捕获 / Run Ref 锚定后，单事务应用 Run、Task、Completion、Snapshot、Prep / QA 与 pin，失败整体回滚且保留重放决策。
+- checkout 前记录规划路径；Shell / CLI bootstrap 保留脱敏 PID / 退出证据，落库后 activate，Supervisor 失联自动终止进程组。
+- 启动重放意图并核对旧终态，清理失败工作区及 pin，从当前 head 修复 Ref；不覆盖新 attempt，不误用主工作区后续提交。
+- 新增 20 个回归（6 Core、6 Runtime、8 真实 SIGKILL E2E）；`pnpm test:ci` 通过，25 个测试文件 / 125 个用例和覆盖率门槛通过；`pnpm release` 与 OpenCode / DeepSeek Harness 真实 smoke 均通过。Linux 崩溃窗口已实测，其他平台范围见 DESIGN / TESTING。
+
+---
+
 ## Engineering Checkpoint (2026-12-05) — Review R5 Preparation 失败关闭
 
 - Prep 强制真实 Git Snapshot 与独立 Worktree；捕获或隔离失败不再回退主工作区或空输入。

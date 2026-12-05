@@ -14,14 +14,17 @@ export class WorktreeManager {
     private readonly worktreesDir: string,
   ) {}
 
+  pathFor(name: string): string {
+    return path.join(this.worktreesDir, name.replace(/[^a-zA-Z0-9._-]/g, "_"));
+  }
+
   async create(options: {
     name: string;
     baseRef?: string;
     branchName?: string;
   }): Promise<WorktreeInfo> {
     fs.mkdirSync(this.worktreesDir, { recursive: true });
-    const safeName = options.name.replace(/[^a-zA-Z0-9._-]/g, "_");
-    const targetPath = path.join(this.worktreesDir, safeName);
+    const targetPath = this.pathFor(options.name);
     const baseRef = options.baseRef ?? "HEAD";
 
     if (options.branchName) {

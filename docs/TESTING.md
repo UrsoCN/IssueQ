@@ -81,3 +81,10 @@ node scripts/agent-smoke.mjs --platform deepseek-harness
 ### Review R5 Preparation failure regressions
 
 `packages/runtime/test/preparation-errors.integration.test.ts` covers missing / malformed / invalid reports, wrong snapshot / eager hash, unreadable artifacts, invalid Git commit / file mapping, checkout failure, unsupported no-worktree / non-Git Prep, tracked source modification, explicit empty reports and durable artifact archiving.
+
+### Review R6 故障窗口与原子性
+
+- `packages/core/test/run-effects.integration.test.ts`：在 Snapshot / Completion / Task / Prep Read Set / QA 推进注入 SQLite 故障，确认 Run、事件、各投影和 pin 整体回滚；重放一次且不覆盖新 attempt。
+- `packages/runtime/test/recovery-effects.integration.test.ts`：重开旧终态不一致数据库、无输出旧 Run 与主工作区新提交隔离、暂停调度时恢复 Prep 验证、checkout 后异常补偿、PID 落库前禁止实际命令、PID 已落库但尚未 activate 的取消竞争。
+- `packages/runtime/test/crash-windows.e2e.test.ts`：真实子进程在 Worktree 创建、bootstrap 创建、PID 落库、Worker 退出、提交捕获、事务中 Run / Completion / Task 更新后主动 SIGKILL；两次重启验证无活跃孤儿、pin、重复 Completion / Snapshot。
+- 故障 E2E 在当前 Linux 环境实测；macOS 路径尚未实测，Windows 不承诺等同进程组行为。测试使用可回收的临时仓库和 bootstrap IPC 屏障，不需要模型凭据。

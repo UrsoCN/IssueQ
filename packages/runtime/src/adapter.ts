@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -11,6 +11,7 @@ import {
   type PreparedManifestInput,
   type QAVerdict,
 } from "@issueq/protocol";
+import { spawnManagedWorker } from "./managed-worker.js";
 import { signalProcess } from "./process-utils.js";
 
 export interface AgentRequest {
@@ -40,6 +41,8 @@ export interface AgentRunHandle {
   pid?: number;
   done: Promise<AgentRunResult>;
   cancel(): Promise<void>;
+  /** Called only after Supervisor persists PID and the corresponding Task / QA state. */
+  activate?(beforeExecute?: () => void): Promise<void>;
 }
 
 export interface AgentAdapter {
@@ -298,12 +301,8 @@ export class ShellAdapter implements AgentAdapter {
     fs.mkdirSync(path.dirname(req.logPath), { recursive: true });
     const logStream = fs.createWriteStream(req.logPath, { flags: "a" });
 
-    const child: ChildProcess = spawn("sh", ["-lc", req.instructions], {
-      cwd: req.workspace,
-      env: { ...process.env, ...req.env },
-      detached: process.platform !== "win32",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const { child, activate } = spawnManagedWorker(req, "sh", ["-lc", req.instructions],
+      { ...process.env, ...req.env }, "ignore");
 
     child.stdout?.pipe(logStream);
     child.stderr?.pipe(logStream);
@@ -363,6 +362,7 @@ export class ShellAdapter implements AgentAdapter {
 
     return {
       pid: child.pid,
+      activate,
       done,
       cancel: async () => {
         if (settled) return;
@@ -531,13 +531,8 @@ export class CliAgentAdapter implements AgentAdapter {
     const logStream = fs.createWriteStream(req.logPath, { flags: "a" });
     const renderedArgs = this.renderArgs(req);
 
-    const child: ChildProcess = spawn(this.command, renderedArgs, {
-      cwd: req.workspace,
-      env: { ...process.env, ...this.extraEnv, ...req.env },
-      detached: process.platform !== "win32",
-      shell: false,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    const { child, activate } = spawnManagedWorker(req, this.command, renderedArgs,
+      { ...process.env, ...this.extraEnv, ...req.env }, "pipe");
 
     if (child.stdin) {
       child.stdin.on("error", () => {
@@ -653,6 +648,7 @@ export class CliAgentAdapter implements AgentAdapter {
 
     return {
       pid: child.pid,
+      activate,
       done,
       cancel: async () => {
         if (settled) return;

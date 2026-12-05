@@ -568,3 +568,21 @@ export const TaskValidationOutputSchema = z.object({
   reasons: z.array(z.string()),
 });
 export type TaskValidationOutput = z.infer<typeof TaskValidationOutputSchema>;
+
+// Durable intent recorded before external result capture, then applied atomically in Core.
+export const RunFinalizationSchema = z.object({
+  runId: z.string().min(1),
+  status: z.enum(["COMPLETED", "FAILED", "TIMEOUT", "CANCELLED"]),
+  summary: z.string(),
+  reason: z.string().optional(),
+  exitCode: z.number().int().nullable().optional(),
+  outputCommit: z.string().nullable().optional(),
+  resultJson: z.record(z.unknown()).optional(),
+  capturePending: z.boolean().default(false),
+  requireQaForDependencies: z.boolean().default(false),
+  snapshot: SnapshotCreateInputSchema.optional(),
+  preparation: z.object({ baseSnapshotId: z.string(), manifest: PreparationReportSchema }).optional(),
+  qa: z.object({ qaRunId: z.string(), verdict: QAVerdictSchema, summary: z.string(), reportPath: z.string().nullable().optional() }).optional(),
+});
+export type RunFinalization = z.infer<typeof RunFinalizationSchema>;
+export type RunFinalizationInput = z.input<typeof RunFinalizationSchema>;

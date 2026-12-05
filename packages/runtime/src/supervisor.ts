@@ -59,6 +59,7 @@ import {
   type QaSubmitOutput,
   type QAReport,
   type QAVerdict,
+  type RunFinalization,
   type SchedulerTickOutput,
   type SnapshotRecord,
   type TaskRecord,
@@ -222,6 +223,7 @@ export class SupervisorDaemon {
     try {
       await this.recoverOrphanRuns();
       await this.ensureInitialSnapshot();
+      await this.validateReadyPreparations();
 
       // Safe to remove stale socket ONLY after acquiring the singleton lock
       if (fs.existsSync(this.socketPath)) {
@@ -343,13 +345,18 @@ export class SupervisorDaemon {
 
     this.watchdogTimer = setInterval(() => {
       if (this.stopping) return;
-      void this.checkExpiredLeases();
+      void this.checkExpiredLeases().catch((error: unknown) => {
+        fs.appendFileSync(path.join(this.service.paths.logsDir, "supervisor-errors.log"), `${toIssueQError(error).message}\n`);
+      });
     }, this.leaseCheckIntervalMs);
     this.watchdogTimer.unref();
   }
 
   private async checkExpiredLeases(): Promise<void> {
     if (this.stopping) return;
+    for (const outcome of this.service.listPendingRunFinalizations()) {
+      if (!this.finalizations.has(outcome.runId)) await this.replayRunFinalization(outcome);
+    }
     for (const run of this.service.listExpiredLeaseRuns()) {
       if (this.stopping) return;
       await this.interruptRun(run.id, "TIMEOUT", "Worker lease expired without heartbeat", "lease_expired");
@@ -397,7 +404,11 @@ export class SupervisorDaemon {
     if (!rootCommit) throw new IssueQError("GIT_ERROR", "Dependency input requires a committed Git HEAD", { taskId });
     const input = this.dependencyInput(taskId, rootCommit);
     const existing = this.service.snapshots.findInputSnapshot(taskId, input.inputKey);
-    if (existing) return existing;
+    if (existing && await resolveRef(repoRoot, `${existing.gitCommit}^{commit}`)) {
+      // Repair the create-Snapshot -> anchor-Ref crash window before reusing a cached input.
+      await anchorCommitRef(repoRoot, `refs/issueq/inputs/${existing.id}`, existing.gitCommit);
+      return existing;
+    }
     const commit = await composeDependencyCommit(repoRoot, rootCommit, input.dependencies.map((dep) => dep.commit));
     const files = await captureGitFileHashes(repoRoot, commit);
     if (await getHeadCommit(repoRoot) !== rootCommit || this.dependencyInput(taskId, rootCommit).inputKey !== input.inputKey) {
@@ -416,23 +427,6 @@ export class SupervisorDaemon {
     return this.service.validateTaskPreparation(taskId, snapshot?.id);
   }
 
-  private async publishSnapshotForCommit(
-    cwd: string,
-    commitSha: string,
-    metadata?: Record<string, unknown>,
-  ): Promise<SnapshotRecord | null> {
-    try {
-      const files = await captureGitFileHashes(cwd, commitSha);
-      return this.service.createSnapshot({
-        kind: "task_result",
-        gitCommit: commitSha,
-        files,
-        metadata,
-      });
-    } catch {
-      return null;
-    }
-  }
 
   private releaseRunSnapshotBestEffort(runId: string): void {
     this.service.releaseRunSnapshot(runId);
@@ -505,77 +499,94 @@ export class SupervisorDaemon {
     return validated;
   }
 
+  private async terminateRecordedWorker(run: AgentRunRecord): Promise<void> {
+    let pid = run.pid;
+    try {
+      const journal = JSON.parse(fs.readFileSync(path.join(this.service.paths.logsDir, `${run.id}.pid.json`), "utf8")) as { runId?: string; pid?: number };
+      if (journal.runId === run.id && journal.pid) pid ??= journal.pid;
+    } catch { /* Legacy workers have no bootstrap journal. */ }
+    if (pid && isIssueQWorkerProcess(pid, run.id, run.worktreePath)) await terminateProcessTree(pid, { graceMs: this.killGraceMs });
+  }
+
+  private async syncTaskCommitRef(taskId: string): Promise<void> {
+    const commit = this.service.getTask(taskId).headCommit;
+    if (commit && await isGitRepo(this.service.paths.repoRoot)) {
+      await anchorCommitRef(this.service.paths.repoRoot, `refs/issueq/tasks/${taskId}`, commit);
+    }
+  }
+
+  private async replayRunFinalization(outcome: RunFinalization): Promise<void> {
+    const run = this.service.getRun(outcome.runId);
+    await this.finalizeRun(run.id, async () => {
+      if (!outcome.capturePending) { this.service.applyRunFinalization(run.id); return; }
+      const qa = this.service.getQARunByAgentRunId(run.id);
+      const entry: ActiveRunEntry = {
+        runId: run.id, taskId: run.taskId, role: run.role, workspace: run.worktreePath ?? this.service.paths.repoRoot,
+        createdWorktree: !!run.worktreePath && run.worktreePath !== this.service.paths.repoRoot,
+        baseSnapshotId: run.baseSnapshotId ?? undefined, prepManifestPath: path.join(this.service.paths.artifactsDir, `${run.id}.prep.json`),
+        qaRunId: qa?.id, qaReportPath: path.join(this.service.paths.artifactsDir, `${run.id}.qa.json`),
+        startedAtMs: Date.now(), timeoutMs: 300_000,
+        handle: { done: Promise.resolve({ exitCode: 0, summary: "", rawLogPath: "" }), cancel: async () => {} },
+      };
+      try {
+        await this.completeRun(entry, { exitCode: outcome.exitCode ?? (outcome.status === "COMPLETED" ? 0 : 1),
+          timedOut: outcome.status === "TIMEOUT", summary: outcome.summary, outputCommit: outcome.outputCommit ?? run.outputCommit, rawLogPath: run.logPath ?? "" });
+      } catch (error) {
+        const failure = toIssueQError(error);
+        this.service.stageRunFinalization({ ...outcome, status: "FAILED", capturePending: false, summary: failure.message, reason: "capture_recovery_failed",
+          resultJson: { error: { code: failure.code, message: failure.message, details: failure.details } } });
+        this.service.applyRunFinalization(run.id);
+      }
+    });
+  }
+
   private async recoverOrphanRuns(): Promise<void> {
     for (const run of this.service.listActiveRuns()) {
+      await this.terminateRecordedWorker(run);
+      try {
+        const journal = JSON.parse(fs.readFileSync(path.join(this.service.paths.logsDir, `${run.id}.pid.json`), "utf8")) as { runId?: string; phase?: string; exitCode?: number; interrupted?: boolean };
+        if (journal.runId === run.id && journal.phase === "exited" && !journal.interrupted && Number.isInteger(journal.exitCode)) {
+          this.service.stageRunFinalization({ runId: run.id, status: journal.exitCode === 0 ? "COMPLETED" : "FAILED",
+            exitCode: journal.exitCode, summary: "Recovered durable Worker exit evidence", capturePending: true });
+        }
+      } catch { /* A running / legacy worker is interrupted below, never assumed successful. */ }
+    }
+    for (const outcome of this.service.listPendingRunFinalizations()) await this.replayRunFinalization(outcome);
+    for (const run of this.service.listUnreconciledTerminalRuns()) {
+      this.service.stageRunFinalization({ runId: run.id, status: run.status as RunFinalization["status"],
+        summary: run.summary ?? "Legacy terminal Run reconciliation", exitCode: run.exitCode,
+        outputCommit: run.outputCommit, capturePending: run.status === "COMPLETED", reason: "legacy_terminal_recovery" });
+      const outcome = this.service.listPendingRunFinalizations().find((item) => item.runId === run.id)!;
+      await this.replayRunFinalization(outcome);
+    }
+    for (const run of this.service.listActiveRuns()) {
       await this.interruptRun(run.id, "FAILED", "Supervisor startup recovery (supervisor_crash_recovery)", "supervisor_crash_recovery");
+    }
+    // Terminal pins / temporary worktrees can be left behind by pre-R6 versions or cleanup crashes.
+    for (const run of this.service.listTerminalRuns()) {
+      this.service.releaseRunSnapshot(run.id);
+      if ((run.role === "qa" || run.role === "prep" || run.status !== "COMPLETED") && run.worktreePath && run.worktreePath !== this.service.paths.repoRoot) {
+        await this.cleanupWorktreeBestEffort(run.worktreePath);
+      }
+    }
+    for (const taskId of new Set(this.service.listTerminalRuns().filter((run) => run.role === "coding" || run.role === "repair").map((run) => run.taskId))) {
+      await this.syncTaskCommitRef(taskId);
     }
     for (const qa of this.service.listActiveQARuns()) {
       this.service.completeQARun(qa.id, { verdict: "INCONCLUSIVE", summary: "Supervisor startup recovery (supervisor_crash_recovery)" });
     }
   }
 
-  private handleTaskAfterFailedRun(
-    taskId: string,
-    role: AgentRole,
-    runId: string,
-    reason: string,
-  ): void {
-    try {
-      const task = this.service.getTask(taskId);
-      const maxRetries = this.service.loadConfig().maxRetries;
-
-      if (role === "coding" && task.status === "EXECUTING") {
-        if (task.retryCount + 1 > maxRetries) {
-          this.service.transitionTask(task.id, "BLOCKED", {
-            incrementRetry: true,
-            reason: `${reason}:max_retries_exceeded`,
-            extraPayload: { runId },
-          });
-        } else {
-          this.service.transitionTask(task.id, "ACTION_READY", {
-            incrementRetry: true,
-            reason,
-            extraPayload: { runId },
-          });
-        }
-      } else if (role === "repair" && task.status === "REPAIRING") {
-        if (task.retryCount + 1 > maxRetries) {
-          this.service.transitionTask(task.id, "BLOCKED", {
-            incrementRetry: true,
-            reason: `${reason}:max_retries_exceeded`,
-            extraPayload: { runId },
-          });
-        } else {
-          this.service.transitionTask(task.id, "QA_FAILED", {
-            incrementRetry: true,
-            reason,
-            extraPayload: { runId },
-          });
-        }
-      } else if (
-        role === "prep" &&
-        (task.status === "PREPARING" || task.status === "REPREPARING")
-      ) {
-        this.service.transitionTask(task.id, "BLOCKED", {
-          incrementRetry: true,
-          reason,
-          extraPayload: { runId },
-        });
-      }
-    } catch {
-      // Ignore if task was deleted or already transitioned manually
-    }
-  }
-
   private async cleanupWorktreeBestEffort(worktreePath: string): Promise<void> {
+    // Only daemon-owned temporary workspaces are eligible for compensation.
+    const target = path.resolve(worktreePath);
+    if (!target.startsWith(path.resolve(this.service.paths.worktreesDir) + path.sep)) return;
+    const manager = new WorktreeManager(this.service.paths.repoRoot, this.service.paths.worktreesDir);
     try {
-      const wtManager = new WorktreeManager(
-        this.service.paths.repoRoot,
-        this.service.paths.worktreesDir,
-      );
-      await wtManager.remove(worktreePath, { force: true });
+      await manager.remove(target, { force: true });
     } catch {
-      // Best-effort cleanup
+      // Partial checkout may have left only a directory or stale Git registration.
+      try { fs.rmSync(target, { force: true, recursive: true }); await manager.prune(); } catch { /* Retry on startup. */ }
     }
   }
 
@@ -588,6 +599,10 @@ export class SupervisorDaemon {
     extra?: Record<string, string>;
   }): Record<string, string> {
     return {
+      ISSUEQ_SUPERVISOR_PID: String(process.pid),
+      ISSUEQ_SUPERVISOR_INSTANCE: this.instanceId,
+      ISSUEQ_SUPERVISOR_LOCK: this.service.paths.lockPath,
+      ISSUEQ_WORKER_JOURNAL: path.join(this.service.paths.logsDir, `${params.runId}.pid.json`),
       ISSUEQ_REPO_ROOT: this.service.paths.repoRoot,
       ISSUEQ_STATE_DIR: this.service.paths.stateDir,
       ISSUEQ_ARTIFACTS_DIR: this.service.paths.artifactsDir,
@@ -991,6 +1006,9 @@ export class SupervisorDaemon {
       this.service.pinSnapshot(baseSnapshot.id, run.id);
       snapshotPinned = true;
       const wtManager = new WorktreeManager(repoRoot, this.service.paths.worktreesDir);
+      workspace = wtManager.pathFor(`prep-${input.taskId}-${run.id}`);
+      createdWorktree = true;
+      this.service.transitionRun(run.id, "CREATED", { worktreePath: workspace, logPath });
       const wt = await wtManager.create({ name: `prep-${input.taskId}-${run.id}`, baseRef: baseSnapshot.gitCommit });
       workspace = wt.path;
       createdWorktree = true;
@@ -1041,6 +1059,8 @@ export class SupervisorDaemon {
         });
       }
 
+      await handle.activate?.(() => this.assertStartupState(run.id));
+      this.assertStartupState(run.id);
       const entry: ActiveRunEntry = {
         runId: run.id,
         taskId: input.taskId,
@@ -1156,6 +1176,9 @@ export class SupervisorDaemon {
           repoRoot,
           this.service.paths.worktreesDir,
         );
+        workspace = wtManager.pathFor(`${input.taskId}-${run.id}`);
+        createdWorktree = true;
+        this.service.transitionRun(run.id, "CREATED", { worktreePath: workspace, logPath });
         const wt = await wtManager.create({
           name: `${input.taskId}-${run.id}`,
           baseRef: baseCommit,
@@ -1225,6 +1248,8 @@ export class SupervisorDaemon {
         });
       }
 
+      await handle.activate?.(() => this.assertStartupState(run.id));
+      this.assertStartupState(run.id);
       const entry: ActiveRunEntry = {
         runId: run.id,
         taskId: input.taskId,
@@ -1252,9 +1277,7 @@ export class SupervisorDaemon {
       }
       const currentRun = this.service.getRun(run.id);
       if (!isTerminalAgentRunStatus(currentRun.status)) {
-        this.service.transitionRun(run.id, "FAILED", {
-          summary: err instanceof Error ? err.message : String(err),
-        });
+        this.service.finishInterruptedRun(run.id, "FAILED", err instanceof Error ? err.message : String(err), "worker_startup_failed");
       }
       if (createdWorktree) {
         await this.cleanupWorktreeBestEffort(workspace);
@@ -1270,6 +1293,8 @@ export class SupervisorDaemon {
       })
       .catch(async (err) => {
         await this.handleRunError(entry, err);
+      }).catch((error: unknown) => {
+        fs.appendFileSync(this.service.paths.logsDir + "/supervisor-errors.log", `${toIssueQError(error).message}\n`);
       });
   }
 
@@ -1286,228 +1311,73 @@ export class SupervisorDaemon {
   }
 
   private handleRunCompletion(entry: ActiveRunEntry, res: AgentRunResult): Promise<void> {
-    return this.finalizeRun(entry.runId, () => this.completeRun(entry, res));
+    return this.finalizeRun(entry.runId, async () => {
+      try { await this.completeRun(entry, res); }
+      catch (error) {
+        const failure = toIssueQError(error);
+        this.service.finishInterruptedRun(entry.runId, "FAILED", failure.message, "worker_result_invalid",
+          { exitCode: res.exitCode, resultJson: { error: { code: failure.code, message: failure.message, details: failure.details } } });
+      }
+    });
   }
 
   private async completeRun(entry: ActiveRunEntry, res: AgentRunResult): Promise<void> {
-      const current = this.service.getRun(entry.runId);
-      if (isTerminalAgentRunStatus(current.status)) {
-        return;
+    const current = this.service.getRun(entry.runId);
+    const status = res.timedOut ? "TIMEOUT" : res.exitCode === 0 ? "COMPLETED" : "FAILED";
+    let outcome = this.service.stageRunFinalization({
+      runId: entry.runId, status, exitCode: res.exitCode, summary: res.summary,
+      capturePending: true, requireQaForDependencies: this.requireQaForDependencies,
+      resultJson: { ...(res.artifacts ? { artifacts: res.artifacts } : {}), ...(res.tokenUsage ? { tokenUsage: res.tokenUsage } : {}) },
+    });
+    // A ready decision (including a cancellation) always wins over replayed capture.
+    if (!outcome.capturePending) { this.service.applyRunFinalization(entry.runId); return; }
+
+    if (status === "COMPLETED" && (entry.role === "coding" || entry.role === "repair")) {
+      let outputCommit = isTerminalAgentRunStatus(current.status) ? current.outputCommit : null;
+      const gitRepo = await isGitRepo(this.service.paths.repoRoot);
+      if (!outputCommit && (!isTerminalAgentRunStatus(current.status) ||
+          (current.worktreePath && current.worktreePath !== this.service.paths.repoRoot)) && await isGitRepo(entry.workspace)) {
+        const capture = await captureWorktreeResult(entry.workspace, current.baseCommit);
+        outcome.resultJson = { ...outcome.resultJson, git: { hasNewCommit: capture.hasNewCommit, isDirty: capture.isDirty, changedFiles: capture.changedFiles, diffStat: capture.diffStat } };
+        if (capture.hasNewCommit) outputCommit = capture.headCommit;
       }
-
-      const finalStatus: AgentRunStatus = res.timedOut
-        ? "TIMEOUT"
-        : res.exitCode === 0
-          ? "COMPLETED"
-          : "FAILED";
-
-      let preparedManifest: PreparedManifest | undefined;
-      if (entry.role === "prep" && finalStatus === "COMPLETED") {
-        try {
-          if (await getHeadCommit(entry.workspace) !== current.baseCommit ||
-              (await runGit(entry.workspace, ["diff", "--name-only", "HEAD", "--"])).stdout.trim()) {
-            throw new IssueQError("INVALID_INPUT", "Preparation modified tracked files or created a commit", { stage: "preparation_readonly", runId: entry.runId });
-          }
-          preparedManifest = this.readStructuredPrepManifest(entry);
-        } catch (error) {
-          const failure = toIssueQError(error);
-          this.service.finishInterruptedRun(entry.runId, "FAILED", failure.message, "prep_report_invalid", { exitCode: res.exitCode,
-            resultJson: { error: { code: failure.code, message: failure.message, details: failure.details } } });
-          return;
+      outputCommit ??= res.outputCommit && res.outputCommit !== current.baseCommit ? res.outputCommit : null;
+      if (!outputCommit && gitRepo) outputCommit = await resolveRef(this.service.paths.repoRoot, `refs/issueq/runs/${entry.runId}`);
+      if (outputCommit) {
+        if (gitRepo) {
+          // Only the Run ref is authoritative before the transaction. Never roll a newer Task ref back during replay.
+          await anchorRunCommit(this.service.paths.repoRoot, entry.runId, outputCommit);
+          // Persist the captured reference before asynchronous hash collection.
+          outcome = this.service.stageRunFinalization({ ...outcome, outputCommit });
+          outcome.snapshot = { kind: "task_result", contractHashes: {}, gitCommit: outputCommit, files: await captureGitFileHashes(this.service.paths.repoRoot, outputCommit) };
         }
+        outcome.outputCommit = outputCommit;
+      } else outcome.reason = "no_commit_created";
+    } else if (status === "COMPLETED" && entry.role === "prep") {
+      if (await getHeadCommit(entry.workspace) !== current.baseCommit ||
+          (await runGit(entry.workspace, ["diff", "--name-only", "HEAD", "--"])).stdout.trim()) {
+        throw new IssueQError("INVALID_INPUT", "Preparation modified tracked files or created a commit", { stage: "preparation_readonly", runId: entry.runId });
       }
-
-      let outputCommit: string | null = null;
-      let captureMeta: Record<string, unknown> | null = null;
-
-      if (entry.role === "coding" || entry.role === "repair") {
-        const isRepo = await isGitRepo(entry.workspace);
-        if (isRepo) {
-          const capture = await captureWorktreeResult(
-            entry.workspace,
-            current.baseCommit,
-          );
-          captureMeta = {
-            hasNewCommit: capture.hasNewCommit,
-            isDirty: capture.isDirty,
-            changedFiles: capture.changedFiles,
-            diffStat: capture.diffStat,
-          };
-          if (capture.hasNewCommit && capture.headCommit) {
-            outputCommit = capture.headCommit;
-            await anchorRunCommit(
-              this.service.paths.repoRoot,
-              entry.runId,
-              outputCommit,
-              entry.taskId,
-            );
-          }
-        }
-        if (
-          !outputCommit &&
-          res.outputCommit &&
-          res.outputCommit !== current.baseCommit
-        ) {
-          outputCommit = res.outputCommit;
-          if (await isGitRepo(this.service.paths.repoRoot)) {
-            await anchorRunCommit(
-              this.service.paths.repoRoot,
-              entry.runId,
-              outputCommit,
-              entry.taskId,
-            ).catch(() => {});
-          }
-        }
-      }
-
-      if (finalStatus !== "COMPLETED" && entry.role !== "qa") {
-        this.service.finishInterruptedRun(entry.runId, finalStatus as "TIMEOUT" | "FAILED", res.summary, `${entry.role}_run_${finalStatus.toLowerCase()}`);
-        return;
-      }
-      this.service.transitionRun(entry.runId, finalStatus, {
-        exitCode: res.exitCode,
-        outputCommit,
-        summary: res.summary,
-        resultJson: {
-          ...(captureMeta ? { git: captureMeta } : {}),
-          ...(res.artifacts ? { artifacts: res.artifacts } : {}),
-          ...(res.tokenUsage ? { tokenUsage: res.tokenUsage } : {}),
-        },
-      });
-
-      if (entry.role === "coding") {
-        const task = this.service.getTask(entry.taskId);
-        if (task.status === "EXECUTING") {
-          if (finalStatus === "COMPLETED" && outputCommit) {
-            // Publish new RCU Snapshot BEFORE transitioning task so downstream validation sees it immediately
-            await this.publishSnapshotForCommit(entry.workspace, outputCommit, {
-              source: "coding_run",
-              taskId: task.id,
-              runId: entry.runId,
-            });
-            this.service.recordCompletion({
-              taskId: task.id,
-              runId: entry.runId,
-              baseCommit: current.baseCommit,
-              outputCommit,
-              qaStatus: "PENDING",
-            });
-            this.service.transitionTask(task.id, "QA_PENDING", {
-              headCommit: outputCommit,
-              reason: "commit_created",
-              extraPayload: { runId: entry.runId },
-            });
-          } else {
-            const failureReason =
-              finalStatus === "TIMEOUT"
-                ? "coding_run_timeout"
-                : finalStatus === "FAILED"
-                  ? "coding_run_failed"
-                  : "no_commit_created";
-            this.handleTaskAfterFailedRun(
-              task.id,
-              "coding",
-              entry.runId,
-              failureReason,
-            );
-          }
-        }
-      } else if (entry.role === "repair") {
-        const task = this.service.getTask(entry.taskId);
-        if (task.status === "REPAIRING") {
-          if (finalStatus === "COMPLETED" && outputCommit) {
-            this.service.markTaskQARunsStale(task.id);
-            await this.publishSnapshotForCommit(entry.workspace, outputCommit, {
-              source: "repair_run",
-              taskId: task.id,
-              runId: entry.runId,
-            });
-            this.service.recordCompletion({
-              taskId: task.id,
-              runId: entry.runId,
-              baseCommit: current.baseCommit,
-              outputCommit,
-              qaStatus: "PENDING",
-            });
-            this.service.transitionTask(task.id, "QA_PENDING", {
-              headCommit: outputCommit,
-              reason: "repair_commit_created",
-              extraPayload: { runId: entry.runId },
-            });
-          } else {
-            const failureReason =
-              finalStatus === "TIMEOUT"
-                ? "repair_run_timeout"
-                : finalStatus === "FAILED"
-                  ? "repair_run_failed"
-                  : "no_repair_commit_created";
-            this.handleTaskAfterFailedRun(
-              task.id,
-              "repair",
-              entry.runId,
-              failureReason,
-            );
-          }
-        }
-      } else if (entry.role === "prep") {
-        const task = this.service.getTask(entry.taskId);
-        if (task.status === "PREPARING" || task.status === "REPREPARING") {
-          if (finalStatus === "COMPLETED" && entry.baseSnapshotId) {
-            const manifest = preparedManifest!;
-            this.service.recordPreparedManifest(
-              task.id,
-              entry.baseSnapshotId,
-              manifest,
-            );
-            this.service.transitionTask(task.id, "PREPARED", {
-              reason:
-                task.status === "REPREPARING"
-                  ? "reprepare_completed"
-                  : "prep_completed",
-              extraPayload: {
-                runId: entry.runId,
-                baseSnapshotId: entry.baseSnapshotId,
-              },
-            });
-
-            const actionDepCheck = this.service.checkTaskDependencies(
-              task.id,
-              "action",
-              { requireQaForDependencies: this.requireQaForDependencies },
-            );
-            if (!actionDepCheck.satisfied) {
-              this.service.transitionTask(task.id, "WAITING_DEPENDENCY", {
-                reason: "action_deps_unmet",
-                extraPayload: {
-                  blockingTaskIds: actionDepCheck.blockingTaskIds,
-                },
-              });
-            } else {
-              await this.validateTaskInput(task.id);
-            }
-          } else {
-            const failureReason =
-              finalStatus === "TIMEOUT" ? "prep_run_timeout" : "prep_run_failed";
-            this.handleTaskAfterFailedRun(
-              task.id,
-              "prep",
-              entry.runId,
-              failureReason,
-            );
-          }
-        }
-      } else if (entry.role === "qa" && entry.qaRunId) {
-        const report = finalStatus === "TIMEOUT" ? null : this.readStructuredQAReport(entry.qaReportPath);
-        const verdict: QAVerdict = finalStatus === "TIMEOUT" ? "INCONCLUSIVE" : report?.verdict ?? (res.exitCode === 0 ? "PASSED" : "FAILED");
-        this.service.completeQARun(entry.qaRunId, {
-          verdict, summary: report?.summary || res.summary,
-          reportPath: report ? entry.qaReportPath : null,
-        });
-      }
+      const manifest = this.readStructuredPrepManifest(entry);
+      outcome.preparation = { baseSnapshotId: entry.baseSnapshotId!, manifest: { ...manifest, snapshotId: entry.baseSnapshotId! } };
+    } else if (entry.role === "qa" && entry.qaRunId) {
+      const report = status === "TIMEOUT" ? null : this.readStructuredQAReport(entry.qaReportPath);
+      const verdict: QAVerdict = status === "TIMEOUT" ? "INCONCLUSIVE" : report?.verdict ?? (res.exitCode === 0 ? "PASSED" : "FAILED");
+      outcome.qa = { qaRunId: entry.qaRunId, verdict, summary: report?.summary || res.summary, reportPath: report ? entry.qaReportPath : null };
+    }
+    outcome = this.service.stageRunFinalization({ ...outcome, capturePending: false });
+    this.service.applyRunFinalization(entry.runId);
+    if (entry.role === "coding" || entry.role === "repair") await this.syncTaskCommitRef(entry.taskId);
+    // Async input composition is separate; PREPARED remains safe and resumable after a crash.
+    if (entry.role === "prep" && this.service.getTask(entry.taskId).status === "PREPARED") await this.validateTaskInput(entry.taskId);
   }
 
   private handleRunError(entry: ActiveRunEntry, error: unknown): Promise<void> {
-    return this.interruptRun(entry.runId, "FAILED", error instanceof Error ? error.message : String(error), "worker_runtime_error");
+    const failure = toIssueQError(error);
+    return this.finalizeRun(entry.runId, () => {
+      this.service.finishInterruptedRun(entry.runId, "FAILED", failure.message, "worker_runtime_error",
+        { resultJson: { error: { code: failure.code, message: failure.message, details: failure.details } } });
+    });
   }
 
   private finalizeRun(runId: string, operation: () => void | Promise<void>): Promise<void> {
@@ -1515,10 +1385,11 @@ export class SupervisorDaemon {
     const pending = this.finalizations.get(runId);
     if (pending) return pending;
     const promise = Promise.resolve().then(async () => {
-      if (!isTerminalAgentRunStatus(this.service.getRun(runId).status)) await operation();
+      await operation();
     }).finally(async () => {
       const run = this.service.getRun(runId);
-      if ((run.role === "qa" || run.role === "prep") && run.worktreePath && run.worktreePath !== this.service.paths.repoRoot) {
+      if (!isTerminalAgentRunStatus(run.status)) return; // Keep pending intents, worktrees and pins for replay.
+      if ((run.role === "qa" || run.role === "prep" || run.status !== "COMPLETED") && run.worktreePath && run.worktreePath !== this.service.paths.repoRoot) {
         await this.cleanupWorktreeBestEffort(run.worktreePath);
       }
       this.releaseRunSnapshotBestEffort(runId);
@@ -1533,6 +1404,7 @@ export class SupervisorDaemon {
   private interruptRun(runId: string, status: "CANCELLED" | "TIMEOUT" | "FAILED", summary: string, reason: string): Promise<void> {
     return this.finalizeRun(runId, async () => {
       const run = this.service.getRun(runId);
+      if (isTerminalAgentRunStatus(run.status)) return;
       const entry = this.activeRuns.get(runId);
       if (entry) {
         await entry.handle.cancel().catch(async () => {
@@ -1540,10 +1412,10 @@ export class SupervisorDaemon {
         });
       } else if (this.launchPromises.has(runId)) {
         // Close the durable claim before waiting for asynchronous startup to roll back its handle.
-        this.service.transitionRun(runId, status, { summary });
+        this.service.finishInterruptedRun(runId, status, summary, reason);
         await this.launchPromises.get(runId)!.catch(() => {});
-      } else if (run.pid && isIssueQWorkerProcess(run.pid, run.id, run.worktreePath)) {
-        await terminateProcessTree(run.pid, { graceMs: this.killGraceMs });
+      } else {
+        await this.terminateRecordedWorker(run);
       }
       this.service.finishInterruptedRun(runId, status, summary, reason);
     });
@@ -1593,6 +1465,9 @@ export class SupervisorDaemon {
           repoRoot,
           this.service.paths.worktreesDir,
         );
+        qaWorkspace = wtManager.pathFor(`qa-${task.id}-${qaRun.id}`);
+        createdWorktree = true;
+        this.service.transitionRun(run.id, "CREATED", { worktreePath: qaWorkspace, logPath });
         const wt = await wtManager.create({
           name: `qa-${task.id}-${qaRun.id}`,
           baseRef: targetCommit,
@@ -1601,13 +1476,9 @@ export class SupervisorDaemon {
         createdWorktree = true;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        const failedRun = this.service.transitionRun(run.id, "FAILED", {
-          logPath,
-          summary: `Failed to checkout QA worktree for ${targetCommit}: ${message}`,
-        });
-        const inconclusiveQa = this.service.completeQARun(qaRun.id, {
-          verdict: "INCONCLUSIVE", summary: `Failed to checkout QA worktree for ${targetCommit}: ${message}`,
-        });
+        const failedRun = this.service.finishInterruptedRun(run.id, "FAILED", `Failed to checkout QA worktree for ${targetCommit}: ${message}`, "qa_checkout_failed");
+        if (createdWorktree) await this.cleanupWorktreeBestEffort(qaWorkspace);
+        const inconclusiveQa = this.service.getQARun(qaRun.id);
         return { qaRun: inconclusiveQa, agentRun: failedRun };
       }
     }
@@ -1654,6 +1525,8 @@ export class SupervisorDaemon {
         this.service.updateCompletionQaStatus(input.taskId, "RUNNING", targetCommit);
       }
 
+      await handle.activate?.(() => this.assertStartupState(run.id));
+      this.assertStartupState(run.id);
       const entry: ActiveRunEntry = {
         runId: run.id,
         taskId: input.taskId,
@@ -1679,7 +1552,7 @@ export class SupervisorDaemon {
       }
       const currentRun = this.service.getRun(run.id);
       const failedRun = !isTerminalAgentRunStatus(currentRun.status)
-        ? this.service.transitionRun(run.id, "FAILED", { summary: message })
+        ? this.service.finishInterruptedRun(run.id, "FAILED", message, "qa_startup_failed")
         : currentRun;
       const inconclusiveQa = this.service.completeQARun(qaRun.id, { verdict: "INCONCLUSIVE", summary: message });
       return { qaRun: inconclusiveQa, agentRun: failedRun };

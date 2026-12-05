@@ -108,7 +108,7 @@ flowchart TD
    - 唯一持有调度循环（Scheduler Tick）、Worker 子进程句柄与租约续期。
    - 监听项目级 Unix Domain Socket（默认 `.issueq/supervisor.sock`，超长路径回退规则见 3.3），提供本地换行分隔 JSON-RPC 2.0 服务。
    - 通过独占锁文件（`.issueq/supervisor.lock`）+ `.issueq/supervisor.pid` 存活校验保证**单仓库单实例**，启动时严禁在未确认旧实例已退出前删除现有 socket。
-   - **崩溃恢复策略（不强行 reattach）**：启动时扫描 SQLite 中未终结的 `AgentRun`（`CREATED | STARTING | RUNNING`）与 `QARun`（`RUNNING`）：若记录的 `pid` 仍存活且归属当前工作区，则发送 `SIGTERM -> SIGKILL` 清理孤儿进程；统一将未终结 `AgentRun` 标记为 `FAILED`（原因为 `supervisor_crash_recovery`），未终结 `QARun` 标记为 `INCONCLUSIVE`/`STALE`，并按重试策略决定是否重新入队。
+   - **崩溃恢复策略（Review R6，不强行 reattach）**：启动时先根据 Run PID / bootstrap journal 清理孤儿进程；重放持久化 `run_finalizations`（含待 Git 捕获和待事务应用两阶段），也可从未中断的 Worker 退出证据恢复结果。没有可信完成证据的活跃 Run 以 `supervisor_crash_recovery` 失败并按重试策略恢复 Task，QA 为 INCONCLUSIVE / STALE；旧版终态 Run 也核对并修复缺失的 Completion / Snapshot / Task 效果，但绝不把主工作区后续提交归给无输出的旧 Run，亦不覆盖更新的 attempt。清理失败 / 临时 Worktree 与 owner pin，按当前 Task.headCommit 修复 Task Ref，并重新验证待就绪 Prep。
    - 收到 `SIGTERM` 或空闲超时（可配置）时优雅取消/等待活跃 Worker 并清理 PID/Socket 文件后退出。
 
 2. **薄客户端（CLI / 未来的 MCP / dsh-plugin）**
@@ -118,6 +118,14 @@ flowchart TD
      - **本地初始化与纯读路径**（`issueq init`，以及 Daemon 未运行时的 `task list/get`、`run status`、`event read --no-advance`）允许以 `{ readonly: true }`（WAL 模式）直接读取 SQLite，降低查询延迟。
      - **调度器兜底一致性**：从 Phase 1 起，Daemon 的 `SchedulerLoop` 既响应 RPC 写事件，也以持久化 SQLite `events.seq` 游标做低频周期扫描兜底，确保即便外部工具直连写了数据库也不会漏调度。
    - 支持 `autoStart`：CLI 调用 Daemon 命令时若 Daemon 未启动，自动以 detached 后台模式拉起（也可通过 `issueq daemon start/stop/status` 显式控制）。
+
+### 3.1.1 持久化副作用意图与原子终结
+
+- **Git checkout**：先将规范化的目标 Worktree 路径写入 CREATED Run，再调用 Git；即使 `worktree add` 后进程崩溃，恢复也知道补偿路径。
+- **Shell / CLI Worker**：Supervisor 启动独立进程组的 bootstrap，写 `logs/<runId>.pid.json` 并等待 IPC activate；PID 和 Task / QA 状态落库完成后才执行实际命令，激活前后重查认领以拦截取消 / 停止竞争。IPC 断开或 Supervisor instance 失效时自行终止进程组。Journal 只记录归属、PID、退出码及中断标志，不记录 instructions / argv / credentials。自定义进程 Adapter 应实现同等启动屏障或自行保证持久可追踪的启动。
+- **完成意图**：先持久化 capturePending 的 Worker 结果，再捕获提交并锚定 Run Ref；哈希、Prep 归档或 QA 报告准备好后形成完整决策。Core `applyRunFinalization` 在一个事务中更新 Run、Task、Completion、Snapshot、Prep / QA 及 pin，并记录 applied_at；失败整体回滚且保留意图，watchdog / startup 可重放，不得用错误覆盖已确定的结果。
+- **Ref 与清理**：Run Ref 在事务前保护 Commit；Task Ref 在事务后从当前 Task head 同步并可在启动重试。已完成 Coding Worktree 暂保留，完整保留期 / GC 属 R11。数据库事务之外的临时工作区清理幂等重试。
+- **验证范围**：真实 SIGKILL 窗口目前在 Linux / Node 测试；macOS 采用同一 Unix 进程组 / IPC 路径，但本次未实测。Windows 不承诺等同的进程组清理保证；这些恢复用例验证进程崩溃，不是断电持久性测试。
 
 ### 3.2 拉/推事件衔接机制
 
@@ -311,6 +319,7 @@ export interface AgentRunHandle {
   pid?: number;
   done: Promise<AgentRunResult>;
   cancel(): Promise<void>;
+  activate?(beforeExecute?: () => void): Promise<void>; // 进程 Adapter 的落库后执行屏障
 }
 
 export interface AgentAdapter {

@@ -6,6 +6,9 @@ import {
   EventReadInputSchema,
   IssueQError,
   QaListInputSchema,
+  RunFinalizationSchema,
+  type RunFinalization,
+  type RunFinalizationInput,
   TaskCreateInputSchema,
   TaskDepAddInputSchema,
   TaskDepCheckInputSchema,
@@ -1411,25 +1414,94 @@ export class IssueQService {
     return this.snapshots.releaseRunSnapshot(runId);
   }
 
-  finishInterruptedRun(runId: string, status: "CANCELLED" | "TIMEOUT" | "FAILED", summary: string, reason: string, patch: { exitCode?: number; resultJson?: Record<string, unknown> } = {}): AgentRunRecord {
+  /** The decision is durable before Git capture; only an unfinished capture may be enriched. */
+  stageRunFinalization(input: RunFinalizationInput): RunFinalization {
+    const outcome = RunFinalizationSchema.parse(input);
     return this.db.transaction(() => {
-      const run = this.getRun(runId);
-      if (isTerminalAgentRunStatus(run.status)) return run;
-      const updated = this.transitionRun(runId, status, { summary, ...patch });
-      const task = this.getTask(run.taskId);
-      const cancelled = status === "CANCELLED";
-      const exhausted = !cancelled && task.retryCount + 1 > this.loadConfig().maxRetries;
-      const nextStatus = run.role === "coding" && task.status === "EXECUTING" ? (exhausted ? "BLOCKED" : "ACTION_READY") :
-        run.role === "repair" && task.status === "REPAIRING" ? (exhausted ? "BLOCKED" : "QA_FAILED") :
-          run.role === "prep" && ["BACKLOG", "READY", "PREPARING", "REPREPARING"].includes(task.status) ? "BLOCKED" : null;
-      if (nextStatus) this.transitionTask(task.id, nextStatus, { reason, incrementRetry: !cancelled, extraPayload: { runId } });
-      const qa = this.getQARunByAgentRunId(runId);
-      if (qa && !isTerminalQARunStatus(qa.status)) {
-        this.completeQARun(qa.id, { verdict: "INCONCLUSIVE", summary });
+      this.getRun(outcome.runId);
+      const existing = this.db.prepare("SELECT outcome_json, applied_at FROM run_finalizations WHERE run_id = ?").get(outcome.runId) as { outcome_json: string; applied_at: string | null } | undefined;
+      if (existing) {
+        const previous = RunFinalizationSchema.parse(JSON.parse(existing.outcome_json));
+        if (existing.applied_at || !previous.capturePending) return previous;
+        this.db.prepare("UPDATE run_finalizations SET outcome_json = ? WHERE run_id = ?").run(JSON.stringify(outcome), outcome.runId);
+      } else {
+        this.db.prepare("INSERT INTO run_finalizations(run_id, outcome_json, created_at) VALUES (?, ?, ?)").run(outcome.runId, JSON.stringify(outcome), new Date().toISOString());
+      }
+      return outcome;
+    })();
+  }
+
+  listPendingRunFinalizations(): RunFinalization[] {
+    return (this.db.prepare("SELECT outcome_json FROM run_finalizations WHERE applied_at IS NULL ORDER BY created_at, run_id").all() as Array<{ outcome_json: string }>)
+      .map((row) => RunFinalizationSchema.parse(JSON.parse(row.outcome_json)));
+  }
+
+  listTerminalRuns(): AgentRunRecord[] {
+    return (this.db.prepare("SELECT * FROM agent_runs WHERE status IN ('COMPLETED', 'FAILED', 'TIMEOUT', 'CANCELLED') ORDER BY rowid").all() as AgentRunRow[]).map(rowToAgentRun);
+  }
+
+  listUnreconciledTerminalRuns(): AgentRunRecord[] {
+    return (this.db.prepare(`SELECT * FROM agent_runs WHERE status IN ('COMPLETED', 'FAILED', 'TIMEOUT', 'CANCELLED')
+      AND NOT EXISTS (SELECT 1 FROM run_finalizations WHERE run_id = agent_runs.id) ORDER BY rowid`).all() as AgentRunRow[]).map(rowToAgentRun);
+  }
+
+  /** Run, Task, Completion, Snapshot, Prep / QA and owner pin are one SQLite commit. */
+  applyRunFinalization(runId: string): AgentRunRecord {
+    return this.db.transaction(() => {
+      const row = this.db.prepare("SELECT outcome_json, applied_at FROM run_finalizations WHERE run_id = ?").get(runId) as { outcome_json: string; applied_at: string | null } | undefined;
+      if (!row) throw new IssueQError("NOT_FOUND", "Run finalization intent is missing", { runId });
+      const current = this.getRun(runId);
+      if (row.applied_at) return current;
+      const outcome = RunFinalizationSchema.parse(JSON.parse(row.outcome_json));
+      if (outcome.capturePending) throw new IssueQError("INVALID_STATE_TRANSITION", "External result capture is still pending", { runId });
+      if (!isTerminalAgentRunStatus(current.status)) this.transitionRun(runId, outcome.status, {
+        exitCode: outcome.exitCode, outputCommit: outcome.outputCommit, summary: outcome.summary, resultJson: outcome.resultJson,
+      });
+      const task = this.getTask(current.taskId);
+      // Late legacy repairs cannot advance or replace the current attempt's Task / preparation.
+      const newer = this.db.prepare(`SELECT 1 FROM agent_runs WHERE task_id = ? AND role IN ('coding', 'repair', 'prep')
+        AND rowid > (SELECT rowid FROM agent_runs WHERE id = ?) LIMIT 1`).get(task.id, runId);
+      const successful = outcome.status === "COMPLETED";
+      if ((current.role === "coding" || current.role === "repair") && successful && outcome.outputCommit) {
+        if (outcome.snapshot && !this.db.prepare("SELECT 1 FROM snapshots WHERE json_extract(manifest_json, '$.metadata.runId') = ? AND kind = 'task_result'").get(runId)) {
+          this.createSnapshot({ ...outcome.snapshot, kind: "task_result", metadata: { ...outcome.snapshot.metadata, taskId: task.id, runId } });
+        }
+        if (!this.db.prepare("SELECT 1 FROM completion_buffer WHERE run_id = ?").get(runId)) {
+          this.recordCompletion({ taskId: task.id, runId, baseCommit: current.baseCommit, outputCommit: outcome.outputCommit });
+        }
+        if (!newer && ((current.role === "coding" && task.status === "EXECUTING") || (current.role === "repair" && task.status === "REPAIRING"))) {
+          this.transitionTask(task.id, "QA_PENDING", { headCommit: outcome.outputCommit, reason: "commit_created", extraPayload: { runId } });
+        }
+      } else if (current.role === "prep" && successful && outcome.preparation && !newer &&
+          (task.status === "PREPARING" || task.status === "REPREPARING")) {
+        this.recordPreparedManifest(task.id, outcome.preparation.baseSnapshotId, outcome.preparation.manifest);
+        this.transitionTask(task.id, "PREPARED", { reason: "prep_completed", extraPayload: { runId, baseSnapshotId: outcome.preparation.baseSnapshotId } });
+        const deps = this.checkTaskDependencies(task.id, "action", { requireQaForDependencies: outcome.requireQaForDependencies });
+        if (!deps.satisfied) this.transitionTask(task.id, "WAITING_DEPENDENCY", { reason: "action_deps_unmet", extraPayload: { blockingTaskIds: deps.blockingTaskIds } });
+      } else if (current.role === "qa") {
+        const qa = this.getQARunByAgentRunId(runId);
+        if (qa && !qa.reportedVerdict) {
+          this.completeQARun(qa.id, outcome.qa ?? { verdict: "INCONCLUSIVE", summary: outcome.summary });
+        }
+      } else if (!newer) {
+        const cancelled = outcome.status === "CANCELLED";
+        const exhausted = !cancelled && task.retryCount + 1 > this.loadConfig().maxRetries;
+        const nextStatus = current.role === "coding" && task.status === "EXECUTING" ? (exhausted ? "BLOCKED" : "ACTION_READY") :
+          current.role === "repair" && task.status === "REPAIRING" ? (exhausted ? "BLOCKED" : "QA_FAILED") :
+            current.role === "prep" && ["BACKLOG", "READY", "PREPARING", "REPREPARING"].includes(task.status) ? "BLOCKED" : null;
+        if (nextStatus) this.transitionTask(task.id, nextStatus, { reason: outcome.reason ?? "run_interrupted", incrementRetry: !cancelled, extraPayload: { runId } });
       }
       this.releaseRunSnapshot(runId);
-      return updated;
+      this.db.prepare("UPDATE run_finalizations SET applied_at = ? WHERE run_id = ?").run(new Date().toISOString(), runId);
+      return this.getRun(runId);
     })();
+  }
+
+  finishInterruptedRun(runId: string, status: "CANCELLED" | "TIMEOUT" | "FAILED", summary: string, reason: string, patch: { exitCode?: number; resultJson?: Record<string, unknown> } = {}): AgentRunRecord {
+    const current = this.getRun(runId);
+    if (isTerminalAgentRunStatus(current.status)) return current;
+    this.stageRunFinalization({ runId, status, summary, reason, ...patch });
+    return this.applyRunFinalization(runId);
   }
 
   registerArtifact(input: ArtifactRegisterInput): ArtifactRecord {

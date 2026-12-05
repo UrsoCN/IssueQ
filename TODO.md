@@ -8,7 +8,7 @@
 ## 工程 Review 建议（2026-12-05）
 
 > 审查基线：`e130ee0`（Tag `0.3`）。`pnpm release --dry-run` 的 build / typecheck / lint / test 全部通过，12 个测试文件、45 项测试通过。
-> 以下区分「已复现」与「静态审查」；已复现项来自临时 Git 仓库中的 5 组场景检查，尚未加入正式测试套件。建议先完成 P1，再扩展 Milestone 3；每项修复均应补上对应的行为回归测试。
+> 以下区分「已复现」与「静态审查」；已复现项来自临时 Git 仓库中的 5 组场景检查，当时尚未加入正式测试套件；现已完成下列 P1 修复并固化回归。建议先完成 P1，再扩展 Milestone 3；每项修复均应补上对应的行为回归测试。
 > 真实 Agent 补充验证：2026-12-05 使用 `.env` 中的 DeepSeek 凭据，经 OpenCode `1.19.6` / `deepseek-v4-pro` 跑通 Coding → Commit / Ref 捕获 → 独立 QA → `QA_PASSED`，3 个功能测试通过，主工作区保持原状，耗时约 234 秒。可通过 [scripts/agent-smoke.mjs](scripts/agent-smoke.mjs) 显式复跑；该单任务 smoke test 不覆盖 R1~R6 的竞争与故障场景。
 > 多入口验证：2026-12-05 在 `ISSUEQ_SMOKE_PLATFORM=all` 下，通过 `pnpm release --dry-run` 成功验证 OpenCode `2.4.5` 与 DeepSeek Harness `0.2.2-rc.5` / `deepseek-flash`，各自完成 Coding → 独立 QA（分别约 14 / 17 秒）；13 个测试文件、57 项本地测试通过。真实 smoke 现按平台、凭据和应用可用性接入 release，配置与失败阻断行为已补回归测试。
 
@@ -17,7 +17,7 @@
 - [x] **R1：绑定验证快照与 Action 的实际输入（已复现，已修复）**
   - 落地：migration 004 区分 repository / task_result / dependency_input 快照并持久化 validatedSnapshotId；Runtime 按 action 依赖闭包、拓扑顺序组合提交并锚定输入 Ref，Prep / 验证 / Action 共用任务输入。启动前重验计划及依赖版本，冲突返回 GIT_ERROR；非隔离 Action 无法使用不匹配的输入。
   - 回归：`action-input.integration.test.ts` 验证真实文件消费、两个上游逆序完成、排队期间 Repair 失效和组合冲突；调度回归覆盖传递依赖且排除无关任务结果。
-  - 现状：[validateTaskPreparation](packages/core/src/service.ts#L1392) 对最新 Snapshot 验证，但 [spawnRun](packages/runtime/src/supervisor.ts#L1054) 从主工作区 HEAD 创建 Coding Worktree。复现中 B 在 A 的新提交上准备并进入 `ACTION_READY`，执行时仍读到 A 修改前的文件。
+  - 原问题（审查基线）：[validateTaskPreparation](packages/core/src/service.ts#L1392) 对最新 Snapshot 验证，但 [spawnRun](packages/runtime/src/supervisor.ts#L1054) 从主工作区 HEAD 创建 Coding Worktree。复现中 B 在 A 的新提交上准备并进入 `ACTION_READY`，执行时仍读到 A 修改前的文件。
   - 建议：持久化 `validatedSnapshotId` 与对应输入提交，Action 从该提交创建 Worktree 并持有 Snapshot 引用；排队期间上游版本变化时重新验证。Phase 0/1 跳过 Preparation 的任务也应明确使用哪个依赖输入提交。
   - 同时修正全局「最新」的语义：[getLatestSnapshot](packages/core/src/snapshot.ts#L196) 按插入顺序选择结果，而并行任务的提交可能互不包含。区分任务结果快照与依赖输入快照，按依赖闭包生成确定性输入；组合冲突应阻止执行并返回原因。
   - 验收：下游真正读取并使用上游新接口；两个上游分别修改文件、逆序完成时，下游输入包含两者；验证后等待资源期间上游 Repair 不会造成旧计划执行。
@@ -25,7 +25,7 @@
 - [x] **R2：统一启动准入，防止重复 Worker 与配额绕过（已复现，已修复）**
   - 落地：Scheduler / run.spawn / task.prepare / qa.submit 共用准入，异步操作前以 CREATED Run 原子认领并预留角色、Worktree、speculative 配额；migration 005 约束活跃阶段和 QA 提交唯一性，持久化请求幂等键及输入指纹。三个 CLI 入口支持 --idempotency-key；重用键但改变输入明确拒绝。
   - 回归：`admission.integration.test.ts` 覆盖同任务 RPC / Scheduler 竞争、各角色入口配额、Worktree / speculative 限制、客户端超时重试、能力拒绝、PID 写入失败时取消 Handle 并清理工作区及预留；断开的 RPC Socket 不再使 daemon 崩溃。
-  - 现状：[spawnRun](packages/runtime/src/supervisor.ts#L1013) 在异步 Git / Adapter 操作前读取 Task 状态，没有原子认领；同一 `ACTION_READY` 任务的两个并发 RPC 都能启动成功。直接 `run.spawn`、`task.prepare` 和 `qa.submit` 还使用 `enforceLimits: false`，复现中 coding 上限为 1，实际启动了 2 个 Worker。
+  - 原问题（审查基线）：[spawnRun](packages/runtime/src/supervisor.ts#L1013) 在异步 Git / Adapter 操作前读取 Task 状态，没有原子认领；同一 `ACTION_READY` 任务的两个并发 RPC 都能启动成功。直接 `run.spawn`、`task.prepare` 和 `qa.submit` 还使用 `enforceLimits: false`，复现中 coding 上限为 1，实际启动了 2 个 Worker。
   - 建议：Scheduler 与手动 RPC 共用准入路径，先原子认领任务并预留角色 / Worktree / speculative 配额，再启动 Worker；核对 Adapter capabilities。添加适合角色阶段的数据库唯一约束与请求幂等键，启动失败时取消已创建进程并回滚认领和资源预留。
   - 验收：同任务并发启动、Scheduler 与手动 RPC 竞争、客户端超时重试均只产生一个有效 Worker；全部入口遵守配额，失败路径无孤儿进程或残留预留。
 
@@ -33,7 +33,7 @@
   - 落地：migration 006 按 runId 记录 Snapshot pin，释放可跨进程幂等重放，匿名释放也不能减掉活跃 owner。Runtime 共用一次性 finalizer，协调完成 / 取消 / 超时竞争；中断的 Run / Task / QA / Completion QA 状态在 Core 单事务更新，进程停止后归还 pin 和配额。
   - 取消 Prep 后 Task 转 BLOCKED（不增加重试次数），显式 task update --status READY 后可重新准备；Graceful Stop 等待启动回滚和终结清理，启动恢复使用相同流程。临时 Prep / QA Worktree 统一清理，已完成 Coding 工作区保留策略仍属 R11。
   - 回归：多读者取消、重复取消、超时晚到回调、完成竞争、正常停止、pin 持久化重开及匿名释放保护。
-  - 现状：[cancelRun](packages/runtime/src/supervisor.ts#L1579) 与 [handleRunCompletion](packages/runtime/src/supervisor.ts#L1456) 都释放 Prep Snapshot；同一快照的两个 Prep 中取消一个后，引用数从 2 降到 0，另一 Worker 仍为 `RUNNING`，旧快照已被标记 `gcEligible`。取消的 Task 仍停在 `PREPARING`，不能继续调度。
+  - 原问题（审查基线）：[cancelRun](packages/runtime/src/supervisor.ts#L1579) 与 [handleRunCompletion](packages/runtime/src/supervisor.ts#L1456) 都释放 Prep Snapshot；同一快照的两个 Prep 中取消一个后，引用数从 2 降到 0，另一 Worker 仍为 `RUNNING`，旧快照已被标记 `gcEligible`。取消的 Task 仍停在 `PREPARING`，不能继续调度。
   - 建议：以 runId 为所有者记录 Snapshot pin，幂等地终结一次；统一清理进程、Task / Run / QA 状态、Completion QA 状态、Worktree 与配额。明确用户取消 Prep 后 Task 的状态和可恢复方式；Graceful Stop 与重启也遵循相同规则。
   - 验收：同快照多个读者中取消一个仅减 1；重复取消、完成与取消竞争、超时后晚到回调不会多释放；无活跃读者时才允许 GC，Task 不遗留在无 Worker 的执行态。
 
@@ -41,19 +41,22 @@
   - 落地：migration 007 持久化 attempt、reportedVerdict 与 Task.currentQaRunId；Core 单事务核对当前提交及有效 attempt 后更新 Task / QARun / Completion。历史 QA 或过期 attempt 记录 STALE 并保留原 verdict；head 变化原子撤销旧 QA，运行异常及取消也通过同一结果入口。
   - 策略：有效结构化报告优先于退出码（包括两者冲突），报告缺失 / 损坏时按退出码回退，超时 / 取消 / runtime error 为 INCONCLUSIVE。当前 Task 必须有明确 headCommit；无任务提交的独立 QA 不推进 Task。
   - 回归：旧提交 PASS / FAIL、同提交 attempt 逆序返回、Repair 后旧 QA 晚到、Completion 一致性、报告与退出码冲突；Git HEAD / 短 ref 被规范为实际提交后再比较。
-  - 现状：[submitQa](packages/runtime/src/supervisor.ts#L1599) 允许显式选择旧提交，[QA completion](packages/runtime/src/supervisor.ts#L1438) 仅检查 Task 为 `QA_PENDING`。对旧提交提交 `PASSED` 报告，能将 headCommit 已变化的任务推进到 `QA_PASSED`。
+  - 原问题（审查基线）：[submitQa](packages/runtime/src/supervisor.ts#L1599) 允许显式选择旧提交，[QA completion](packages/runtime/src/supervisor.ts#L1438) 仅检查 Task 为 `QA_PENDING`。对旧提交提交 `PASSED` 报告，能将 headCommit 已变化的任务推进到 `QA_PASSED`。
   - 建议：保留历史提交 QA 的查询能力，但更新 Task 前必须同时检查 targetCommit、当前 headCommit 和 QA attempt；过期结果标记 `STALE`，不覆盖当前 verdict。明确结构化报告缺失 / 损坏、进程非零退出与报告 verdict 冲突时的处理策略。
   - 验收：旧提交 QA、两个并发 QA 逆序返回、Repair 后旧 QA 晚到，都不会放行或否决当前提交；Completion Buffer 与 Task / QARun 保持一致。
 
 - [x] **R5：Preparation 输入与输出失败时返回明确失败（已完成）**
   - 修复：Prep 仅支持已提交 Git Snapshot + 独立 Worktree；完整核对 Git 文件映射，禁止哈希或 checkout 失败回退。Worker 报告必须显式声明 snapshotId / artifacts / read_set，验证 eager 哈希、产物可读性及只读边界，失败原子记录结构化 error 并 BLOCKED；产物归档后才清理临时工作区。
   - 回归：14 个输入、报告、只读与归档用例；有效空报告仍正常进入 Action。
-  - 现状：[readStructuredPrepManifest](packages/runtime/src/supervisor.ts#L427) 将缺失、JSON 损坏和 Schema 错误都转换为空清单；复现中损坏 JSON 的 Prep 被验证为 `ACTION_READY`。另外 [prepareTask](packages/runtime/src/supervisor.ts#L900) 的 Worktree 创建失败会回退主工作区，[ensureInitialSnapshot](packages/runtime/src/supervisor.ts#L393) 的哈希捕获失败会回退空文件映射，实际读取内容可能与声明快照不一致。
+  - 原问题（审查基线）：[readStructuredPrepManifest](packages/runtime/src/supervisor.ts#L427) 将缺失、JSON 损坏和 Schema 错误都转换为空清单；复现中损坏 JSON 的 Prep 被验证为 `ACTION_READY`。另外 [prepareTask](packages/runtime/src/supervisor.ts#L900) 的 Worktree 创建失败会回退主工作区，[ensureInitialSnapshot](packages/runtime/src/supervisor.ts#L393) 的哈希捕获失败会回退空文件映射，实际读取内容可能与声明快照不一致。
   - 建议：区分显式有效的空清单与没有有效报告，核对清单 snapshotId、产物可读性及读取哈希。在 Git 仓库中，快照捕获或隔离工作区创建失败应阻止 Prep，保留结构化错误；合成快照与非 Git 模式应有明确的支持范围。
   - 验收：报告缺失 / 损坏、错误 snapshotId、无效提交、Worktree 创建失败均不会静默进入 Action，也不会在主工作区继续执行 Prep。
 
-- [ ] **R6：补齐跨实体事务与崩溃窗口恢复（静态审查）**
-  - 现状：[handleRunCompletion](packages/runtime/src/supervisor.ts#L1267) 先将 AgentRun 标记终态，再发布 Snapshot、写 Completion Buffer、推进 Task，分别提交事务；[recoverOrphanRuns](packages/runtime/src/supervisor.ts#L465) 只扫描非终态 Run。若在中间崩溃，可能留下 `Run=COMPLETED`、`Task=EXECUTING` 且没有 Completion 的状态，重启不会修复。
+- [x] **R6：补齐跨实体事务与崩溃窗口恢复（已完成）**
+  - 落地：migration 008 持久化 Run 终结意图，先记录外部捕获阶段与 Run Ref，再以 Core 单事务应用 Run / Task / Completion / Snapshot / Prep / QA / pin；已应用意图幂等重放，事务失败保留待应用决策。
+  - 外部窗口：Git checkout 前持久化规划路径；Shell / CLI bootstrap 先登记 PID，收到落库后的 activate 才执行命令，IPC / instance 失联自动停止进程组，并保留不含 argv / 凭据的 PID、退出与中断证据。恢复重放待处理结果、核对旧终态、清理失败工作区和 pin、从当前 Task head 修复 Ref；旧结果不能覆盖新 attempt。
+  - 回归：6 个 Core 事务 / 幂等用例、6 个恢复 / 启动窗口用例和 8 个真实 SIGKILL E2E，覆盖 Worker 创建、PID、退出、捕获、Run / Completion / Task 事务中断及反复重启。全量 25 个测试文件 / 125 个用例与覆盖率门槛通过。
+  - 原问题（审查基线）：[handleRunCompletion](packages/runtime/src/supervisor.ts#L1267) 先将 AgentRun 标记终态，再发布 Snapshot、写 Completion Buffer、推进 Task，分别提交事务；[recoverOrphanRuns](packages/runtime/src/supervisor.ts#L465) 只扫描非终态 Run。若在中间崩溃，可能留下 `Run=COMPLETED`、`Task=EXECUTING` 且没有 Completion 的状态，重启不会修复。
   - 建议：Git 捕获 / Ref 锚定完成后，通过 Core 的单事务完成 Run / Task / Completion / Snapshot 元数据变更；外部进程启动与 Git 副作用使用持久化意图和可重试补偿。启动时核对跨实体不变量，而不只扫描活跃 Run。
   - 验收：在进程创建、PID 落库、提交捕获、Run 终结、Completion 写入与 Task 推进之间注入故障，重启后无卡死任务、重复 Completion、泄漏 pin 或无法追踪的进程。
 

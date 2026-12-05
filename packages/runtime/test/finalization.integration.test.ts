@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { describe, expect, it } from "vitest";
 import { captureGitFileHashes, getHeadCommit } from "@issueq/git";
 import { AdapterRegistry, DaemonClient, SupervisorDaemon } from "@issueq/runtime";
@@ -19,6 +20,8 @@ class LateAdapter implements AgentAdapter {
     return { done, cancel: async () => {} };
   }
   finish(runId: string): void {
+    const request = this.requests.get(runId)!;
+    if (request.role === "prep") fs.writeFileSync(request.env!["ISSUEQ_PREP_MANIFEST_PATH"]!, JSON.stringify({ snapshotId: request.snapshotId, artifacts: [], read_set: [] }));
     this.completions.get(runId)!({ exitCode: 0, summary: "late completion", rawLogPath: "" });
   }
 }

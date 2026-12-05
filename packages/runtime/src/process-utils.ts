@@ -8,6 +8,12 @@ export function isProcessAlive(pid: number): boolean {
   }
   try {
     process.kill(pid, 0);
+    if (process.platform === "linux") {
+      try {
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+        if (stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z")) return false;
+      } catch { /* Process may exit while inspecting /proc. */ }
+    }
     return true;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
