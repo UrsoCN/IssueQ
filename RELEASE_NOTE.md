@@ -4,6 +4,14 @@
 
 ---
 
+## Engineering Checkpoint (2026-12-05) — R8 配置契约
+
+- protocol 统一配置默认值与验证，拒绝非法 JSON、未知字段、非整数配额、无效 Adapter / 模板及错误租约关系；错误包含字段路径。
+- 新增 CLI / RPC `config validate / show`，显示文件配置、生效配置及重启需求；仅配额热更新，其他设置启动时冻结。
+- 9 个配置回归及全量 29 文件 / 141 用例通过；使用规则见 `docs/CONFIGURATION.md`。
+
+---
+
 ## Engineering Checkpoint (2026-12-05) — R7 Action 输入交付
 
 - Migration 009 保存产物 SHA-256；Action 复核有效归档产物并生成独立输入清单，携带假设和执行快照中重新读取的 deferred 内容。

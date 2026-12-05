@@ -150,6 +150,7 @@ export class SupervisorDaemon {
   constructor(options: SupervisorOptions) {
     this.service = IssueQService.open(options.repoRoot);
     const config = this.service.loadConfig();
+    this.service.setRuntimeConfig(config);
     this.speculativeBudgetOverride = options.scheduler?.speculativeBudget;
 
     this.leaseMs = options.leaseMs ?? config.leaseMs;
@@ -653,6 +654,11 @@ export class SupervisorDaemon {
 
   private async dispatch(method: string, params: unknown): Promise<unknown> {
     switch (method) {
+      case "config.validate":
+        this.service.readConfig();
+        return { valid: true };
+      case "config.show":
+        return this.service.getConfigStatus();
       case "daemon.status": {
         const status: DaemonStatusOutput = {
           running: true,

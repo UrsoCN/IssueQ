@@ -121,6 +121,21 @@ export function createProgram(): Command {
       }),
     );
 
+  const config = program.command("config").description("Validate configuration and show effective settings");
+  for (const name of ["validate", "show"] as const) {
+    config.command(name).action(runAction(async () => {
+      const globals = getGlobalOpts();
+      const repoRoot = await detectWorkspaceRoot(globals.cwd);
+      const client = await getRunningDaemonClient(repoRoot);
+      if (client) { printSuccess(await client.call(`config.${name}`), globals); return; }
+      const service = IssueQService.open(repoRoot, { readonly: true });
+      try {
+        service.readConfig();
+        printSuccess(name === "show" ? service.getConfigStatus() : { valid: true }, globals);
+      } finally { service.close(); }
+    }));
+  }
+
   // --- issueq status ---
   program
     .command("status")

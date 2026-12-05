@@ -68,7 +68,7 @@
 
 - [x] **复审修复**：持久化 CLI 结构化输出并恢复 QA verdict；在执行授权处重验 Action 输入；修复旧终态 QA 的 Task / Completion 投影。4 个新增回归覆盖真实崩溃、start / activate 竞争和旧状态重开；全量 26 文件 / 129 用例通过。
 - [x] **R7.1 / R7.2**：Action 输入清单通过请求对象与 `ISSUEQ_ACTION_INPUT_PATH` 交付；migration 009 保存 SHA-256，执行输入复制并复核产物，刷新 deferred 内容。Worker 指南与 3 个真实文件消费 / 缺失 / 篡改回归通过（全量 27 文件 / 132 用例）。
-- [ ] **R8.1 / R8.2**：完整配置 Schema 与字段错误；统一配置生效规则，提供 `config validate / show`，覆盖非法 JSON、配额、Adapter 及运行中修改。
+- [x] **R8.1 / R8.2**：完整配置 Schema、字段错误与 `config validate / show`；配额热更新，其他配置启动时冻结并显示 restartRequired。9 个配置回归及全量 29 文件 / 141 用例通过，规则见 `docs/CONFIGURATION.md`。
 - [ ] **R9.1 / R9.2**：调度扫描与展示 limit 解耦；批量 DAG / fanout 计算和事件失效缓存；补 500+ 阻塞任务回归以及 1k / 10k 基准（Tick、SQL、事件循环延迟）。
 - [ ] **R10.1 / R10.2**：协议入口统一仓库相对路径和根目录边界，兼容旧 Read Set；兑现 requiredArtifactType 的当前版本 / 有效状态检查及阻塞原因。
 - [ ] **R11.1 / R11.2**：持久化派发 / 验证 / 清理诊断并在 status 展示；统计活跃预留、保留工作区和磁盘占用；提供受 pin / Artifact 保护的保留策略与 GC dry-run / apply。
@@ -80,7 +80,7 @@
   - 建议：协议中增加明确的 Action 输入清单；Runtime 将产物归档到仓库状态目录，记录内容哈希并检查可读性，向 Worker 传入验证后的清单和必须刷新资源，更新 Worker Skill。
   - 验收：Prep Worktree 删除后，Coding 仍能读取计划并按计划实施；deferred 文件从实际 Action 快照重新读取；替换或丢失的产物会被检测。
 
-- [ ] **R8：配置 Schema、错误反馈和生效范围统一（静态审查）**
+- [x] **R8：配置 Schema、错误反馈和生效范围统一（已完成）**
   - [loadConfig](packages/core/src/service.ts#L319) 手工合并 concurrency，对配置解析异常整体回退默认值；一个错误 CLI Adapter 配置会连带丢失用户的其他设置。Scheduler Tick 热更新配额，但 Adapter 和部分调度策略在构造时固定。
   - 建议：在 protocol 定义完整配置 Schema，检查有限非负整数、角色与 Adapter 合法性、租约与心跳关系；区分配置缺失与配置错误。明确哪些设置支持热更新，提供配置校验命令和当前有效配置查询。
   - 验收：无效并发值 / JSON / Adapter 模板返回具体字段错误；有效配置不会被静默替换，运行中修改配置的行为可预测。

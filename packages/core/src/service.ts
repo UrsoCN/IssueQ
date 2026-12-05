@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import {
-  CliAdapterTemplateSchema,
+  IssueQConfigSchema,
+  type IssueQConfig,
+  type ConfigStatus,
   CompletionListInputSchema,
   EventReadInputSchema,
   IssueQError,
@@ -203,63 +205,8 @@ function makeId(prefix: string): string {
   return `${prefix}-${crypto.randomBytes(4).toString("hex")}`;
 }
 
-export interface SchedulerConfig {
-  enabled: boolean;
-  tickIntervalMs: number;
-  requireQaForDependencies: boolean;
-  downstreamWeight: number;
-  waitTimeBoostPerSec: number;
-  maxWaitTimeBoost: number;
-  speculativePrepEnabled: boolean;
-  speculativeBudget: number;
-}
-
-export interface IssueQConfig {
-  version: number;
-  concurrency: {
-    planner: number;
-    prep: number;
-    coding: number;
-    qa: number;
-    repair: number;
-    integrator: number;
-  };
-  maxWorktrees: number;
-  defaultAdapter: string;
-  maxRetries: number;
-  leaseMs: number;
-  heartbeatIntervalMs: number;
-  scheduler: SchedulerConfig;
-  cliAdapters: CliAdapterTemplate[];
-}
-
-export const DEFAULT_CONFIG: IssueQConfig = {
-  version: 1,
-  concurrency: {
-    planner: 2,
-    prep: 3,
-    coding: 4,
-    qa: 3,
-    repair: 2,
-    integrator: 1,
-  },
-  maxWorktrees: 8,
-  defaultAdapter: "mock",
-  maxRetries: 2,
-  leaseMs: 30_000,
-  heartbeatIntervalMs: 5_000,
-  scheduler: {
-    enabled: false,
-    tickIntervalMs: 500,
-    requireQaForDependencies: false,
-    downstreamWeight: 15,
-    waitTimeBoostPerSec: 0.5,
-    maxWaitTimeBoost: 40,
-    speculativePrepEnabled: false,
-    speculativeBudget: 2,
-  },
-  cliAdapters: [],
-};
+export type { IssueQConfig, SchedulerConfig } from "@issueq/protocol";
+export const DEFAULT_CONFIG: IssueQConfig = IssueQConfigSchema.parse({});
 
 export class IssueQService {
   readonly paths: IssueQPaths;
@@ -329,95 +276,37 @@ export class IssueQService {
     this.db.close();
   }
 
-  loadConfig(): IssueQConfig {
-    const fallback = (): IssueQConfig => ({
-      ...DEFAULT_CONFIG,
-      concurrency: { ...DEFAULT_CONFIG.concurrency },
-      scheduler: { ...DEFAULT_CONFIG.scheduler },
-      cliAdapters: [],
-    });
+  /** The daemon freezes non-quota settings at startup. Quotas reload at admission / tick. */
+  private runtimeConfig: IssueQConfig | null = null;
 
-    try {
-      if (!fs.existsSync(this.paths.configPath)) {
-        return fallback();
-      }
-      const raw = JSON.parse(
-        fs.readFileSync(this.paths.configPath, "utf8"),
-      ) as Partial<IssueQConfig>;
-      const cliAdapters: CliAdapterTemplate[] = Array.isArray(raw.cliAdapters)
-        ? raw.cliAdapters.map((tpl) => CliAdapterTemplateSchema.parse(tpl))
-        : [];
-      const rawScheduler = raw.scheduler;
-      return {
-        version: typeof raw.version === "number" ? raw.version : DEFAULT_CONFIG.version,
-        concurrency: {
-          ...DEFAULT_CONFIG.concurrency,
-          ...(raw.concurrency ?? {}),
-        },
-        maxWorktrees:
-          typeof raw.maxWorktrees === "number" && raw.maxWorktrees >= 0
-            ? raw.maxWorktrees
-            : DEFAULT_CONFIG.maxWorktrees,
-        defaultAdapter:
-          typeof raw.defaultAdapter === "string"
-            ? raw.defaultAdapter
-            : DEFAULT_CONFIG.defaultAdapter,
-        maxRetries:
-          typeof raw.maxRetries === "number" && raw.maxRetries >= 0
-            ? raw.maxRetries
-            : DEFAULT_CONFIG.maxRetries,
-        leaseMs:
-          typeof raw.leaseMs === "number" && raw.leaseMs >= 500
-            ? raw.leaseMs
-            : DEFAULT_CONFIG.leaseMs,
-        heartbeatIntervalMs:
-          typeof raw.heartbeatIntervalMs === "number" && raw.heartbeatIntervalMs >= 100
-            ? raw.heartbeatIntervalMs
-            : DEFAULT_CONFIG.heartbeatIntervalMs,
-        scheduler: {
-          enabled:
-            typeof rawScheduler?.enabled === "boolean"
-              ? rawScheduler.enabled
-              : DEFAULT_CONFIG.scheduler.enabled,
-          tickIntervalMs:
-            typeof rawScheduler?.tickIntervalMs === "number" &&
-            rawScheduler.tickIntervalMs >= 50
-              ? rawScheduler.tickIntervalMs
-              : DEFAULT_CONFIG.scheduler.tickIntervalMs,
-          requireQaForDependencies:
-            typeof rawScheduler?.requireQaForDependencies === "boolean"
-              ? rawScheduler.requireQaForDependencies
-              : DEFAULT_CONFIG.scheduler.requireQaForDependencies,
-          downstreamWeight:
-            typeof rawScheduler?.downstreamWeight === "number" &&
-            rawScheduler.downstreamWeight >= 0
-              ? rawScheduler.downstreamWeight
-              : DEFAULT_CONFIG.scheduler.downstreamWeight,
-          waitTimeBoostPerSec:
-            typeof rawScheduler?.waitTimeBoostPerSec === "number" &&
-            rawScheduler.waitTimeBoostPerSec >= 0
-              ? rawScheduler.waitTimeBoostPerSec
-              : DEFAULT_CONFIG.scheduler.waitTimeBoostPerSec,
-          maxWaitTimeBoost:
-            typeof rawScheduler?.maxWaitTimeBoost === "number" &&
-            rawScheduler.maxWaitTimeBoost >= 0
-              ? rawScheduler.maxWaitTimeBoost
-              : DEFAULT_CONFIG.scheduler.maxWaitTimeBoost,
-          speculativePrepEnabled:
-            typeof rawScheduler?.speculativePrepEnabled === "boolean"
-              ? rawScheduler.speculativePrepEnabled
-              : DEFAULT_CONFIG.scheduler.speculativePrepEnabled,
-          speculativeBudget:
-            typeof rawScheduler?.speculativeBudget === "number" &&
-            rawScheduler.speculativeBudget >= 0
-              ? rawScheduler.speculativeBudget
-              : DEFAULT_CONFIG.scheduler.speculativeBudget,
-        },
-        cliAdapters,
-      };
-    } catch {
-      return fallback();
+  setRuntimeConfig(config: IssueQConfig): void { this.runtimeConfig = structuredClone(config); }
+
+  readConfig(): IssueQConfig {
+    let raw: unknown = {};
+    try { raw = JSON.parse(fs.readFileSync(this.paths.configPath, "utf8")); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new IssueQError("INVALID_INPUT", "config.json: cannot read valid JSON", { path: this.paths.configPath });
     }
+    const parsed = IssueQConfigSchema.safeParse(raw);
+    if (!parsed.success) {
+      const issues = parsed.error.issues.map((issue) => ({ path: issue.path.join("."), message: issue.message }));
+      throw new IssueQError("INVALID_INPUT", issues.map((issue) => `config.json ${issue.path}: ${issue.message}`).join("; "), { issues });
+    }
+    return parsed.data;
+  }
+
+  private effectiveConfig(configured: IssueQConfig): IssueQConfig {
+    return this.runtimeConfig ? { ...this.runtimeConfig, concurrency: configured.concurrency, maxWorktrees: configured.maxWorktrees,
+      scheduler: { ...this.runtimeConfig.scheduler, speculativeBudget: configured.scheduler.speculativeBudget } } : configured;
+  }
+
+  loadConfig(): IssueQConfig { return this.effectiveConfig(this.readConfig()); }
+
+  getConfigStatus(): ConfigStatus {
+    const configured = this.readConfig();
+    const effective = this.effectiveConfig(configured);
+    return { configured, effective, restartRequired: JSON.stringify(configured) !== JSON.stringify(effective),
+      hotReloadFields: ["concurrency", "maxWorktrees", "scheduler.speculativeBudget"] };
   }
 
   // --- Tasks ---

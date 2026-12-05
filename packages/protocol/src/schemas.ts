@@ -274,6 +274,41 @@ export const CliAdapterTemplateSchema = z.object({
 export type CliAdapterTemplate = z.infer<typeof CliAdapterTemplateSchema>;
 export type CliAdapterTemplateInput = z.input<typeof CliAdapterTemplateSchema>;
 
+const quota = z.number().finite().int().nonnegative();
+export const SchedulerConfigSchema = z.object({
+  enabled: z.boolean().default(false), tickIntervalMs: z.number().finite().int().min(50).default(500),
+  requireQaForDependencies: z.boolean().default(false), downstreamWeight: z.number().finite().nonnegative().default(15),
+  waitTimeBoostPerSec: z.number().finite().nonnegative().default(0.5), maxWaitTimeBoost: z.number().finite().nonnegative().default(40),
+  speculativePrepEnabled: z.boolean().default(false), speculativeBudget: quota.default(2),
+}).strict();
+export type SchedulerConfig = z.infer<typeof SchedulerConfigSchema>;
+export const IssueQConfigSchema = z.object({
+  version: z.literal(1).default(1),
+  concurrency: z.object({ planner: quota.default(2), prep: quota.default(3), coding: quota.default(4),
+    qa: quota.default(3), repair: quota.default(2), integrator: quota.default(1) }).strict().default({}),
+  maxWorktrees: quota.default(8), defaultAdapter: z.string().min(1).default("mock"), maxRetries: quota.default(2),
+  leaseMs: z.number().finite().int().min(500).default(30_000),
+  heartbeatIntervalMs: z.number().finite().int().min(100).default(5_000),
+  scheduler: SchedulerConfigSchema.default({}), cliAdapters: z.array(CliAdapterTemplateSchema.strict()).default([]),
+}).strict().superRefine((config, ctx) => {
+  if (config.heartbeatIntervalMs >= config.leaseMs) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["heartbeatIntervalMs"], message: "must be less than leaseMs" });
+  const names = new Set(["mock", "shell"]);
+  config.cliAdapters.forEach((adapter, index) => {
+    if (names.has(adapter.name)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["cliAdapters", index, "name"], message: "duplicate or reserved adapter name" });
+    names.add(adapter.name);
+    for (const arg of adapter.args) for (const match of arg.matchAll(/\{\{([^}]+)\}\}/g)) {
+      if (!["instructions", "workspace", "taskId", "runId", "role", "logPath", "baseCommit", "qaReportPath"].includes(match[1]!)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["cliAdapters", index, "args"], message: `unknown placeholder ${match[0]}` });
+    }
+  });
+  if (!names.has(config.defaultAdapter)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["defaultAdapter"], message: "must name a built-in or configured CLI adapter" });
+});
+export type IssueQConfig = z.infer<typeof IssueQConfigSchema>;
+export const ConfigStatusSchema = z.object({
+  effective: IssueQConfigSchema, configured: IssueQConfigSchema, restartRequired: z.boolean(),
+  hotReloadFields: z.array(z.string()),
+});
+export type ConfigStatus = z.infer<typeof ConfigStatusSchema>;
+
 // --- Events ---
 
 export const EventRecordSchema = z.object({
