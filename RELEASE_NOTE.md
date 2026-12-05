@@ -4,6 +4,43 @@
 
 ---
 
+## 0.2 (2026-12-05) — Milestone 1 / Phase 1 乱序任务调度器（Out-of-Order Scheduling）
+
+**Checkpoint Tag**：`0.2`（包版本号：`0.2.261205`）
+
+Milestone 1 在 Phase 0 最小执行闭环的基础上，引入了完整的确定性乱序调度能力：支持 Task DAG 依赖图与环检测、角色并发与 Worktree 配额记分板、基于下游扇出与防饥饿等待加权的优先级队列、事件驱动 + 周期 Tick 的 `SchedulerLoop`，以及乱序完成的 Completion Buffer 与总览视图。
+
+### 核心交付摘要
+
+- **Task DAG 与循环依赖检测（`@issueq/protocol` + `@issueq/core` + `@issueq/runtime` + `@issueq/cli`）**
+  - 新增 `CYCLIC_DEPENDENCY` 错误码（退出码 `3`）、`TASK_DEPENDENCY_REMOVED` 事件与 `task.dep.*` Zod Schema。
+  - 实现 `DependencyChecker` 与 DAG 算法（`packages/core/src/dag.ts`）：支持自环/直接环/多跳环检测、跨阶段（`prep` / `action` / `integration`）依赖满足度评估（支持默认编码完成与严格 QA 门禁两种策略）及传递下游扇出统计。
+  - 在 `SupervisorDaemon` 接入 `task.dep.add|remove|list|check` RPC，并在手动 `run.spawn(coding)` 时校验 `action` 依赖；CLI 新增 `issueq task dep add|remove|list|check`。
+
+- **Resource Scoreboard 与并发配额控制（`@issueq/core` + `@issueq/runtime`）**
+  - 扩展 `.issueq/config.json`（`IssueQConfig`），支持全角色并发上限（`planner` / `prep` / `coding` / `qa` / `repair` / `integrator`）、全局最大 Worktree 数量（`maxWorktrees`）及 `scheduler` 调度参数。
+  - 实现 `ResourceScoreboard`（`packages/core/src/scoreboard.ts`）：实时追踪槽位与 Worktree 占用、支持槽位预占/重映射（rekey）与活跃 Run 状态重建，并在触及角色上限或 Worktree 上限时输出结构化背压（Backpressure）原因。
+
+- **Priority Calculator、Issue Queue 与 `SchedulerLoop`（`@issueq/core` + `@issueq/runtime` + `@issueq/cli`）**
+  - 实现确定性 `PriorityCalculator` 与 `IssueQueue`（`packages/core/src/scheduler.ts`）：按角色层级 + 显式优先级 + 传递下游扇出权重 + 等待时长防饥饿加权（带上限）对可执行任务排序。
+  - 在 `SupervisorDaemon` 内接入事件驱动 + 周期 Tick 的 `SchedulerLoop`（`packages/runtime/src/scheduler-loop.ts`），配合持久化 `scheduler_loop` 事件游标兜底扫描，在任务/依赖变更及 Worker 结束时即时唤醒并自动发射就绪任务，写入 `SCHEDULER_DISPATCHED` 事件。
+  - 新增 `scheduler.start|pause|tick|status` RPC 与 `issueq scheduler start|pause|tick|status` CLI 命令。
+
+- **Completion Buffer 与 `issueq status`（`@issueq/core` + `@issueq/runtime` + `@issueq/cli`）**
+  - 新增顺序化 SQL Migration `002_milestone1_completion_buffer`，持久化记录乱序完成任务的 `taskId / runId / baseCommit / outputCommit / qaStatus / completedAt` 并写入 `COMPLETION_RECORDED` 事件。
+  - `SupervisorDaemon` 在 Coding/Repair 捕获新 Commit 后自动登记 Completion Buffer，并在 QA 启动与落态（`RUNNING` / `PASSED` / `FAILED` / `INCONCLUSIVE`）时同步更新 `qaStatus`。
+  - 新增 `workflow.status` / `completion.list` RPC 与顶层 `issueq status` 命令（Daemon 运行时走 RPC 实时视图，离线时以只读 SQLite 重建队列与记分板视图）。
+
+### 验证与验收（DoD）
+
+- 通过 9 组 Vitest 测试套件（共 35 个用例），覆盖 Task DAG 与环检测单测、ResourceScoreboard 配额/背压单测、PriorityCalculator/IssueQueue 排序单测、跨进程 CLI 端到端测试，以及 **Milestone 1 DoD 5 任务乱序调度 E2E 测试**（`A -> C`、`B -> E`、`C -> E`、`D`，验证 A/B/D 并发发射、快任务 B/D 乱序先于慢任务 A 完成、A 完成后自动触发 C、B+C 完成后自动触发 E，且全部 Commit 锚定并按乱序完成时间写入 Completion Buffer）。
+
+### 下一阶段规划
+
+- **Milestone 2（Phase 2 — Preparation / Action 两阶段与 RCU Snapshot）**：Snapshot 管理器、`PREPARING -> PREPARED -> VALIDATING` 两阶段流转、Read Set 防静默脏读验证与 Preparation Skill（或按需前置 Phase 4 QA/Repair 自动闭环与 Phase 5 安全集成，详见 `TODO.md`）。
+
+---
+
 ## 0.1 (2026-12-05) — Milestone 0 / Phase 0 最小执行闭环
 
 **Checkpoint Tag**：`0.1`（包版本号：`0.1.261205`）

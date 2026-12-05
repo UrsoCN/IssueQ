@@ -8,19 +8,19 @@ IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU
 
 ---
 
-## 当前状态（Milestone 0 / Phase 0 已完成）
+## 当前状态（Milestone 1 / Phase 1 已完成）
 
-项目已完成 **Milestone 0（Phase 0）最小执行闭环**（Checkpoint Tag：`0.1`，详见 `RELEASE_NOTE.md`），具备完整的编译、静态校验、单元测试与跨进程端到端集成测试：
+项目已完成 **Milestone 0（Phase 0 最小执行闭环，Tag `0.1`）** 与 **Milestone 1（Phase 1 乱序任务调度器，Tag `0.2`）**，详见 `RELEASE_NOTE.md`：
 
-- **已完成（Milestone 0）**：
-  - 统一契约层 `@issueq/protocol`（Zod Schema、领域枚举、统一 JSON 信封、错误码与退出码映射、JSON-RPC 2.0 帧、QA 报告与 CLI Adapter 配置 Schema）
-  - 核心引擎层 `@issueq/core`（SQLite WAL + 版本化 SQL Migration、Append-only `EventStore` 幂等键与命名游标、`Task` / `AgentRun` / `QARun` 三套正交状态机、事务化 `IssueQService`、租约心跳与超长 Socket 路径回退）
+- **已完成（Milestone 0 + Milestone 1）**：
+  - 统一契约层 `@issueq/protocol`（Zod Schema、领域枚举、统一 JSON 信封、错误码与退出码映射、JSON-RPC 2.0 帧、Task DAG / Scoreboard / Scheduler / Completion Buffer 契约）
+  - 核心引擎层 `@issueq/core`（SQLite WAL + 版本化 SQL Migration、Append-only `EventStore` 幂等键与命名游标、`Task` / `AgentRun` / `QARun` 三套正交状态机、Task DAG 环检测与 `DependencyChecker`、`ResourceScoreboard`、`PriorityCalculator` / `IssueQueue`、`CompletionBuffer` 与事务化 `IssueQService`）
   - Git 隔离层 `@issueq/git`（基于 `execFile("git", ...)` 的安全封装、`WorktreeManager` 与过期回收、Commit 捕获与 `refs/issueq/*` Ref 锚定）
-  - 运行时层 `@issueq/runtime`（`SupervisorDaemon` 单例锁、Unix Domain Socket JSON-RPC 服务、三套状态机跨实体联动、独立 QA Worktree 评审闭环、租约心跳与超时强杀、重启期孤儿进程 `SIGTERM -> SIGKILL` 崩溃恢复、`DaemonClient`、`MockAdapter` / `ShellAdapter` / `CliAgentAdapter`）
-  - 命令行层 `@issueq/cli`（`init` / `daemon` / `task` / `run`（含 `wait`） / `qa` / `event`，支持自动拉起后台 Daemon、运行期 RPC 写路由与 `--json` 结构化输出）
+  - 运行时层 `@issueq/runtime`（`SupervisorDaemon` 单例锁、Unix Domain Socket JSON-RPC 服务、事件驱动 + 周期 Tick `SchedulerLoop`、三套状态机跨实体联动、独立 QA Worktree 评审闭环、租约心跳与超时强杀、重启期孤儿进程 `SIGTERM -> SIGKILL` 崩溃恢复、`DaemonClient`、`MockAdapter` / `ShellAdapter` / `CliAgentAdapter`）
+  - 命令行层 `@issueq/cli`（`init` / `status` / `daemon` / `task`（含 `dep`） / `scheduler` / `run`（含 `wait`） / `qa` / `event`，支持自动拉起后台 Daemon、运行期 RPC 写路由与 `--json` 结构化输出）
   - 初版跨 Harness Skills（`skills/issueq-planner`、`skills/issueq-worker`、`skills/issueq-review`）
-- **下一阶段（Milestone 1 — 乱序任务调度器，详见 `TODO.md`）**：
-  - Task DAG 与环检测、Resource Scoreboard 并发控制、Priority Calculator 与 `SchedulerLoop`、Completion Buffer 基础版
+- **下一阶段（Milestone 2 — 两阶段推测执行与 RCU Snapshot，或前置 Phase 4/5 闭环，详见 `TODO.md`）**：
+  - Snapshot 管理器、`PREPARING -> PREPARED -> VALIDATING` 两阶段流转、Read Set 防静默脏读校验与 Preparation Skill
 
 ---
 
@@ -30,20 +30,21 @@ IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU
 flowchart TB
     subgraph L1["交互与指导层（薄适配层）"]
         direction LR
-        CLI["@issueq/cli<br/>Commander · TTY / --json"]
+        CLI["@issueq/cli<br/>Commander · status / task dep / scheduler<br/>TTY / --json"]
         Skills["skills/*/SKILL.md<br/>Planner · Worker · Review"]
         Future["后续规划扩展<br/>@issueq/mcp · @issueq/dsh-plugin · Harness Hooks"]
     end
 
     subgraph L2["运行时与隔离层"]
         direction LR
-        Runtime["@issueq/runtime<br/>SupervisorDaemon · DaemonClient<br/>AdapterRegistry（Mock / Shell / CliAgent）"]
+        Runtime["@issueq/runtime<br/>SupervisorDaemon · SchedulerLoop · DaemonClient<br/>AdapterRegistry（Mock / Shell / CliAgent）"]
         Git["@issueq/git<br/>execFile git · WorktreeManager<br/>Commit 捕获与 Ref 锚定"]
     end
 
     subgraph L3["核心引擎层（@issueq/core）"]
         direction LR
-        Service["IssueQService<br/>单事务：写 events + 更新投影表"]
+        Service["IssueQService &amp; CompletionBuffer<br/>单事务：写 events + 更新投影表"]
+        Sched["Task DAG / DependencyChecker<br/>ResourceScoreboard · PriorityCalculator / IssueQueue"]
         Store["三套状态机（Task / AgentRun / QARun）<br/>EventStore（SQLite WAL · 命名游标 · 幂等键）"]
     end
 
@@ -58,8 +59,11 @@ flowchart TB
 
     Runtime --> Git
     Runtime --> Service
+    Runtime --> Sched
     Service --- Store
+    Sched --> Service
     Service --> Protocol
+    Sched --> Protocol
     Store --> Protocol
     Git --> Protocol
 
@@ -120,23 +124,28 @@ pnpm test
 # 1. 初始化 .issueq/ 工作区
 pnpm issueq --cwd /path/to/repo init
 
-# 2. 创建任务（可附加 --json 获取机器可读信封）
+# 2. 创建任务与 DAG 依赖（可附加 --json 获取机器可读信封）
 pnpm issueq --cwd /path/to/repo task create \
+  --id TASK-A \
   --title "Implement health check endpoint" \
   --description "Add /healthz route with unit tests" \
   --priority 80 \
   --criteria "GET /healthz returns 200 OK" \
   --json
 
-# 3. 异步拉起 Worker（若 Supervisor 未运行会自动在后台启动；立即返回 runId）
-pnpm issueq --cwd /path/to/repo run spawn \
-  --task <TASK_ID> \
-  --role coding \
-  --adapter mock \
+pnpm issueq --cwd /path/to/repo task create \
+  --id TASK-B \
+  --title "Add integration test for /healthz" \
+  --priority 60 \
   --json
 
-# 4. 查询 Worker 运行状态与增量事件流（支持持久化命名游标）
-pnpm issueq --cwd /path/to/repo run status <RUN_ID> --json
+pnpm issueq --cwd /path/to/repo task dep add TASK-B --on TASK-A --stage action --json
+
+# 3. 启动自动乱序调度器（或使用 run spawn 手动拉起单个 Worker）
+pnpm issueq --cwd /path/to/repo scheduler start --json
+
+# 4. 查看全局调度状态（队列、记分板、活跃 Worker、Completion Buffer）与增量事件流
+pnpm issueq --cwd /path/to/repo status --json
 pnpm issueq --cwd /path/to/repo event read --cursor main-agent --json
 
 # 5. 查看或停止后台 Supervisor Daemon

@@ -1,31 +1,9 @@
 # IssueQ 近期实施计划（TODO）
 
-> 架构与接口约定见 `DESIGN.md`，已完成里程碑记录见 `RELEASE_NOTE.md`（Milestone 0 / Tag `0.1` 已归档）。
+> 架构与接口约定见 `DESIGN.md`，已完成里程碑记录见 `RELEASE_NOTE.md`（Milestone 0 / Tag `0.1`、Milestone 1 / Tag `0.2` 已归档）。
 > 策略：优先以 **Core + Supervisor Daemon + CLI (`--json`) + Skills** 跑通最小闭环，严格保持交互层薄封装，为后续 MCP / dsh-plugin 留出平滑扩展面。
 
----
-
-## Milestone 1（Phase 1）：乱序任务调度器（Out-of-Order Scheduling）
-
-**阶段目标**：引入 Task DAG、Resource Scoreboard 与自动调度循环，多个任务根据依赖与并发配额动态乱序发射，互不阻塞。
-
-- [ ] **Task DAG 与环检测**
-  - 实现 `task_dep_add` / `task_dep_remove` 与循环依赖检测（拒绝建环）
-  - 支持 `issueq task dep add <taskId> --on <depId> --stage action`
-  - 实现 `DependencyChecker`：计算任意任务的 `action` 依赖是否全部满足
-- [ ] **Resource Scoreboard 与并发控制**
-  - 在 `.issueq/config.json` 支持按角色配置并发上限（如 `coding`, `qa`, `repair`）与最大 Worktree 数
-  - 实现 `ResourceScoreboard`：实时追踪已占用槽位与背压（Backpressure）状态
-- [ ] **Priority Calculator 与 Issue Queue**
-  - 实现确定性优先级计算（下游扇出权重 + 显式优先级 + 等待时长防饥饿）
-  - 在 Supervisor 内接入事件驱动 + 周期 Tick 的 `SchedulerLoop`，自动将就绪任务从 `Issue Queue` 发射给空闲 Worker
-- [ ] **Completion Buffer 基础版**
-  - 记录乱序完成的 `taskId / runId / baseCommit / outputCommit / qaStatus / completedAt`
-  - 提供 `issueq status`（总览调度队列、活跃 Worker、完成缓冲）
-- [ ] **验收标准（DoD）**
-  - 构造 `A -> C`、`B -> E`、`C -> E`、`D` 的 5 任务测试图（A 慢、B/D 快）：验证 A/B/D 并发发射，B/D 乱序先于 A 完成，A 完成后自动触发 C，B+C 完成后自动触发 E
-
-> **Milestone 1 之后的路线取舍**：若优先尽早在日常开发中形成完整工程闭环，可在完成 Milestone 1 后先将 **Phase 4（基础 QA/Repair 闭环）与 Phase 5（基础安全集成）**前置到 Milestone 2 之前；若优先验证「CPU 乱序 + RCU 推测执行」核心架构构想，则按下方 Milestone 2 → Milestone 3 顺序推进。
+> **Milestone 1 之后的路线取舍**：若优先尽早在日常开发中形成完整工程闭环，可先将 **Phase 4（基础 QA/Repair 闭环）与 Phase 5（基础安全集成）**前置到 Milestone 2 之前；若优先验证「CPU 乱序 + RCU 推测执行」核心架构构想，则按下方 Milestone 2 → Milestone 3 顺序推进。
 
 ---
 
