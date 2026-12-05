@@ -2,6 +2,8 @@ import fs from "node:fs";
 import { Command } from "commander";
 import {
   IssueQService,
+  IssueQueue,
+  ResourceScoreboard,
   isTerminalAgentRunStatus,
   resolveActiveSocketPath,
 } from "@issueq/core";
@@ -23,6 +25,7 @@ import {
   type TaskDependencyRecord,
   type TaskRecord,
   type WorkflowInitOutput,
+  type WorkflowStatusOutput,
 } from "@issueq/protocol";
 import { DaemonClient, SupervisorDaemon } from "@issueq/runtime";
 import {
@@ -106,6 +109,119 @@ export function createProgram(): Command {
             ? `IssueQ already initialized at ${d.stateDir}`
             : `Initialized IssueQ workspace at ${d.stateDir}`,
         );
+      }),
+    );
+
+  // --- issueq status ---
+  program
+    .command("status")
+    .description(
+      "Show overall IssueQ status (scheduler queue, active workers, scoreboard, completion buffer)",
+    )
+    .option("-l, --limit <n>", "Max completion buffer entries", (v) => Number(v), 50)
+    .action(
+      runAction(async (cmdOpts: { limit: number }) => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const socketPath = resolveActiveSocketPath(repoRoot);
+        const client = await getRunningDaemonClient(repoRoot);
+
+        let status: WorkflowStatusOutput;
+        if (client) {
+          status = await client.call<WorkflowStatusOutput>("workflow.status");
+          if (status.completionBuffer.length > cmdOpts.limit) {
+            status = {
+              ...status,
+              completionBuffer: status.completionBuffer.slice(0, cmdOpts.limit),
+            };
+          }
+        } else {
+          const service = IssueQService.open(repoRoot, { readonly: true });
+          try {
+            const cfg = service.loadConfig();
+            const activeRuns = service.listActiveRuns();
+            const scoreboard = new ResourceScoreboard({
+              concurrency: cfg.concurrency,
+              maxWorktrees: cfg.maxWorktrees,
+            });
+            scoreboard.syncFromActiveRuns(activeRuns, service.paths.repoRoot);
+            status = {
+              daemon: {
+                running: false,
+                pid: null,
+                socketPath,
+                startedAt: null,
+                activeRuns: activeRuns.length,
+              },
+              scheduler: {
+                enabled: cfg.scheduler.enabled,
+                running: false,
+                tickIntervalMs: cfg.scheduler.tickIntervalMs,
+                lastTickAt: null,
+                dispatchedCount: 0,
+                lastProcessedSeq: 0,
+              },
+              scoreboard: scoreboard.getSnapshot(),
+              queue: IssueQueue.build(service),
+              activeRuns,
+              completionBuffer: service.listCompletionBuffer({
+                limit: cmdOpts.limit,
+              }),
+              taskCounts: service.getTaskStatusCounts(),
+            };
+          } finally {
+            service.close();
+          }
+        }
+
+        printSuccess(status, globals, (s) => {
+          const lines: string[] = [];
+          lines.push(
+            `Daemon: ${s.daemon.running ? `RUNNING (pid=${s.daemon.pid})` : "STOPPED"} | Scheduler: ${s.scheduler.running ? "RUNNING" : "PAUSED"} (dispatched=${s.scheduler.dispatchedCount})`,
+          );
+          lines.push(
+            `Scoreboard: coding=${s.scoreboard.roles.coding.active}/${s.scoreboard.roles.coding.limit} qa=${s.scoreboard.roles.qa.active}/${s.scoreboard.roles.qa.limit} repair=${s.scoreboard.roles.repair.active}/${s.scoreboard.roles.repair.limit} worktrees=${s.scoreboard.worktrees.active}/${s.scoreboard.worktrees.limit}${s.scoreboard.backpressured ? ` [BACKPRESSURE: ${s.scoreboard.backpressureReasons.join(", ")}]` : ""}`,
+          );
+          const countSummary = Object.entries(s.taskCounts)
+            .map(([k, v]) => `${k}=${v}`)
+            .join(" ");
+          lines.push(`Tasks: ${countSummary || "(none)"}`);
+
+          lines.push(`\nIssue Queue (${s.queue.length}):`);
+          if (s.queue.length === 0) {
+            lines.push("  (empty)");
+          } else {
+            for (const item of s.queue) {
+              lines.push(
+                `  ${item.taskId}\tscore=${item.score}\tfanout=${item.downstreamFanout}\tprio=${item.basePriority}\t${item.title}`,
+              );
+            }
+          }
+
+          lines.push(`\nActive Workers (${s.activeRuns.length}):`);
+          if (s.activeRuns.length === 0) {
+            lines.push("  (none)");
+          } else {
+            for (const run of s.activeRuns) {
+              lines.push(
+                `  ${run.id}\t${run.role}\t${run.status}\ttask=${run.taskId}\tadapter=${run.adapter}`,
+              );
+            }
+          }
+
+          lines.push(`\nCompletion Buffer (${s.completionBuffer.length}):`);
+          if (s.completionBuffer.length === 0) {
+            lines.push("  (empty)");
+          } else {
+            for (const c of s.completionBuffer) {
+              lines.push(
+                `  ${c.taskId}\trun=${c.runId}\tcommit=${c.outputCommit.slice(0, 10)}\tqa=${c.qaStatus}\tcompletedAt=${c.completedAt}`,
+              );
+            }
+          }
+
+          return lines.join("\n");
+        });
       }),
     );
 

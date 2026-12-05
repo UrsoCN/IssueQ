@@ -105,6 +105,30 @@ const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 2,
+    name: "002_milestone1_completion_buffer",
+    sql: `
+      CREATE TABLE IF NOT EXISTS completion_buffer (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        run_id TEXT NOT NULL UNIQUE,
+        base_commit TEXT,
+        output_commit TEXT NOT NULL,
+        qa_status TEXT NOT NULL DEFAULT 'PENDING',
+        completed_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+        FOREIGN KEY (run_id) REFERENCES agent_runs(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_completion_buffer_completed_at
+        ON completion_buffer(completed_at ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_completion_buffer_task
+        ON completion_buffer(task_id, completed_at DESC);
+    `,
+  },
 ];
 
 export type IssueQDatabase = Database.Database;

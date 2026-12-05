@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import {
   CliAdapterTemplateSchema,
+  CompletionListInputSchema,
   EventReadInputSchema,
   IssueQError,
   QaListInputSchema,
@@ -16,6 +17,9 @@ import {
   type AgentRunRecord,
   type AgentRunStatus,
   type CliAdapterTemplate,
+  type CompletionBufferEntry,
+  type CompletionListInput,
+  type CompletionQaStatus,
   type DependencyStage,
   type EventReadInput,
   type EventReadOutput,
@@ -91,6 +95,17 @@ interface QARunRow {
   updated_at: string;
 }
 
+interface CompletionBufferRow {
+  id: string;
+  task_id: string;
+  run_id: string;
+  base_commit: string | null;
+  output_commit: string;
+  qa_status: CompletionQaStatus;
+  completed_at: string;
+  updated_at: string;
+}
+
 function rowToTask(row: TaskRow): TaskRecord {
   return {
     id: row.id,
@@ -140,6 +155,19 @@ function rowToQARun(row: QARunRow): QARunRecord {
     summary: row.summary,
     reportPath: row.report_path,
     createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function rowToCompletionBuffer(row: CompletionBufferRow): CompletionBufferEntry {
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    runId: row.run_id,
+    baseCommit: row.base_commit,
+    outputCommit: row.output_commit,
+    qaStatus: row.qa_status,
+    completedAt: row.completed_at,
     updatedAt: row.updated_at,
   };
 }
@@ -1094,6 +1122,153 @@ export class IssueQService {
     });
 
     return tx();
+  }
+
+  // --- Completion Buffer & Status Summary ---
+
+  recordCompletion(params: {
+    taskId: string;
+    runId: string;
+    baseCommit: string | null;
+    outputCommit: string;
+    qaStatus?: CompletionQaStatus;
+    completedAt?: string;
+  }): CompletionBufferEntry {
+    const tx = this.db.transaction(() => {
+      this.getTask(params.taskId);
+      const id = makeId("CMP");
+      const now = new Date().toISOString();
+      const completedAt = params.completedAt ?? now;
+      const qaStatus = params.qaStatus ?? "PENDING";
+
+      const existing = this.db
+        .prepare("SELECT * FROM completion_buffer WHERE run_id = ?")
+        .get(params.runId) as CompletionBufferRow | undefined;
+
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE completion_buffer
+             SET base_commit = ?, output_commit = ?, qa_status = ?, updated_at = ?
+             WHERE run_id = ?`,
+          )
+          .run(
+            params.baseCommit,
+            params.outputCommit,
+            qaStatus,
+            now,
+            params.runId,
+          );
+        const updated = this.db
+          .prepare("SELECT * FROM completion_buffer WHERE run_id = ?")
+          .get(params.runId) as CompletionBufferRow;
+        return rowToCompletionBuffer(updated);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO completion_buffer (
+             id, task_id, run_id, base_commit, output_commit, qa_status, completed_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          params.taskId,
+          params.runId,
+          params.baseCommit,
+          params.outputCommit,
+          qaStatus,
+          completedAt,
+          now,
+        );
+
+      this.events.append({
+        type: "COMPLETION_RECORDED",
+        entityType: "task",
+        entityId: params.taskId,
+        payload: {
+          completionId: id,
+          taskId: params.taskId,
+          runId: params.runId,
+          baseCommit: params.baseCommit,
+          outputCommit: params.outputCommit,
+          qaStatus,
+          completedAt,
+        },
+      });
+
+      const created = this.db
+        .prepare("SELECT * FROM completion_buffer WHERE id = ?")
+        .get(id) as CompletionBufferRow;
+      return rowToCompletionBuffer(created);
+    });
+
+    return tx();
+  }
+
+  updateCompletionQaStatus(
+    taskId: string,
+    qaStatus: CompletionQaStatus,
+    outputCommit?: string | null,
+  ): number {
+    const now = new Date().toISOString();
+    const res = outputCommit
+      ? this.db
+          .prepare(
+            `UPDATE completion_buffer
+             SET qa_status = ?, updated_at = ?
+             WHERE task_id = ? AND output_commit = ?`,
+          )
+          .run(qaStatus, now, taskId, outputCommit)
+      : this.db
+          .prepare(
+            `UPDATE completion_buffer
+             SET qa_status = ?, updated_at = ?
+             WHERE id = (
+               SELECT id FROM completion_buffer
+               WHERE task_id = ?
+               ORDER BY completed_at DESC
+               LIMIT 1
+             )`,
+          )
+          .run(qaStatus, now, taskId);
+    return res.changes;
+  }
+
+  listCompletionBuffer(
+    rawInput: CompletionListInput = {},
+  ): CompletionBufferEntry[] {
+    const input = CompletionListInputSchema.parse(rawInput);
+    if (input.taskId) {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM completion_buffer
+           WHERE task_id = ?
+           ORDER BY completed_at ASC
+           LIMIT ?`,
+        )
+        .all(input.taskId, input.limit) as CompletionBufferRow[];
+      return rows.map(rowToCompletionBuffer);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM completion_buffer
+         ORDER BY completed_at ASC
+         LIMIT ?`,
+      )
+      .all(input.limit) as CompletionBufferRow[];
+    return rows.map(rowToCompletionBuffer);
+  }
+
+  getTaskStatusCounts(): Record<string, number> {
+    const rows = this.db
+      .prepare("SELECT status, COUNT(*) AS count FROM tasks GROUP BY status")
+      .all() as Array<{ status: string; count: number }>;
+    const counts: Record<string, number> = {};
+    for (const row of rows) {
+      counts[row.status] = row.count;
+    }
+    return counts;
   }
 
   // --- Events ---

@@ -127,6 +127,7 @@ export const EventTypeSchema = z.enum([
   "QA_FAILED",
   "QA_INCONCLUSIVE",
   "QA_STALE",
+  "COMPLETION_RECORDED",
   "SNAPSHOT_PUBLISHED",
 ]);
 export type EventType = z.infer<typeof EventTypeSchema>;

@@ -306,7 +306,14 @@ export const WorktreeSlotSnapshotSchema = z.object({
 export type WorktreeSlotSnapshot = z.infer<typeof WorktreeSlotSnapshotSchema>;
 
 export const ResourceScoreboardSnapshotSchema = z.object({
-  roles: z.record(AgentRoleSchema, RoleSlotSnapshotSchema),
+  roles: z.object({
+    planner: RoleSlotSnapshotSchema,
+    prep: RoleSlotSnapshotSchema,
+    coding: RoleSlotSnapshotSchema,
+    qa: RoleSlotSnapshotSchema,
+    repair: RoleSlotSnapshotSchema,
+    integrator: RoleSlotSnapshotSchema,
+  }),
   worktrees: WorktreeSlotSnapshotSchema,
   totalActiveRuns: z.number().int().nonnegative(),
   backpressured: z.boolean(),
@@ -346,3 +353,45 @@ export const SchedulerTickOutputSchema = z.object({
   dispatched: z.array(AgentRunRecordSchema),
 });
 export type SchedulerTickOutput = z.infer<typeof SchedulerTickOutputSchema>;
+
+// --- Completion Buffer & Workflow Status ---
+
+export const CompletionQaStatusSchema = z.enum([
+  "PENDING",
+  "QUEUED",
+  "RUNNING",
+  "PASSED",
+  "FAILED",
+  "INCONCLUSIVE",
+  "STALE",
+]);
+export type CompletionQaStatus = z.infer<typeof CompletionQaStatusSchema>;
+
+export const CompletionBufferEntrySchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  runId: z.string(),
+  baseCommit: z.string().nullable(),
+  outputCommit: z.string(),
+  qaStatus: CompletionQaStatusSchema,
+  completedAt: z.string(),
+  updatedAt: z.string(),
+});
+export type CompletionBufferEntry = z.infer<typeof CompletionBufferEntrySchema>;
+
+export const CompletionListInputSchema = z.object({
+  taskId: z.string().min(1).optional(),
+  limit: z.number().int().min(1).max(500).default(50),
+});
+export type CompletionListInput = z.input<typeof CompletionListInputSchema>;
+
+export const WorkflowStatusOutputSchema = z.object({
+  daemon: DaemonStatusOutputSchema,
+  scheduler: SchedulerStateOutputSchema,
+  scoreboard: ResourceScoreboardSnapshotSchema,
+  queue: z.array(IssueQueueItemSchema),
+  activeRuns: z.array(AgentRunRecordSchema),
+  completionBuffer: z.array(CompletionBufferEntrySchema),
+  taskCounts: z.record(z.string(), z.number().int().nonnegative()),
+});
+export type WorkflowStatusOutput = z.infer<typeof WorkflowStatusOutputSchema>;

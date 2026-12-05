@@ -16,6 +16,7 @@ import {
   isGitRepo,
 } from "@issueq/git";
 import {
+  CompletionListInputSchema,
   EventReadInputSchema,
   IssueQError,
   JsonRpcRequestSchema,
@@ -44,9 +45,9 @@ import {
   type QaSubmitOutput,
   type QAReport,
   type QAVerdict,
-  type SchedulerStateOutput,
   type SchedulerTickOutput,
   type TaskRecord,
+  type WorkflowStatusOutput,
 } from "@issueq/protocol";
 import {
   AdapterRegistry,
@@ -558,6 +559,29 @@ export class SupervisorDaemon {
         };
         return result;
       }
+      case "completion.list":
+        return this.service.listCompletionBuffer(
+          CompletionListInputSchema.parse(params ?? {}),
+        );
+      case "workflow.status": {
+        const daemon: DaemonStatusOutput = {
+          running: true,
+          pid: process.pid,
+          socketPath: this.socketPath,
+          startedAt: this.startedAt,
+          activeRuns: this.activeRuns.size,
+        };
+        const status: WorkflowStatusOutput = {
+          daemon,
+          scheduler: this.schedulerLoop.getState(),
+          scoreboard: this.scoreboard.getSnapshot(),
+          queue: this.schedulerLoop.getQueueSnapshot(),
+          activeRuns: this.service.listActiveRuns(),
+          completionBuffer: this.service.listCompletionBuffer({ limit: 50 }),
+          taskCounts: this.service.getTaskStatusCounts(),
+        };
+        return status;
+      }
       case "run.spawn":
         return this.spawnRun(RunSpawnInputSchema.parse(params));
       case "run.status": {
@@ -891,6 +915,13 @@ export class SupervisorDaemon {
         const task = this.service.getTask(entry.taskId);
         if (task.status === "EXECUTING") {
           if (finalStatus === "COMPLETED" && outputCommit) {
+            this.service.recordCompletion({
+              taskId: task.id,
+              runId: entry.runId,
+              baseCommit: current.baseCommit,
+              outputCommit,
+              qaStatus: "PENDING",
+            });
             this.service.transitionTask(task.id, "QA_PENDING", {
               headCommit: outputCommit,
               reason: "commit_created",
@@ -916,6 +947,13 @@ export class SupervisorDaemon {
         if (task.status === "REPAIRING") {
           if (finalStatus === "COMPLETED" && outputCommit) {
             this.service.markTaskQARunsStale(task.id);
+            this.service.recordCompletion({
+              taskId: task.id,
+              runId: entry.runId,
+              baseCommit: current.baseCommit,
+              outputCommit,
+              qaStatus: "PENDING",
+            });
             this.service.transitionTask(task.id, "QA_PENDING", {
               headCommit: outputCommit,
               reason: "repair_commit_created",
@@ -943,6 +981,11 @@ export class SupervisorDaemon {
             this.service.transitionQARun(qaRun.id, "INCONCLUSIVE", {
               summary: res.summary,
             });
+            this.service.updateCompletionQaStatus(
+              entry.taskId,
+              "INCONCLUSIVE",
+              qaRun.targetCommit,
+            );
           } else {
             const report = this.readStructuredQAReport(entry.qaReportPath);
             let verdict: QAVerdict;
@@ -962,6 +1005,11 @@ export class SupervisorDaemon {
               summary,
               reportPath,
             });
+            this.service.updateCompletionQaStatus(
+              entry.taskId,
+              verdict,
+              qaRun.targetCommit,
+            );
 
             const task = this.service.getTask(entry.taskId);
             if (task.status === "QA_PENDING") {
@@ -1202,6 +1250,11 @@ export class SupervisorDaemon {
         leaseExpiresAt,
       });
       const runningQaRun = this.service.transitionQARun(qaRun.id, "RUNNING");
+      this.service.updateCompletionQaStatus(
+        input.taskId,
+        "RUNNING",
+        targetCommit,
+      );
 
       const entry: ActiveRunEntry = {
         runId: run.id,

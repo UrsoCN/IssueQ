@@ -12,8 +12,12 @@ import type {
   QARunRecord,
   QaSubmitOutput,
   ResponseEnvelope,
+  SchedulerStateOutput,
+  TaskDependencyCheckOutput,
+  TaskDependencyRecord,
   TaskRecord,
   WorkflowInitOutput,
+  WorkflowStatusOutput,
 } from "@issueq/protocol";
 import { isProcessAlive } from "@issueq/runtime";
 
@@ -520,5 +524,166 @@ describe("@issueq/cli cross-process E2E", () => {
       expect(t1After.body.data.status).toBe("ACTION_READY");
       expect(t1After.body.data.retryCount).toBe(1);
     }
+  }, 25_000);
+
+  it("supports Milestone 1 task dep DAG commands, cycle rejection, scheduler status, and issueq status overview", async () => {
+    const repo = await makeTempGitRepo();
+    await runCliJson(["init", "--cwd", repo, "--json"]);
+
+    for (const id of ["A", "B", "C"]) {
+      await runCliJson([
+        "task",
+        "create",
+        "--cwd",
+        repo,
+        "--id",
+        id,
+        "--title",
+        `Task ${id}`,
+        "--json",
+      ]);
+    }
+
+    // Add A -> B and B -> C
+    const dep1 = await runCliJson<TaskDependencyRecord>([
+      "task",
+      "dep",
+      "add",
+      "B",
+      "--on",
+      "A",
+      "--stage",
+      "action",
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(dep1.body.ok).toBe(true);
+
+    const dep2 = await runCliJson<TaskDependencyRecord>([
+      "task",
+      "dep",
+      "add",
+      "C",
+      "--on",
+      "B",
+      "--stage",
+      "action",
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(dep2.body.ok).toBe(true);
+
+    // Reject cycle A -> C (exit code 3, CYCLIC_DEPENDENCY)
+    const cycleRes = await runCliJson<unknown>(
+      [
+        "task",
+        "dep",
+        "add",
+        "A",
+        "--on",
+        "C",
+        "--stage",
+        "action",
+        "--cwd",
+        repo,
+        "--json",
+      ],
+      { expectFailure: true },
+    );
+    expect(cycleRes.exitCode).toBe(3);
+    expect(cycleRes.body.ok).toBe(false);
+    if (!cycleRes.body.ok) {
+      expect(cycleRes.body.error.code).toBe("CYCLIC_DEPENDENCY");
+    }
+
+    // Check dependencies on B (blocked by A)
+    const checkB = await runCliJson<TaskDependencyCheckOutput>([
+      "task",
+      "dep",
+      "check",
+      "B",
+      "--stage",
+      "action",
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(checkB.body.ok).toBe(true);
+    if (checkB.body.ok) {
+      expect(checkB.body.data.satisfied).toBe(false);
+      expect(checkB.body.data.blockingTaskIds).toEqual(["A"]);
+    }
+
+    // Offline `issueq status --json` shows A in Issue Queue with downstreamFanout=2 (B, C)
+    const offlineStatus = await runCliJson<WorkflowStatusOutput>([
+      "status",
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(offlineStatus.body.ok).toBe(true);
+    if (offlineStatus.body.ok) {
+      expect(offlineStatus.body.data.daemon.running).toBe(false);
+      expect(offlineStatus.body.data.queue.map((i) => i.taskId)).toEqual(["A"]);
+      expect(offlineStatus.body.data.queue[0]!.downstreamFanout).toBe(2);
+      expect(offlineStatus.body.data.completionBuffer).toHaveLength(0);
+    }
+
+    // Run A via shell worker -> commits -> enters Completion Buffer -> unlocks B in queue
+    const spawnA = await runCliJson<AgentRunRecord>([
+      "run",
+      "spawn",
+      "--cwd",
+      repo,
+      "--task",
+      "A",
+      "--role",
+      "coding",
+      "--adapter",
+      "shell",
+      "--instructions",
+      'echo "a" > a.txt && git add a.txt && git commit -m "feat: A"',
+      "--json",
+    ]);
+    expect(spawnA.body.ok).toBe(true);
+    if (!spawnA.body.ok) return;
+
+    await runCliJson([
+      "run",
+      "wait",
+      spawnA.body.data.id,
+      "--cwd",
+      repo,
+      "--timeout",
+      "10000",
+      "--json",
+    ]);
+
+    // Live `issueq status --json` shows Completion Buffer has A and Issue Queue now has B
+    const liveStatus = await runCliJson<WorkflowStatusOutput>([
+      "status",
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(liveStatus.body.ok).toBe(true);
+    if (liveStatus.body.ok) {
+      expect(liveStatus.body.data.daemon.running).toBe(true);
+      expect(liveStatus.body.data.completionBuffer).toHaveLength(1);
+      expect(liveStatus.body.data.completionBuffer[0]!.taskId).toBe("A");
+      expect(liveStatus.body.data.completionBuffer[0]!.qaStatus).toBe("PENDING");
+      expect(liveStatus.body.data.queue.map((i) => i.taskId)).toEqual(["B"]);
+    }
+
+    const schedStatus = await runCliJson<SchedulerStateOutput>([
+      "scheduler",
+      "status",
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(schedStatus.body.ok).toBe(true);
   }, 25_000);
 });
