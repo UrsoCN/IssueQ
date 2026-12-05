@@ -129,6 +129,70 @@ const MIGRATIONS: readonly Migration[] = [
         ON completion_buffer(task_id, completed_at DESC);
     `,
   },
+  {
+    version: 3,
+    name: "003_milestone2_snapshots_artifacts_readsets",
+    sql: `
+      CREATE TABLE IF NOT EXISTS snapshots (
+        id TEXT PRIMARY KEY,
+        git_commit TEXT NOT NULL,
+        manifest_json TEXT NOT NULL,
+        ref_count INTEGER NOT NULL DEFAULT 0,
+        gc_eligible INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_snapshots_created_at
+        ON snapshots(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS artifacts (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        snapshot_id TEXT,
+        content_path TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'VALID',
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+        FOREIGN KEY (snapshot_id) REFERENCES snapshots(id) ON DELETE SET NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_artifacts_task
+        ON artifacts(task_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS read_sets (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        artifact_id TEXT,
+        snapshot_id TEXT NOT NULL,
+        resource_uri TEXT NOT NULL,
+        resource_hash TEXT NOT NULL,
+        importance TEXT NOT NULL DEFAULT 'medium',
+        read_policy TEXT NOT NULL DEFAULT 'eager',
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+        FOREIGN KEY (artifact_id) REFERENCES artifacts(id) ON DELETE SET NULL,
+        FOREIGN KEY (snapshot_id) REFERENCES snapshots(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_read_sets_task
+        ON read_sets(task_id);
+
+      CREATE TABLE IF NOT EXISTS task_preparations (
+        task_id TEXT PRIMARY KEY,
+        base_snapshot_id TEXT NOT NULL,
+        manifest_json TEXT NOT NULL,
+        watched_boundaries_json TEXT NOT NULL DEFAULT '[]',
+        deferred_resources_json TEXT NOT NULL DEFAULT '[]',
+        assumptions_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+        FOREIGN KEY (base_snapshot_id) REFERENCES snapshots(id) ON DELETE CASCADE
+      );
+
+      ALTER TABLE agent_runs ADD COLUMN base_snapshot_id TEXT;
+    `,
+  },
 ];
 
 export type IssueQDatabase = Database.Database;

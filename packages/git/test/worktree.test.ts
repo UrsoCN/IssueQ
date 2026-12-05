@@ -5,11 +5,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   WorktreeManager,
   anchorRunCommit,
+  captureGitFileHashes,
   captureWorktreeResult,
   deleteRef,
   getHeadCommit,
   getRepoRoot,
   isGitRepo,
+  listChangedFilesBetweenCommits,
   listIssueQRefs,
   resolveRef,
   runGit,
@@ -135,5 +137,25 @@ describe("@issueq/git", () => {
     expect(fs.existsSync(activeWt.path)).toBe(true);
 
     await manager.remove(activeWt.path, { force: true });
+  });
+
+  it("captures deterministic Git file blob hashes and diffs changed files between commits", async () => {
+    const repo = await makeTempGitRepo();
+    const c1 = (await getHeadCommit(repo))!;
+    const hashes1 = await captureGitFileHashes(repo, c1);
+    expect(hashes1["README.md"]).toMatch(/^[0-9a-f]{40}$/);
+
+    fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "src", "api.ts"), "export const v = 1;\n", "utf8");
+    await runGit(repo, ["add", "src/api.ts"]);
+    await runGit(repo, ["commit", "-m", "feat: add api"]);
+    const c2 = (await getHeadCommit(repo))!;
+
+    const hashes2 = await captureGitFileHashes(repo, c2);
+    expect(hashes2["README.md"]).toBe(hashes1["README.md"]);
+    expect(hashes2["src/api.ts"]).toMatch(/^[0-9a-f]{40}$/);
+
+    const changed = await listChangedFilesBetweenCommits(repo, c1, c2);
+    expect(changed).toEqual(["src/api.ts"]);
   });
 });

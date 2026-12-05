@@ -2,9 +2,12 @@ import { z } from "zod";
 import {
   AgentRoleSchema,
   AgentRunStatusSchema,
+  ArtifactKindSchema,
+  ArtifactStatusSchema,
   DependencyStageSchema,
   EventTypeSchema,
   QARunStatusSchema,
+  ReadPolicySchema,
   TaskStatusSchema,
 } from "./enums.js";
 
@@ -146,6 +149,7 @@ export const AgentRunRecordSchema = z.object({
   status: AgentRunStatusSchema,
   worktreePath: z.string().nullable(),
   baseCommit: z.string().nullable(),
+  baseSnapshotId: z.string().nullable().optional(),
   outputCommit: z.string().nullable(),
   pid: z.number().int().nullable(),
   leaseExpiresAt: z.string().nullable(),
@@ -395,3 +399,121 @@ export const WorkflowStatusOutputSchema = z.object({
   taskCounts: z.record(z.string(), z.number().int().nonnegative()),
 });
 export type WorkflowStatusOutput = z.infer<typeof WorkflowStatusOutputSchema>;
+
+// --- RCU Snapshots, Artifacts & Read Sets (Phase 2) ---
+
+export const SnapshotManifestSchema = z.object({
+  files: z.record(z.string(), z.string()).default({}),
+  contractHashes: z.record(z.string(), z.string()).default({}),
+  metadata: z.record(z.unknown()).optional(),
+});
+export type SnapshotManifest = z.infer<typeof SnapshotManifestSchema>;
+export type SnapshotManifestInput = z.input<typeof SnapshotManifestSchema>;
+
+export const SnapshotRecordSchema = z.object({
+  id: z.string(),
+  gitCommit: z.string(),
+  manifest: SnapshotManifestSchema,
+  refCount: z.number().int().nonnegative(),
+  gcEligible: z.boolean(),
+  createdAt: z.string(),
+});
+export type SnapshotRecord = z.infer<typeof SnapshotRecordSchema>;
+
+export const SnapshotCreateInputSchema = z.object({
+  gitCommit: z.string().min(1),
+  files: z.record(z.string(), z.string()).default({}),
+  contractHashes: z.record(z.string(), z.string()).default({}),
+  metadata: z.record(z.unknown()).optional(),
+});
+export type SnapshotCreateInput = z.input<typeof SnapshotCreateInputSchema>;
+
+export const SnapshotGetInputSchema = z.object({
+  snapshotId: z.string().min(1),
+});
+export type SnapshotGetInput = z.infer<typeof SnapshotGetInputSchema>;
+
+export const SnapshotListInputSchema = z.object({
+  limit: z.number().int().min(1).max(200).default(20),
+});
+export type SnapshotListInput = z.input<typeof SnapshotListInputSchema>;
+
+export const ArtifactRecordSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  kind: ArtifactKindSchema,
+  snapshotId: z.string().nullable(),
+  contentPath: z.string(),
+  status: ArtifactStatusSchema,
+  createdAt: z.string(),
+});
+export type ArtifactRecord = z.infer<typeof ArtifactRecordSchema>;
+
+export const ArtifactRegisterInputSchema = z.object({
+  taskId: z.string().min(1),
+  kind: ArtifactKindSchema,
+  snapshotId: z.string().min(1).nullable().optional(),
+  contentPath: z.string().min(1),
+  status: ArtifactStatusSchema.default("VALID"),
+});
+export type ArtifactRegisterInput = z.input<typeof ArtifactRegisterInputSchema>;
+
+export const ArtifactListInputSchema = z.object({
+  taskId: z.string().min(1).optional(),
+  snapshotId: z.string().min(1).optional(),
+  kind: ArtifactKindSchema.optional(),
+  limit: z.number().int().min(1).max(500).default(100),
+});
+export type ArtifactListInput = z.input<typeof ArtifactListInputSchema>;
+
+export const ReadSetImportanceSchema = z.enum(["critical", "medium", "low"]);
+export type ReadSetImportance = z.infer<typeof ReadSetImportanceSchema>;
+
+export const ReadSetEntryInputSchema = z.object({
+  resourceUri: z.string().min(1),
+  resourceHash: z.string().min(1).optional(),
+  importance: ReadSetImportanceSchema.default("medium"),
+  readPolicy: ReadPolicySchema.default("eager"),
+  artifactId: z.string().min(1).nullable().optional(),
+});
+export type ReadSetEntryInput = z.input<typeof ReadSetEntryInputSchema>;
+
+export const ReadSetRecordSchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  artifactId: z.string().nullable(),
+  snapshotId: z.string(),
+  resourceUri: z.string(),
+  resourceHash: z.string(),
+  importance: ReadSetImportanceSchema,
+  readPolicy: ReadPolicySchema,
+  createdAt: z.string(),
+});
+export type ReadSetRecord = z.infer<typeof ReadSetRecordSchema>;
+
+export const PreparedManifestArtifactSchema = z.object({
+  kind: ArtifactKindSchema,
+  contentPath: z.string().min(1),
+});
+
+export const PreparedManifestSchema = z.object({
+  snapshotId: z.string().min(1).optional(),
+  artifacts: z.array(PreparedManifestArtifactSchema).default([]),
+  read_set: z.array(ReadSetEntryInputSchema).default([]),
+  watched_boundaries: z.array(z.string().min(1)).default([]),
+  deferred_resources: z.array(z.string().min(1)).default([]),
+  assumptions: z.array(z.string().min(1)).default([]),
+});
+export type PreparedManifest = z.infer<typeof PreparedManifestSchema>;
+export type PreparedManifestInput = z.input<typeof PreparedManifestSchema>;
+
+export const TaskPreparationRecordSchema = z.object({
+  taskId: z.string(),
+  baseSnapshotId: z.string(),
+  manifest: PreparedManifestSchema,
+  watchedBoundaries: z.array(z.string()),
+  deferredResources: z.array(z.string()),
+  assumptions: z.array(z.string()),
+  updatedAt: z.string(),
+});
+export type TaskPreparationRecord = z.infer<typeof TaskPreparationRecordSchema>;

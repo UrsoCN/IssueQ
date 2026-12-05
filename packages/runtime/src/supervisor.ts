@@ -11,11 +11,14 @@ import {
 import {
   WorktreeManager,
   anchorRunCommit,
+  captureGitFileHashes,
   captureWorktreeResult,
   getHeadCommit,
   isGitRepo,
 } from "@issueq/git";
 import {
+  ArtifactListInputSchema,
+  ArtifactRegisterInputSchema,
   CompletionListInputSchema,
   EventReadInputSchema,
   IssueQError,
@@ -27,6 +30,9 @@ import {
   RunCancelInputSchema,
   RunSpawnInputSchema,
   RunStatusInputSchema,
+  SnapshotCreateInputSchema,
+  SnapshotGetInputSchema,
+  SnapshotListInputSchema,
   TaskCreateInputSchema,
   TaskDepAddInputSchema,
   TaskDepCheckInputSchema,
@@ -562,6 +568,43 @@ export class SupervisorDaemon {
       case "completion.list":
         return this.service.listCompletionBuffer(
           CompletionListInputSchema.parse(params ?? {}),
+        );
+      case "snapshot.create": {
+        const parsed = SnapshotCreateInputSchema.parse(params);
+        let files = parsed.files;
+        if (
+          Object.keys(files).length === 0 &&
+          (await isGitRepo(this.service.paths.repoRoot))
+        ) {
+          try {
+            files = await captureGitFileHashes(
+              this.service.paths.repoRoot,
+              parsed.gitCommit,
+            );
+          } catch {
+            // Keep caller-supplied files map if commit is synthetic
+          }
+        }
+        return this.service.createSnapshot({
+          ...parsed,
+          files,
+        });
+      }
+      case "snapshot.get": {
+        const { snapshotId } = SnapshotGetInputSchema.parse(params);
+        return this.service.getSnapshot(snapshotId);
+      }
+      case "snapshot.list": {
+        const { limit } = SnapshotListInputSchema.parse(params ?? {});
+        return this.service.listSnapshots(limit);
+      }
+      case "artifact.register":
+        return this.service.registerArtifact(
+          ArtifactRegisterInputSchema.parse(params),
+        );
+      case "artifact.list":
+        return this.service.listArtifacts(
+          ArtifactListInputSchema.parse(params ?? {}),
         );
       case "workflow.status": {
         const daemon: DaemonStatusOutput = {

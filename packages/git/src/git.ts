@@ -226,3 +226,48 @@ export async function listIssueQRefs(
   }
   return results;
 }
+
+/**
+ * Captures deterministic Git blob SHA hashes for all tracked files at `commitRef`.
+ * Uses `git ls-tree -r -z` via execFile (no shell interpolation).
+ */
+export async function captureGitFileHashes(
+  cwd: string,
+  commitRef = "HEAD",
+): Promise<Record<string, string>> {
+  const { stdout } = await runGit(cwd, ["ls-tree", "-r", "-z", commitRef]);
+  const files: Record<string, string> = {};
+  if (!stdout) return files;
+
+  for (const entry of stdout.split("\0")) {
+    if (!entry) continue;
+    const tabIdx = entry.indexOf("\t");
+    if (tabIdx === -1) continue;
+    const meta = entry.slice(0, tabIdx).trim().split(/\s+/);
+    const filePath = entry.slice(tabIdx + 1);
+    const sha = meta[2];
+    if (sha && filePath) {
+      files[filePath] = sha;
+    }
+  }
+  return files;
+}
+
+export async function listChangedFilesBetweenCommits(
+  cwd: string,
+  fromCommit: string,
+  toCommit: string,
+): Promise<string[]> {
+  if (fromCommit === toCommit) return [];
+  const { stdout } = await runGit(cwd, [
+    "diff",
+    "--name-only",
+    fromCommit,
+    toCommit,
+  ]);
+  if (!stdout) return [];
+  return stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+}

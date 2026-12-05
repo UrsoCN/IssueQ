@@ -129,5 +129,10 @@ export const EventTypeSchema = z.enum([
   "QA_STALE",
   "COMPLETION_RECORDED",
   "SNAPSHOT_PUBLISHED",
+  "SNAPSHOT_RELEASED",
+  "ARTIFACT_REGISTERED",
+  "PREPARATION_COMPLETED",
+  "VALIDATION_PASSED",
+  "VALIDATION_FAILED",
 ]);
 export type EventType = z.infer<typeof EventTypeSchema>;

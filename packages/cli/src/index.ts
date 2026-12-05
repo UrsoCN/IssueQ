@@ -7,20 +7,28 @@ import {
   isTerminalAgentRunStatus,
   resolveActiveSocketPath,
 } from "@issueq/core";
-import { getHeadCommit, isGitRepo } from "@issueq/git";
+import {
+  captureGitFileHashes,
+  getHeadCommit,
+  isGitRepo,
+} from "@issueq/git";
 import {
   AgentRoleSchema,
+  ArtifactKindSchema,
+  ArtifactStatusSchema,
   DependencyStageSchema,
   IssueQError,
   RunWaitInputSchema,
   TaskStatusSchema,
   type AgentRunRecord,
+  type ArtifactRecord,
   type DaemonStatusOutput,
   type EventReadOutput,
   type QARunRecord,
   type QaSubmitOutput,
   type SchedulerStateOutput,
   type SchedulerTickOutput,
+  type SnapshotRecord,
   type TaskDependencyCheckOutput,
   type TaskDependencyRecord,
   type TaskRecord,
@@ -949,6 +957,198 @@ export function createProgram(): Command {
             `${s.running ? "RUNNING" : "PAUSED"} (enabled=${s.enabled}, tick=${s.tickIntervalMs}ms, dispatched=${s.dispatchedCount})`,
         );
       }),
+    );
+
+  // --- issueq snapshot ---
+  const snapshot = program
+    .command("snapshot")
+    .description("Manage RCU-inspired immutable repository snapshots");
+
+  snapshot
+    .command("create")
+    .description("Create an immutable snapshot from a Git commit (defaults to HEAD)")
+    .option("--commit <sha>", "Git commit SHA or ref")
+    .action(
+      runAction(async (cmdOpts: { commit?: string }) => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const gitRepo = await isGitRepo(repoRoot);
+        const gitCommit =
+          cmdOpts.commit ??
+          (gitRepo ? await getHeadCommit(repoRoot) : null) ??
+          "HEAD";
+        const files = gitRepo
+          ? await captureGitFileHashes(repoRoot, gitCommit).catch(() => ({}))
+          : {};
+
+        const client = await getRunningDaemonClient(repoRoot);
+        let created: SnapshotRecord;
+        if (client) {
+          created = await client.call<SnapshotRecord>("snapshot.create", {
+            gitCommit,
+            files,
+          });
+        } else {
+          const service = IssueQService.open(repoRoot);
+          try {
+            created = service.createSnapshot({ gitCommit, files });
+          } finally {
+            service.close();
+          }
+        }
+        printSuccess(
+          created,
+          globals,
+          (s) =>
+            `${s.id}\tcommit=${s.gitCommit.slice(0, 10)}\tfiles=${Object.keys(s.manifest.files).length}\trefs=${s.refCount}`,
+        );
+      }),
+    );
+
+  snapshot
+    .command("get")
+    .argument("<snapshotId>", "Snapshot ID")
+    .description("Get details of an immutable snapshot")
+    .action(
+      runAction(async (snapshotId: string) => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const service = IssueQService.open(repoRoot, { readonly: true });
+        try {
+          const snap = service.getSnapshot(snapshotId);
+          printSuccess(snap, globals);
+        } finally {
+          service.close();
+        }
+      }),
+    );
+
+  snapshot
+    .command("list")
+    .description("List snapshots newest first")
+    .option("-l, --limit <n>", "Max results", (v) => Number(v), 20)
+    .action(
+      runAction(async (cmdOpts: { limit: number }) => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const service = IssueQService.open(repoRoot, { readonly: true });
+        try {
+          const list = service.listSnapshots(cmdOpts.limit);
+          printSuccess(list, globals, (snaps: SnapshotRecord[]) =>
+            snaps.length === 0
+              ? "No snapshots found."
+              : snaps
+                  .map(
+                    (s) =>
+                      `${s.id}\tcommit=${s.gitCommit.slice(0, 10)}\tfiles=${Object.keys(s.manifest.files).length}\trefs=${s.refCount}\tgc=${s.gcEligible}`,
+                  )
+                  .join("\n"),
+          );
+        } finally {
+          service.close();
+        }
+      }),
+    );
+
+  // --- issueq artifact ---
+  const artifact = program
+    .command("artifact")
+    .description("Register and list cognitive/engineering artifacts");
+
+  artifact
+    .command("register")
+    .description("Register an artifact produced for a task")
+    .requiredOption("--task <taskId>", "Task ID")
+    .requiredOption(
+      "--kind <kind>",
+      "Artifact kind (analysis|plan|contract|draft|qa_report)",
+    )
+    .requiredOption("--path <contentPath>", "Path to artifact file")
+    .option("--snapshot <snapshotId>", "Base snapshot ID")
+    .option(
+      "--status <status>",
+      "Artifact status (VALID|NEEDS_VALIDATION|INVALID|DISCARDED)",
+      "VALID",
+    )
+    .action(
+      runAction(
+        async (cmdOpts: {
+          task: string;
+          kind: string;
+          path: string;
+          snapshot?: string;
+          status: string;
+        }) => {
+          const globals = getGlobalOpts();
+          const repoRoot = await detectWorkspaceRoot(globals.cwd);
+          const payload = {
+            taskId: cmdOpts.task,
+            kind: ArtifactKindSchema.parse(cmdOpts.kind),
+            contentPath: cmdOpts.path,
+            ...(cmdOpts.snapshot ? { snapshotId: cmdOpts.snapshot } : {}),
+            status: ArtifactStatusSchema.parse(cmdOpts.status),
+          };
+          const client = await getRunningDaemonClient(repoRoot);
+          let created: ArtifactRecord;
+          if (client) {
+            created = await client.call<ArtifactRecord>("artifact.register", payload);
+          } else {
+            const service = IssueQService.open(repoRoot);
+            try {
+              created = service.registerArtifact(payload);
+            } finally {
+              service.close();
+            }
+          }
+          printSuccess(
+            created,
+            globals,
+            (a) => `${a.id} [${a.status}] task=${a.taskId} kind=${a.kind} path=${a.contentPath}`,
+          );
+        },
+      ),
+    );
+
+  artifact
+    .command("list")
+    .description("List registered artifacts")
+    .option("--task <taskId>", "Filter by task ID")
+    .option("--snapshot <snapshotId>", "Filter by snapshot ID")
+    .option("--kind <kind>", "Filter by artifact kind")
+    .option("-l, --limit <n>", "Max results", (v) => Number(v), 100)
+    .action(
+      runAction(
+        async (cmdOpts: {
+          task?: string;
+          snapshot?: string;
+          kind?: string;
+          limit: number;
+        }) => {
+          const globals = getGlobalOpts();
+          const repoRoot = await detectWorkspaceRoot(globals.cwd);
+          const service = IssueQService.open(repoRoot, { readonly: true });
+          try {
+            const items = service.listArtifacts({
+              taskId: cmdOpts.task,
+              snapshotId: cmdOpts.snapshot,
+              kind: cmdOpts.kind ? ArtifactKindSchema.parse(cmdOpts.kind) : undefined,
+              limit: cmdOpts.limit,
+            });
+            printSuccess(items, globals, (list: ArtifactRecord[]) =>
+              list.length === 0
+                ? "No artifacts found."
+                : list
+                    .map(
+                      (a) =>
+                        `${a.id}\t${a.status}\t${a.kind}\ttask=${a.taskId}\t${a.contentPath}`,
+                    )
+                    .join("\n"),
+            );
+          } finally {
+            service.close();
+          }
+        },
+      ),
     );
 
   // --- issueq event ---

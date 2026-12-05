@@ -16,6 +16,10 @@ import {
   type AgentRole,
   type AgentRunRecord,
   type AgentRunStatus,
+  type ArtifactListInput,
+  type ArtifactRecord,
+  type ArtifactRegisterInput,
+  type ArtifactStatus,
   type CliAdapterTemplate,
   type CompletionBufferEntry,
   type CompletionListInput,
@@ -23,9 +27,13 @@ import {
   type DependencyStage,
   type EventReadInput,
   type EventReadOutput,
+  type PreparedManifestInput,
   type QaListInput,
   type QARunRecord,
   type QARunStatus,
+  type ReadSetRecord,
+  type SnapshotCreateInput,
+  type SnapshotRecord,
   type TaskCreateInput,
   type TaskDepAddInput,
   type TaskDepListInput,
@@ -33,6 +41,7 @@ import {
   type TaskDependencyCheckOutput,
   type TaskDependencyRecord,
   type TaskListInput,
+  type TaskPreparationRecord,
   type TaskRecord,
   type TaskStatus,
   type TaskUpdateInput,
@@ -41,6 +50,7 @@ import { DependencyChecker, type DependencyCheckerOptions } from "./dag.js";
 import { openDatabase, type IssueQDatabase } from "./db.js";
 import { EventStore } from "./event-store.js";
 import { resolveIssueQPaths, type IssueQPaths } from "./paths.js";
+import { SnapshotManager } from "./snapshot.js";
 import {
   assertAgentRunTransition,
   assertQARunTransition,
@@ -71,6 +81,7 @@ interface AgentRunRow {
   status: AgentRunStatus;
   worktree_path: string | null;
   base_commit: string | null;
+  base_snapshot_id: string | null;
   output_commit: string | null;
   pid: number | null;
   lease_expires_at: string | null;
@@ -132,6 +143,7 @@ function rowToAgentRun(row: AgentRunRow): AgentRunRecord {
     status: row.status,
     worktreePath: row.worktree_path,
     baseCommit: row.base_commit,
+    baseSnapshotId: row.base_snapshot_id ?? null,
     outputCommit: row.output_commit,
     pid: row.pid,
     leaseExpiresAt: row.lease_expires_at,
@@ -234,11 +246,13 @@ export class IssueQService {
   readonly paths: IssueQPaths;
   readonly db: IssueQDatabase;
   readonly events: EventStore;
+  readonly snapshots: SnapshotManager;
 
   private constructor(paths: IssueQPaths, db: IssueQDatabase) {
     this.paths = paths;
     this.db = db;
     this.events = new EventStore(db);
+    this.snapshots = new SnapshotManager(db, this.events);
   }
 
   static initWorkspace(
@@ -759,6 +773,7 @@ export class IssueQService {
     adapter: string;
     worktreePath?: string | null;
     baseCommit?: string | null;
+    baseSnapshotId?: string | null;
     logPath?: string | null;
   }): AgentRunRecord {
     const tx = this.db.transaction(() => {
@@ -769,9 +784,9 @@ export class IssueQService {
       this.db
         .prepare(
           `INSERT INTO agent_runs (
-             id, task_id, role, adapter, status, worktree_path, base_commit,
+             id, task_id, role, adapter, status, worktree_path, base_commit, base_snapshot_id,
              log_path, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, 'CREATED', ?, ?, ?, ?, ?)`,
+           ) VALUES (?, ?, ?, ?, 'CREATED', ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -780,6 +795,7 @@ export class IssueQService {
           params.adapter,
           params.worktreePath ?? null,
           params.baseCommit ?? null,
+          params.baseSnapshotId ?? null,
           params.logPath ?? null,
           now,
           now,
@@ -793,6 +809,7 @@ export class IssueQService {
           taskId: params.taskId,
           role: params.role,
           adapter: params.adapter,
+          ...(params.baseSnapshotId ? { baseSnapshotId: params.baseSnapshotId } : {}),
         },
       });
 
@@ -1269,6 +1286,64 @@ export class IssueQService {
       counts[row.status] = row.count;
     }
     return counts;
+  }
+
+  // --- RCU Snapshots, Artifacts & Preparations ---
+
+  createSnapshot(input: SnapshotCreateInput): SnapshotRecord {
+    return this.snapshots.createSnapshot(input);
+  }
+
+  getSnapshot(snapshotId: string): SnapshotRecord {
+    return this.snapshots.getSnapshot(snapshotId);
+  }
+
+  getLatestSnapshot(): SnapshotRecord | null {
+    return this.snapshots.getLatestSnapshot();
+  }
+
+  listSnapshots(limit = 20): SnapshotRecord[] {
+    return this.snapshots.listSnapshots(limit);
+  }
+
+  acquireSnapshot(snapshotId: string): SnapshotRecord {
+    return this.snapshots.acquireSnapshot(snapshotId);
+  }
+
+  releaseSnapshot(snapshotId: string): SnapshotRecord {
+    return this.snapshots.releaseSnapshot(snapshotId);
+  }
+
+  registerArtifact(input: ArtifactRegisterInput): ArtifactRecord {
+    return this.snapshots.registerArtifact(input);
+  }
+
+  listArtifacts(input: ArtifactListInput = {}): ArtifactRecord[] {
+    return this.snapshots.listArtifacts(input);
+  }
+
+  updateTaskArtifactsStatus(taskId: string, status: ArtifactStatus): number {
+    return this.snapshots.updateTaskArtifactsStatus(taskId, status);
+  }
+
+  recordPreparedManifest(
+    taskId: string,
+    baseSnapshotId: string,
+    manifest: PreparedManifestInput,
+  ): {
+    preparation: TaskPreparationRecord;
+    artifacts: ArtifactRecord[];
+    readSets: ReadSetRecord[];
+  } {
+    return this.snapshots.recordPreparedManifest(taskId, baseSnapshotId, manifest);
+  }
+
+  getTaskPreparation(taskId: string): TaskPreparationRecord | null {
+    return this.snapshots.getTaskPreparation(taskId);
+  }
+
+  listReadSets(taskId: string): ReadSetRecord[] {
+    return this.snapshots.listReadSets(taskId);
   }
 
   // --- Events ---
