@@ -22,6 +22,64 @@ async function start(repo: string) {
 }
 
 describe("Cross-entity and external-side-effect recovery", () => {
+  it.each(["start", "activate"])("rejects dependency changes during asynchronous %s", async (point) => {
+    const { repo, service } = await fixture();
+    await start(repo);
+    const client = DaemonClient.forRepo(repo);
+    await client.call("run.spawn", { taskId: "A", adapter: "shell", instructions: "echo old > api.txt; git add api.txt; git commit -m api" });
+    await waitFor(() => service.getTask("A"), (task) => task.status === "QA_PENDING");
+    service.createTask({ id: "B", title: "B" });
+    service.addTaskDependency({ taskId: "B", dependsOnTaskId: "A" });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let reached = false;
+    const original = ShellAdapter.prototype.start;
+    const spy = vi.spyOn(ShellAdapter.prototype, "start").mockImplementation(async function(this: ShellAdapter, request) {
+      const handle = await original.call(this, request);
+      if (request.taskId !== "B") return handle;
+      if (point === "start") { reached = true; await gate; return handle; }
+      return { ...handle, activate: async (check) => { reached = true; await gate; await handle.activate?.(check); } };
+    });
+    const marker = path.join(scope.tempDir("issueq-stale-action-"), "executed");
+    const launch = client.call("run.spawn", { taskId: "B", adapter: "shell", instructions: `touch '${marker}'` }).then(() => null, (error: unknown) => error);
+    try {
+      await waitFor(() => reached, Boolean);
+      const old = service.getTask("A").headCommit;
+      service.transitionTask("A", "QA_FAILED");
+      await client.call("run.spawn", { taskId: "A", role: "repair", adapter: "shell", instructions: "echo new > api.txt; git add api.txt; git commit -m repair" });
+      await waitFor(() => service.getTask("A"), (task) => task.status === "QA_PENDING" && task.headCommit !== old);
+      release();
+      expect(await launch).toMatchObject({ code: "DEPENDENCY_UNSATISFIED" });
+      expect(fs.existsSync(marker)).toBe(false);
+      expect(service.listActiveRuns()).toHaveLength(0);
+    } finally { release(); await launch; spy.mockRestore(); }
+  });
+
+  it("repairs legacy terminal QA projections without replacing the recorded verdict", async () => {
+    const { repo, service } = await fixture();
+    const head = (await getHeadCommit(repo))!;
+    service.transitionTask("A", "ACTION_READY"); service.transitionTask("A", "EXECUTING");
+    service.transitionTask("A", "QA_PENDING", { headCommit: head });
+    const coding = service.createRunRecord({ taskId: "A", role: "coding", adapter: "mock" });
+    service.transitionRun(coding.id, "STARTING"); service.transitionRun(coding.id, "RUNNING");
+    service.transitionRun(coding.id, "COMPLETED", { outputCommit: head });
+    service.recordCompletion({ taskId: "A", runId: coding.id, baseCommit: head, outputCommit: head });
+    const run = service.createRunRecord({ taskId: "A", role: "qa", adapter: "mock", baseCommit: head });
+    const qa = service.createQARun({ taskId: "A", agentRunId: run.id, targetCommit: head });
+    service.transitionRun(run.id, "STARTING"); service.transitionRun(run.id, "RUNNING");
+    service.transitionQARun(qa.id, "RUNNING");
+    service.updateCompletionQaStatus("A", "RUNNING", head);
+    service.transitionRun(run.id, "COMPLETED", { exitCode: 0 });
+    service.transitionQARun(qa.id, "PASSED");
+    service.db.prepare("UPDATE qa_runs SET reported_verdict = status WHERE id = ?").run(qa.id);
+    const daemon = await start(repo);
+    expect(service.getTask("A").status).toBe("QA_PASSED");
+    expect(service.listCompletionBuffer()[0]!.qaStatus).toBe("PASSED");
+    await daemon.stop(); await start(repo);
+    expect(service.getQARun(qa.id).reportedVerdict).toBe("PASSED");
+    expect(service.getTask("A").status).toBe("QA_PASSED");
+  });
+
   it("cancels a PID-persisted launch before activation without executing its command", async () => {
     const { repo, service } = await fixture();
     await start(repo);

@@ -1214,10 +1214,21 @@ export class IssueQService {
   completeQARun(qaRunId: string, result: { verdict: QAVerdict; summary: string; reportPath?: string | null }): QARunRecord {
     return this.db.transaction(() => {
       const qa = this.getQARun(qaRunId);
-      if (qa.reportedVerdict) return qa;
       const task = this.getTask(qa.taskId);
       const current = qa.phase === "task_qa" && task.headCommit === qa.targetCommit && task.currentQaRunId === qa.id;
       const stale = qa.status === "STALE" || (qa.phase === "task_qa" && task.headCommit !== null && !current);
+      if (qa.reportedVerdict) {
+        // A legacy terminal QA can predate its Task / Completion projection. Replay the
+        // stored verdict, never the incoming callback, and never a superseded attempt.
+        if (current && !stale && qa.status === qa.reportedVerdict) {
+          this.updateCompletionQaStatus(task.id, qa.reportedVerdict, qa.targetCommit);
+          if (task.status === "QA_PENDING" && qa.reportedVerdict !== "INCONCLUSIVE") {
+            this.transitionTask(task.id, qa.reportedVerdict === "PASSED" ? "QA_PASSED" : "QA_FAILED",
+              { reason: "qa_projection_recovered", extraPayload: { qaRunId, attempt: qa.attempt } });
+          }
+        }
+        return qa;
+      }
       this.db.prepare("UPDATE qa_runs SET reported_verdict = ? WHERE id = ?").run(result.verdict, qa.id);
       const updated = this.transitionQARun(qa.id, stale ? "STALE" : result.verdict, { summary: result.summary, reportPath: result.reportPath });
       if (current && !stale) {
@@ -1480,7 +1491,7 @@ export class IssueQService {
         if (!deps.satisfied) this.transitionTask(task.id, "WAITING_DEPENDENCY", { reason: "action_deps_unmet", extraPayload: { blockingTaskIds: deps.blockingTaskIds } });
       } else if (current.role === "qa") {
         const qa = this.getQARunByAgentRunId(runId);
-        if (qa && !qa.reportedVerdict) {
+        if (qa) {
           this.completeQARun(qa.id, outcome.qa ?? { verdict: "INCONCLUSIVE", summary: outcome.summary });
         }
       } else if (!newer) {

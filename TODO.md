@@ -62,6 +62,19 @@
 
 ### P2 — 完整工作流、可运维性与扩展能力
 
+#### 0.4 执行与验收清单
+
+按以下顺序实施；每项先增加行为回归，再实现、验证并独立提交。
+
+- [x] **复审修复**：持久化 CLI 结构化输出并恢复 QA verdict；在执行授权处重验 Action 输入；修复旧终态 QA 的 Task / Completion 投影。4 个新增回归覆盖真实崩溃、start / activate 竞争和旧状态重开；全量 26 文件 / 129 用例通过。
+- [ ] **R7.1 / R7.2**：定义 Action 输入清单，归档产物并持久化 SHA-256；传递验证后的计划、假设和 deferred 刷新资源，启动前拒绝丢失 / 被替换的产物；更新 Worker 指南及端到端消费测试。
+- [ ] **R8.1 / R8.2**：完整配置 Schema 与字段错误；统一配置生效规则，提供 `config validate / show`，覆盖非法 JSON、配额、Adapter 及运行中修改。
+- [ ] **R9.1 / R9.2**：调度扫描与展示 limit 解耦；批量 DAG / fanout 计算和事件失效缓存；补 500+ 阻塞任务回归以及 1k / 10k 基准（Tick、SQL、事件循环延迟）。
+- [ ] **R10.1 / R10.2**：协议入口统一仓库相对路径和根目录边界，兼容旧 Read Set；兑现 requiredArtifactType 的当前版本 / 有效状态检查及阻塞原因。
+- [ ] **R11.1 / R11.2**：持久化派发 / 验证 / 清理诊断并在 status 展示；统计活跃预留、保留工作区和磁盘占用；提供受 pin / Artifact 保护的保留策略与 GC dry-run / apply。
+- [ ] **R12.1 / R12.2**：迁移升级、旧状态重开、单例启动竞争、进程组 leader 退出后的清理回归；CI 跑全量与 release dry-run，明确平台支持范围。
+- [ ] **0.4 发布准备**：更新设计、使用和发布文档；全量检查、启用的真实 Harness smoke、版本同步、发布提交与本地 `0.4` Tag。
+
 - [ ] **R7：把 Preparation 产物真正交给 Action，并保证产物持久可读（静态审查）**
   - [buildScheduledInstructions](packages/runtime/src/supervisor.ts#L778) 仅传任务说明，Coding 请求未携带准备清单、有效 Artifact、assumptions 或 deferred refresh 清单；[issueq-worker](skills/issueq-worker/SKILL.md) 也没有消费准备结果的步骤。Preparation 示例使用相对 `.issueq/artifacts/` 路径，而 Prep Worktree 完成后会删除，存在产物路径歧义。
   - 建议：协议中增加明确的 Action 输入清单；Runtime 将产物归档到仓库状态目录，记录内容哈希并检查可读性，向 Worker 传入验证后的清单和必须刷新资源，更新 Worker Skill。

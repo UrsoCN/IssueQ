@@ -46,7 +46,19 @@ process.once("message", (message) => {
   if (stopping || !ownerAlive() || message.type !== "execute") { stop(); return; }
   journal.phase = "running";
   persist();
-  child = spawn(message.command, message.args, { stdio: ["inherit", "inherit", "inherit"], shell: false });
+  const durableStdout = env.ISSUEQ_DURABLE_STDOUT === "1";
+  const stdoutPath = env.ISSUEQ_WORKER_JOURNAL + ".stdout";
+  let stdoutBytes = 0;
+  if (durableStdout) fs.writeFileSync(stdoutPath, "", { mode: 0o600 });
+  child = spawn(message.command, message.args, { stdio: ["inherit", durableStdout ? "pipe" : "inherit", "inherit"], shell: false });
+  child.stdout?.on("data", (chunk) => {
+    if (stdoutBytes < 256 * 1024) {
+      const captured = chunk.subarray(0, 256 * 1024 - stdoutBytes);
+      fs.appendFileSync(stdoutPath, captured);
+      stdoutBytes += captured.length;
+    }
+    process.stdout.write(chunk);
+  });
   child.on("error", (error) => {
     process.stderr.write(error.message + "\n");
     journal.phase = "exited"; journal.exitCode = 1; persist(); process.exit(1);
@@ -64,7 +76,7 @@ export function spawnManagedWorker(
   args: string[],
   env: NodeJS.ProcessEnv,
   stdin: "pipe" | "ignore",
-): { child: ChildProcess; activate?: (beforeExecute?: () => void) => Promise<void> } {
+): { child: ChildProcess; activate?: (beforeExecute?: () => void | Promise<void>) => Promise<void> } {
   if (!req.env?.["ISSUEQ_SUPERVISOR_INSTANCE"]) {
     return { child: spawn(command, args, { cwd: req.workspace, env, detached: process.platform !== "win32", shell: false, stdio: [stdin, "pipe", "pipe"] }) };
   }
@@ -84,7 +96,7 @@ export function spawnManagedWorker(
     activate: async (beforeExecute) => {
       if (activated) return;
       await ready;
-      beforeExecute?.(); // No await between the durable claim recheck and execution authorization.
+      await beforeExecute?.();
       await new Promise<void>((resolve, reject) => child.send({ type: "execute", command, args }, (error) => error ? reject(error) : resolve()));
       activated = true;
     },

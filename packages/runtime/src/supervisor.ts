@@ -71,6 +71,7 @@ import {
   CliAgentAdapter,
   MockAdapter,
   ShellAdapter,
+  parseStructuredCliOutput,
   type AgentRunHandle,
   type AgentRunResult,
 } from "./adapter.js";
@@ -529,8 +530,16 @@ export class SupervisorDaemon {
         handle: { done: Promise.resolve({ exitCode: 0, summary: "", rawLogPath: "" }), cancel: async () => {} },
       };
       try {
+        let recovered: ReturnType<typeof parseStructuredCliOutput> = null;
+        try { recovered = parseStructuredCliOutput(fs.readFileSync(path.join(this.service.paths.logsDir, `${run.id}.pid.json.stdout`), "utf8")); }
+        catch { /* Legacy / Shell workers do not persist structured stdout. */ }
+        if (qa && recovered?.verdict && entry.qaReportPath && !fs.existsSync(entry.qaReportPath)) {
+          fs.writeFileSync(entry.qaReportPath, JSON.stringify({ verdict: recovered.verdict, summary: recovered.summary ?? "Recovered CLI verdict" }));
+        }
         await this.completeRun(entry, { exitCode: outcome.exitCode ?? (outcome.status === "COMPLETED" ? 0 : 1),
-          timedOut: outcome.status === "TIMEOUT", summary: outcome.summary, outputCommit: outcome.outputCommit ?? run.outputCommit, rawLogPath: run.logPath ?? "" });
+          timedOut: outcome.status === "TIMEOUT", summary: recovered?.summary ?? outcome.summary,
+          outputCommit: outcome.outputCommit ?? run.outputCommit ?? recovered?.outputCommit,
+          artifacts: recovered?.artifacts, tokenUsage: recovered?.tokenUsage, rawLogPath: run.logPath ?? "" });
       } catch (error) {
         const failure = toIssueQError(error);
         this.service.stageRunFinalization({ ...outcome, status: "FAILED", capturePending: false, summary: failure.message, reason: "capture_recovery_failed",
@@ -930,6 +939,19 @@ export class SupervisorDaemon {
     }
   }
 
+  private async assertActionInput(runId: string, snapshot: SnapshotRecord | null): Promise<void> {
+    if (snapshot?.kind === "dependency_input") {
+      const rootCommit = snapshot.manifest.metadata?.["rootCommit"] as string;
+      const head = await getHeadCommit(this.service.paths.repoRoot);
+      const taskId = this.service.getRun(runId).taskId;
+      if (head !== rootCommit || this.dependencyInput(taskId, rootCommit).inputKey !== snapshot.manifest.metadata?.["inputKey"] ||
+          !this.service.checkTaskDependencies(taskId, "action", { requireQaForDependencies: this.requireQaForDependencies }).satisfied) {
+        throw new IssueQError("DEPENDENCY_UNSATISFIED", "Dependency versions changed before Action execution; retry", { taskId });
+      }
+    }
+    this.assertStartupState(runId);
+  }
+
   private spawnRun(input: ReturnType<typeof RunSpawnInputSchema.parse>, options: { reservationToken?: string } = {}): Promise<AgentRunRecord> {
     if (input.role === "prep") return this.prepareTask(TaskPrepareInputSchema.parse(input), options);
     if (input.role === "qa") return this.submitQa(QaSubmitInputSchema.parse(input), options).then((result) => result.agentRun);
@@ -1248,7 +1270,9 @@ export class SupervisorDaemon {
         });
       }
 
-      await handle.activate?.(() => this.assertStartupState(run.id));
+      // Adapters may wait for bootstrap readiness. Check at the execution barrier too.
+      await this.assertActionInput(run.id, inputSnapshot);
+      await handle.activate?.(() => this.assertActionInput(run.id, inputSnapshot));
       this.assertStartupState(run.id);
       const entry: ActiveRunEntry = {
         runId: run.id,

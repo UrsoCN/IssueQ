@@ -42,7 +42,7 @@ export interface AgentRunHandle {
   done: Promise<AgentRunResult>;
   cancel(): Promise<void>;
   /** Called only after Supervisor persists PID and the corresponding Task / QA state. */
-  activate?(beforeExecute?: () => void): Promise<void>;
+  activate?(beforeExecute?: () => void | Promise<void>): Promise<void>;
 }
 
 export interface AgentAdapter {
@@ -532,7 +532,7 @@ export class CliAgentAdapter implements AgentAdapter {
     const renderedArgs = this.renderArgs(req);
 
     const { child, activate } = spawnManagedWorker(req, this.command, renderedArgs,
-      { ...process.env, ...this.extraEnv, ...req.env }, "pipe");
+      { ...process.env, ...this.extraEnv, ...req.env, ISSUEQ_DURABLE_STDOUT: "1" }, "pipe");
 
     if (child.stdin) {
       child.stdin.on("error", () => {

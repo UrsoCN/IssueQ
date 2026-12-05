@@ -4,6 +4,15 @@
 
 ---
 
+## Engineering Checkpoint (2026-12-05) — P1 复审补充
+
+- CLI bootstrap 在退出证据之前保存结构化 stdout，恢复时重建 verdict / 提交等结果，防止 `FAILED + exit 0` 在报告写入前崩溃被误判通过。
+- Action 在异步 Adapter 启动后以及实际执行授权处重验依赖输入；上游 Repair 改变版本时拒绝旧输入执行。
+- 旧终态 QA 使用已记录 verdict 幂等修复 Task / Completion 投影，不覆盖新的 attempt。
+- 新增 4 个回归；`pnpm test:ci` 通过，26 文件 / 129 用例及覆盖率门槛通过。
+
+---
+
 ## Engineering Checkpoint (2026-12-05) — Review R6 原子结果与崩溃恢复
 
 - Migration 008 记录 Run 完成意图；Git 捕获 / Run Ref 锚定后，单事务应用 Run、Task、Completion、Snapshot、Prep / QA 与 pin，失败整体回滚且保留重放决策。
