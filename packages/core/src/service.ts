@@ -148,33 +148,57 @@ function makeId(prefix: string): string {
   return `${prefix}-${crypto.randomBytes(4).toString("hex")}`;
 }
 
+export interface SchedulerConfig {
+  enabled: boolean;
+  tickIntervalMs: number;
+  requireQaForDependencies: boolean;
+  downstreamWeight: number;
+  waitTimeBoostPerSec: number;
+  maxWaitTimeBoost: number;
+}
+
 export interface IssueQConfig {
   version: number;
   concurrency: {
-    coding: number;
+    planner: number;
     prep: number;
+    coding: number;
     qa: number;
     repair: number;
+    integrator: number;
   };
+  maxWorktrees: number;
   defaultAdapter: string;
   maxRetries: number;
   leaseMs: number;
   heartbeatIntervalMs: number;
+  scheduler: SchedulerConfig;
   cliAdapters: CliAdapterTemplate[];
 }
 
 export const DEFAULT_CONFIG: IssueQConfig = {
   version: 1,
   concurrency: {
-    coding: 4,
+    planner: 2,
     prep: 3,
+    coding: 4,
     qa: 3,
     repair: 2,
+    integrator: 1,
   },
+  maxWorktrees: 8,
   defaultAdapter: "mock",
   maxRetries: 2,
   leaseMs: 30_000,
   heartbeatIntervalMs: 5_000,
+  scheduler: {
+    enabled: false,
+    tickIntervalMs: 500,
+    requireQaForDependencies: false,
+    downstreamWeight: 15,
+    waitTimeBoostPerSec: 0.5,
+    maxWaitTimeBoost: 40,
+  },
   cliAdapters: [],
 };
 
@@ -245,9 +269,16 @@ export class IssueQService {
   }
 
   loadConfig(): IssueQConfig {
+    const fallback = (): IssueQConfig => ({
+      ...DEFAULT_CONFIG,
+      concurrency: { ...DEFAULT_CONFIG.concurrency },
+      scheduler: { ...DEFAULT_CONFIG.scheduler },
+      cliAdapters: [],
+    });
+
     try {
       if (!fs.existsSync(this.paths.configPath)) {
-        return { ...DEFAULT_CONFIG, concurrency: { ...DEFAULT_CONFIG.concurrency }, cliAdapters: [] };
+        return fallback();
       }
       const raw = JSON.parse(
         fs.readFileSync(this.paths.configPath, "utf8"),
@@ -255,12 +286,17 @@ export class IssueQService {
       const cliAdapters: CliAdapterTemplate[] = Array.isArray(raw.cliAdapters)
         ? raw.cliAdapters.map((tpl) => CliAdapterTemplateSchema.parse(tpl))
         : [];
+      const rawScheduler = raw.scheduler;
       return {
         version: typeof raw.version === "number" ? raw.version : DEFAULT_CONFIG.version,
         concurrency: {
           ...DEFAULT_CONFIG.concurrency,
           ...(raw.concurrency ?? {}),
         },
+        maxWorktrees:
+          typeof raw.maxWorktrees === "number" && raw.maxWorktrees >= 0
+            ? raw.maxWorktrees
+            : DEFAULT_CONFIG.maxWorktrees,
         defaultAdapter:
           typeof raw.defaultAdapter === "string"
             ? raw.defaultAdapter
@@ -277,10 +313,40 @@ export class IssueQService {
           typeof raw.heartbeatIntervalMs === "number" && raw.heartbeatIntervalMs >= 100
             ? raw.heartbeatIntervalMs
             : DEFAULT_CONFIG.heartbeatIntervalMs,
+        scheduler: {
+          enabled:
+            typeof rawScheduler?.enabled === "boolean"
+              ? rawScheduler.enabled
+              : DEFAULT_CONFIG.scheduler.enabled,
+          tickIntervalMs:
+            typeof rawScheduler?.tickIntervalMs === "number" &&
+            rawScheduler.tickIntervalMs >= 50
+              ? rawScheduler.tickIntervalMs
+              : DEFAULT_CONFIG.scheduler.tickIntervalMs,
+          requireQaForDependencies:
+            typeof rawScheduler?.requireQaForDependencies === "boolean"
+              ? rawScheduler.requireQaForDependencies
+              : DEFAULT_CONFIG.scheduler.requireQaForDependencies,
+          downstreamWeight:
+            typeof rawScheduler?.downstreamWeight === "number" &&
+            rawScheduler.downstreamWeight >= 0
+              ? rawScheduler.downstreamWeight
+              : DEFAULT_CONFIG.scheduler.downstreamWeight,
+          waitTimeBoostPerSec:
+            typeof rawScheduler?.waitTimeBoostPerSec === "number" &&
+            rawScheduler.waitTimeBoostPerSec >= 0
+              ? rawScheduler.waitTimeBoostPerSec
+              : DEFAULT_CONFIG.scheduler.waitTimeBoostPerSec,
+          maxWaitTimeBoost:
+            typeof rawScheduler?.maxWaitTimeBoost === "number" &&
+            rawScheduler.maxWaitTimeBoost >= 0
+              ? rawScheduler.maxWaitTimeBoost
+              : DEFAULT_CONFIG.scheduler.maxWaitTimeBoost,
+        },
         cliAdapters,
       };
     } catch {
-      return { ...DEFAULT_CONFIG, concurrency: { ...DEFAULT_CONFIG.concurrency }, cliAdapters: [] };
+      return fallback();
     }
   }
 

@@ -287,3 +287,31 @@ export const EventReadOutputSchema = z.object({
   cursor: z.string().nullable(),
 });
 export type EventReadOutput = z.infer<typeof EventReadOutputSchema>;
+
+// --- Resource Scoreboard ---
+
+export const RoleSlotSnapshotSchema = z.object({
+  role: AgentRoleSchema,
+  active: z.number().int().nonnegative(),
+  limit: z.number().int().nonnegative(),
+  available: z.number().int().nonnegative(),
+});
+export type RoleSlotSnapshot = z.infer<typeof RoleSlotSnapshotSchema>;
+
+export const WorktreeSlotSnapshotSchema = z.object({
+  active: z.number().int().nonnegative(),
+  limit: z.number().int().nonnegative(),
+  available: z.number().int().nonnegative(),
+});
+export type WorktreeSlotSnapshot = z.infer<typeof WorktreeSlotSnapshotSchema>;
+
+export const ResourceScoreboardSnapshotSchema = z.object({
+  roles: z.record(AgentRoleSchema, RoleSlotSnapshotSchema),
+  worktrees: WorktreeSlotSnapshotSchema,
+  totalActiveRuns: z.number().int().nonnegative(),
+  backpressured: z.boolean(),
+  backpressureReasons: z.array(z.string()),
+});
+export type ResourceScoreboardSnapshot = z.infer<
+  typeof ResourceScoreboardSnapshotSchema
+>;
