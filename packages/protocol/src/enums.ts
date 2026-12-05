@@ -87,6 +87,7 @@ export const ErrorCodeSchema = z.enum([
   "DAEMON_UNAVAILABLE",
   "GIT_ERROR",
   "ADAPTER_ERROR",
+  "RESOURCE_LIMIT",
   "TIMEOUT",
   "INTERNAL_ERROR",
 ]);
@@ -103,6 +104,7 @@ export const ERROR_EXIT_CODE: Record<ErrorCode, number> = {
   DAEMON_UNAVAILABLE: 5,
   GIT_ERROR: 1,
   ADAPTER_ERROR: 1,
+  RESOURCE_LIMIT: 3,
   TIMEOUT: 1,
   INTERNAL_ERROR: 1,
 };
@@ -116,6 +118,7 @@ export const EventTypeSchema = z.enum([
   "TASK_DEPENDENCY_REMOVED",
   "SCHEDULER_DISPATCHED",
   "RUN_CREATED",
+  "RUN_INPUT_BOUND",
   "RUN_STARTED",
   "RUN_COMPLETED",
   "RUN_FAILED",

@@ -266,6 +266,8 @@ Scheduler 以事件驱动 + 定时 Tick（例如每 1s）运行，完全确定�
 
 ### 5.4 异构 Agent Adapter
 
+所有启动入口先通过同一准入路径：在异步 Git / Adapter 操作前创建 `CREATED` Run 认领阶段并预留角色、Worktree 和推测预算。SQLite 部分唯一索引禁止同任务并行 Prep / Coding / Repair，并限制同提交活跃 QA。请求可传 `idempotencyKey`（CLI `--idempotency-key`）；同键同参数重放原 Run，参数变化报错，失败后新尝试使用新键。Runtime 检查 Adapter capabilities，启动后落库失败则取消 Handle、清理工作区并释放预留；客户端断开不终止已认领的启动。
+
 `@issueq/runtime` 采用 **Handle 推送模型**（与当前实现对齐）：`start(req)` 启动 Worker 后立即返回 `AgentRunHandle`，Supervisor 持有 `pid`、监听 `done` 回调并在取消/超时时调用 `cancel()`。崩溃重启时不尝试跨进程 reattach，而是按 §3.1 探测清理孤儿进程后幂等重跑。
 
 ```typescript

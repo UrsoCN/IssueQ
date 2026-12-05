@@ -204,6 +204,20 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX idx_snapshot_kind_commit ON snapshots(kind, git_commit);
     `,
   },
+  {
+    version: 5,
+    name: "005_worker_admission",
+    sql: `
+      ALTER TABLE agent_runs ADD COLUMN admission_key TEXT;
+      ALTER TABLE agent_runs ADD COLUMN request_key TEXT;
+      ALTER TABLE agent_runs ADD COLUMN request_hash TEXT;
+      CREATE UNIQUE INDEX idx_active_worker_admission ON agent_runs(admission_key)
+        WHERE status IN ('CREATED', 'STARTING', 'RUNNING') AND admission_key IS NOT NULL;
+      CREATE UNIQUE INDEX idx_run_request_key ON agent_runs(request_key) WHERE request_key IS NOT NULL;
+      CREATE UNIQUE INDEX idx_active_qa_commit ON agent_runs(task_id, base_commit)
+        WHERE role = 'qa' AND status IN ('CREATED', 'STARTING', 'RUNNING') AND base_commit IS NOT NULL AND admission_key IS NOT NULL;
+    `,
+  },
 ];
 
 export type IssueQDatabase = Database.Database;

@@ -4,6 +4,14 @@
 
 ---
 
+## Engineering Checkpoint (2026-12-05) — Review R2 启动准入
+
+- 所有启动入口共用原子 Run 认领和角色 / Worktree / speculative 配额预留；SQLite 唯一约束阻止重复阶段 Worker 和同提交 QA。
+- CLI / RPC 支持请求幂等键，重试复用原 Run；核对 Adapter 能力，启动后 PID 落库失败会取消 Handle 并回收工作区及预留。
+- 验证：`pnpm test:ci`、`pnpm release` 通过，19 个测试文件 / 77 个用例及覆盖率门槛通过；9 个准入回归覆盖竞争、超时重试与故障清理，两个真实 Harness smoke 均通过。
+
+---
+
 ## Engineering Checkpoint (2026-12-05) — Review R1 输入版本绑定
 
 - 区分仓库发布、任务结果和任务依赖输入快照；按 action 依赖闭包确定性组合提交，冲突阻止执行，输入 Commit 通过内部 Ref 锚定。

@@ -60,6 +60,7 @@ import {
   type SchedulerTickOutput,
   type SnapshotRecord,
   type TaskRecord,
+  type TaskStatus,
   type WorkflowStatusOutput,
 } from "@issueq/protocol";
 import {
@@ -121,6 +122,8 @@ export class SupervisorDaemon {
   private readonly scoreboard: ResourceScoreboard;
   private readonly schedulerLoop: SchedulerLoop;
   private readonly activeRuns = new Map<string, ActiveRunEntry>();
+  private readonly launchPromises = new Map<string, Promise<AgentRunRecord>>();
+  private readonly speculativeBudgetOverride: number | undefined;
   private readonly instanceId = crypto.randomBytes(6).toString("hex");
   private readonly leaseMs: number;
   private readonly heartbeatIntervalMs: number;
@@ -141,6 +144,7 @@ export class SupervisorDaemon {
   constructor(options: SupervisorOptions) {
     this.service = IssueQService.open(options.repoRoot);
     const config = this.service.loadConfig();
+    this.speculativeBudgetOverride = options.scheduler?.speculativeBudget;
 
     this.leaseMs = options.leaseMs ?? config.leaseMs;
     this.heartbeatIntervalMs =
@@ -237,6 +241,8 @@ export class SupervisorDaemon {
       );
 
       this.server = net.createServer((socket) => {
+        // A client may time out after launch was accepted; its disconnect must not crash the daemon.
+        socket.on("error", () => socket.destroy());
         let buffer = "";
         socket.on("data", (chunk) => {
           buffer += chunk.toString("utf8");
@@ -872,9 +878,94 @@ export class SupervisorDaemon {
     );
   }
 
-  private async prepareTask(
-    input: ReturnType<typeof TaskPrepareInputSchema.parse>,
+  private async admitRun(
+    request: { taskId: string; role: AgentRole; adapter: string; createWorktree: boolean; idempotencyKey?: string; targetCommit?: string },
+    input: Record<string, unknown>,
+    start: (runId: string) => Promise<AgentRunRecord>,
     options: { reservationToken?: string; speculative?: boolean } = {},
+  ): Promise<AgentRunRecord> {
+    if (this.stopping) throw new IssueQError("DAEMON_UNAVAILABLE", "Supervisor is stopping");
+    const requestHash = crypto.createHash("sha256").update(JSON.stringify(input)).digest("hex");
+    if (request.idempotencyKey) {
+      const existing = this.service.getRunByRequestKey(request.idempotencyKey);
+      if (existing) {
+        if (existing.requestHash !== requestHash) throw new IssueQError("INVALID_INPUT", "Idempotency key was already used with different input");
+        if (options.reservationToken) this.scoreboard.release(options.reservationToken);
+        return this.launchPromises.get(existing.run.id) ?? existing.run;
+      }
+    }
+    const adapter = this.adapters.get(request.adapter);
+    if (!adapter.capabilities.includes(request.role)) throw new IssueQError("ADAPTER_ERROR", `Adapter ${adapter.name} does not support ${request.role}`);
+    const config = this.service.loadConfig();
+    this.scoreboard.updateLimits({ concurrency: config.concurrency, maxWorktrees: config.maxWorktrees,
+      speculativeBudget: this.speculativeBudgetOverride ?? config.scheduler.speculativeBudget });
+    const task = this.service.getTask(request.taskId);
+    const speculative = options.speculative ?? (request.role === "prep" && task.status !== "REPREPARING" &&
+      !this.service.checkTaskDependencies(task.id, "action", { requireQaForDependencies: this.requireQaForDependencies }).satisfied);
+    const token = options.reservationToken ?? `launch:${crypto.randomUUID()}`;
+    if (!this.scoreboard.has(token) && !this.scoreboard.acquire(token, request.role, request.createWorktree, { speculative })) {
+      const reason = this.scoreboard.canSchedule(request.role, request.createWorktree, { speculative }).reason;
+      throw new IssueQError("RESOURCE_LIMIT", `Cannot start worker: ${reason}`, { taskId: task.id, role: request.role, reason });
+    }
+    let run: AgentRunRecord;
+    try {
+      run = this.service.createRunRecord({ taskId: task.id, role: request.role, adapter: adapter.name,
+        baseCommit: request.role === "qa" ? request.targetCommit ?? task.headCommit : null,
+        requestKey: request.idempotencyKey, requestHash,
+        allowedTaskStatuses: request.role === "coding" ? ["READY", "ACTION_READY"] :
+          request.role === "prep" ? ["BACKLOG", "READY", "REPREPARING"] : request.role === "repair" ? ["QA_FAILED"] : undefined,
+      });
+      this.scoreboard.rekey(token, run.id);
+    } catch (error) {
+      this.scoreboard.release(token);
+      throw error;
+    }
+    const promise = start(run.id).catch((error: unknown) => {
+      const current = this.service.getRun(run.id);
+      if (!isTerminalAgentRunStatus(current.status)) this.service.transitionRun(run.id, "FAILED", {
+        summary: error instanceof Error ? error.message : String(error),
+      });
+      this.scoreboard.release(run.id);
+      throw error;
+    }).finally(() => {
+      this.launchPromises.delete(run.id);
+      if (isTerminalAgentRunStatus(this.service.getRun(run.id).status)) this.scoreboard.release(run.id);
+    });
+    this.launchPromises.set(run.id, promise);
+    return promise;
+  }
+
+  private prepareTask(input: ReturnType<typeof TaskPrepareInputSchema.parse>, options: { reservationToken?: string; speculative?: boolean } = {}): Promise<AgentRunRecord> {
+    return this.admitRun({ ...input, role: "prep" }, input,
+      (runId) => this.startPreparationRun(input, { ...options, runId, reservationToken: runId }), options);
+  }
+
+  private assertStartupState(runId: string, allowedStatuses?: readonly TaskStatus[]): void {
+    const run = this.service.getRun(runId);
+    const task = this.service.getTask(run.taskId);
+    if (this.stopping || isTerminalAgentRunStatus(run.status) || (allowedStatuses && !allowedStatuses.includes(task.status))) {
+      throw new IssueQError("INVALID_STATE_TRANSITION", "Worker claim was cancelled or task changed before startup", { runId, taskId: task.id, status: task.status });
+    }
+  }
+
+  private spawnRun(input: ReturnType<typeof RunSpawnInputSchema.parse>, options: { reservationToken?: string } = {}): Promise<AgentRunRecord> {
+    if (input.role === "prep") return this.prepareTask(TaskPrepareInputSchema.parse(input), options);
+    if (input.role === "qa") return this.submitQa(QaSubmitInputSchema.parse(input), options).then((result) => result.agentRun);
+    return this.admitRun(input, input,
+      (runId) => this.startActionRun(input, { runId, reservationToken: runId }), options);
+  }
+
+  private async submitQa(input: ReturnType<typeof QaSubmitInputSchema.parse>, options: { reservationToken?: string } = {}): Promise<QaSubmitOutput> {
+    const agentRun = await this.admitRun({ ...input, role: "qa", createWorktree: true }, input,
+      (runId) => this.startQaRun(input, runId).then((result) => result.agentRun), options);
+    const qaRun = this.service.getQARunByAgentRunId(agentRun.id);
+    if (!qaRun) throw new IssueQError("INTERNAL_ERROR", "QA attempt is missing for admitted worker", { runId: agentRun.id });
+    return { agentRun, qaRun };
+  }
+
+  private async startPreparationRun(
+    input: ReturnType<typeof TaskPrepareInputSchema.parse>,
+    options: { runId: string; reservationToken?: string; speculative?: boolean },
   ): Promise<AgentRunRecord> {
     const adapter = this.adapters.get(input.adapter);
     const task = this.service.getTask(input.taskId);
@@ -924,16 +1015,8 @@ export class SupervisorDaemon {
     }
 
     // RCU reader pin: protects baseSnapshot while prep worker reads it
-    this.service.acquireSnapshot(baseSnapshot.id);
-    let snapshotPinned = true;
-
-    const run = this.service.createRunRecord({
-      taskId: input.taskId,
-      role: "prep",
-      adapter: adapter.name,
-      baseCommit: baseSnapshot.gitCommit,
-      baseSnapshotId: baseSnapshot.id,
-    });
+    let snapshotPinned = false;
+    const run = this.service.bindRunInput(options.runId, baseSnapshot.gitCommit, baseSnapshot.id);
 
     const logPath = path.join(this.service.paths.logsDir, `${run.id}.log`);
     const prepManifestPath = path.join(
@@ -942,8 +1025,11 @@ export class SupervisorDaemon {
     );
     let workspace = repoRoot;
     let createdWorktree = false;
+    let handle: AgentRunHandle | undefined;
 
     try {
+      this.service.acquireSnapshot(baseSnapshot.id);
+      snapshotPinned = true;
       if (input.createWorktree && gitRepo && baseSnapshot.gitCommit) {
         try {
           const wtManager = new WorktreeManager(
@@ -980,7 +1066,8 @@ export class SupervisorDaemon {
         },
       });
 
-      const handle = await adapter.start({
+      this.assertStartupState(run.id, ["BACKLOG", "READY", "REPREPARING"]);
+      handle = await adapter.start({
         runId: run.id,
         taskId: input.taskId,
         role: "prep",
@@ -1023,17 +1110,13 @@ export class SupervisorDaemon {
       this.activeRuns.set(run.id, entry);
       if (options.reservationToken) {
         this.scoreboard.rekey(options.reservationToken, run.id, createdWorktree);
-      } else {
-        this.scoreboard.acquire(run.id, "prep", createdWorktree, {
-          enforceLimits: false,
-          speculative: options.speculative ?? false,
-        });
       }
 
       snapshotPinned = false; // ownership transferred to entry completion/cleanup lifecycle
       this.attachCompletionHandler(entry);
       return runningRecord;
     } catch (err) {
+      await handle?.cancel().catch(async () => { if (handle?.pid) await terminateProcessTree(handle.pid, { graceMs: this.killGraceMs }); });
       if (options.reservationToken) {
         this.scoreboard.release(options.reservationToken);
       }
@@ -1053,9 +1136,9 @@ export class SupervisorDaemon {
     }
   }
 
-  private async spawnRun(
+  private async startActionRun(
     input: ReturnType<typeof RunSpawnInputSchema.parse>,
-    options: { reservationToken?: string } = {},
+    options: { runId: string; reservationToken?: string },
   ): Promise<AgentRunRecord> {
     const adapter = this.adapters.get(input.adapter);
     const task = this.service.getTask(input.taskId);
@@ -1117,17 +1200,12 @@ export class SupervisorDaemon {
       throw new IssueQError("INVALID_INPUT", "Action input requires an isolated worktree; enable createWorktree", { taskId: task.id, snapshotId: inputSnapshot.id });
     }
 
-    const run = this.service.createRunRecord({
-      taskId: input.taskId,
-      role: input.role,
-      adapter: adapter.name,
-      baseCommit,
-      baseSnapshotId: inputSnapshot?.id,
-    });
+    const run = this.service.bindRunInput(options.runId, baseCommit, inputSnapshot?.id);
 
     const logPath = path.join(this.service.paths.logsDir, `${run.id}.log`);
     let workspace = repoRoot;
     let createdWorktree = false;
+    let handle: AgentRunHandle | undefined;
 
     try {
       if (inputSnapshot) this.service.acquireSnapshot(inputSnapshot.id);
@@ -1164,7 +1242,8 @@ export class SupervisorDaemon {
           throw new IssueQError("DEPENDENCY_UNSATISFIED", "Dependency versions changed before Action startup; retry", { taskId: task.id });
         }
       }
-      const handle = await adapter.start({
+      this.assertStartupState(run.id, input.role === "coding" ? ["READY", "ACTION_READY"] : input.role === "repair" ? ["QA_FAILED"] : undefined);
+      handle = await adapter.start({
         runId: run.id,
         taskId: input.taskId,
         role: input.role,
@@ -1218,16 +1297,13 @@ export class SupervisorDaemon {
       this.activeRuns.set(run.id, entry);
       if (options.reservationToken) {
         this.scoreboard.rekey(options.reservationToken, run.id, createdWorktree);
-      } else {
-        this.scoreboard.acquire(run.id, input.role, createdWorktree, {
-          enforceLimits: false,
-        });
       }
 
       this.attachCompletionHandler(entry);
 
       return runningRecord;
     } catch (err) {
+      await handle?.cancel().catch(async () => { if (handle?.pid) await terminateProcessTree(handle.pid, { graceMs: this.killGraceMs }); });
       if (inputSnapshot) this.releaseSnapshotBestEffort(inputSnapshot.id);
       if (options.reservationToken) {
         this.scoreboard.release(options.reservationToken);
@@ -1660,8 +1736,9 @@ export class SupervisorDaemon {
     return updated;
   }
 
-  private async submitQa(
+  private async startQaRun(
     input: ReturnType<typeof QaSubmitInputSchema.parse>,
+    runId: string,
   ): Promise<QaSubmitOutput> {
     const adapter = this.adapters.get(input.adapter);
     const task = this.service.getTask(input.taskId);
@@ -1673,12 +1750,7 @@ export class SupervisorDaemon {
       (gitRepo ? await getHeadCommit(repoRoot) : null) ??
       "HEAD";
 
-    const run = this.service.createRunRecord({
-      taskId: input.taskId,
-      role: "qa",
-      adapter: adapter.name,
-      baseCommit: targetCommit,
-    });
+    const run = this.service.bindRunInput(runId, targetCommit);
 
     const qaRun = this.service.createQARun({
       taskId: input.taskId,
@@ -1694,6 +1766,7 @@ export class SupervisorDaemon {
 
     let qaWorkspace = repoRoot;
     let createdWorktree = false;
+    let handle: AgentRunHandle | undefined;
 
     if (gitRepo) {
       try {
@@ -1743,7 +1816,8 @@ export class SupervisorDaemon {
         },
       });
 
-      const handle = await adapter.start({
+      this.assertStartupState(run.id);
+      handle = await adapter.start({
         runId: run.id,
         taskId: input.taskId,
         role: "qa",
@@ -1780,13 +1854,12 @@ export class SupervisorDaemon {
         timeoutMs: input.timeoutMs,
       };
       this.activeRuns.set(run.id, entry);
-      this.scoreboard.acquire(run.id, "qa", createdWorktree, {
-        enforceLimits: false,
-      });
+      this.scoreboard.rekey(run.id, run.id, createdWorktree);
       this.attachCompletionHandler(entry);
 
       return { qaRun: runningQaRun, agentRun: runningAgentRun };
     } catch (err) {
+      await handle?.cancel().catch(async () => { if (handle?.pid) await terminateProcessTree(handle.pid, { graceMs: this.killGraceMs }); });
       const message = err instanceof Error ? err.message : String(err);
       if (createdWorktree) {
         await this.cleanupWorktreeBestEffort(qaWorkspace);

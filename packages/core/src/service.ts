@@ -790,9 +790,23 @@ export class IssueQService {
     baseCommit?: string | null;
     baseSnapshotId?: string | null;
     logPath?: string | null;
+    admissionKey?: string;
+    requestKey?: string;
+    requestHash?: string;
+    allowedTaskStatuses?: readonly TaskStatus[];
   }): AgentRunRecord {
     const tx = this.db.transaction(() => {
-      this.getTask(params.taskId);
+      const task = this.getTask(params.taskId);
+      if (params.allowedTaskStatuses && !params.allowedTaskStatuses.includes(task.status)) {
+        throw new IssueQError("INVALID_STATE_TRANSITION", `Cannot claim ${params.role} worker for task in ${task.status}`, { taskId: task.id, status: task.status });
+      }
+      const admissionKey = params.admissionKey ?? JSON.stringify([params.taskId,
+        ["coding", "prep", "repair"].includes(params.role) ? "work" : params.role,
+        ...(params.role === "qa" ? [params.baseCommit ?? "HEAD"] : []),
+      ]);
+      if (this.db.prepare("SELECT id FROM agent_runs WHERE admission_key = ? AND status IN ('CREATED', 'STARTING', 'RUNNING')").get(admissionKey)) {
+        throw new IssueQError("INVALID_STATE_TRANSITION", "Task already has an active worker for this stage", { taskId: params.taskId, role: params.role });
+      }
       const id = makeId("RUN");
       const now = new Date().toISOString();
 
@@ -800,8 +814,8 @@ export class IssueQService {
         .prepare(
           `INSERT INTO agent_runs (
              id, task_id, role, adapter, status, worktree_path, base_commit, base_snapshot_id,
-             log_path, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, 'CREATED', ?, ?, ?, ?, ?, ?)`,
+             log_path, created_at, updated_at, admission_key, request_key, request_hash
+           ) VALUES (?, ?, ?, ?, 'CREATED', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -814,6 +828,9 @@ export class IssueQService {
           params.logPath ?? null,
           now,
           now,
+          admissionKey,
+          params.requestKey ?? null,
+          params.requestHash ?? null,
         );
 
       this.events.append({
@@ -853,6 +870,25 @@ export class IssueQService {
       )
       .all() as AgentRunRow[];
     return rows.map(rowToAgentRun);
+  }
+
+  getRunByRequestKey(key: string): { run: AgentRunRecord; requestHash: string | null } | null {
+    const row = this.db.prepare("SELECT * FROM agent_runs WHERE request_key = ?").get(key) as (AgentRunRow & { request_hash: string | null }) | undefined;
+    return row ? { run: rowToAgentRun(row), requestHash: row.request_hash } : null;
+  }
+
+  bindRunInput(runId: string, baseCommit: string | null, baseSnapshotId?: string): AgentRunRecord {
+    return this.db.transaction(() => {
+      const run = this.getRun(runId);
+      if (run.status !== "CREATED") throw new IssueQError("INVALID_STATE_TRANSITION", "Only a claimed run may bind its input", { runId });
+      if (run.role === "qa" && this.db.prepare(`SELECT id FROM agent_runs WHERE id != ? AND task_id = ? AND role = 'qa'
+        AND base_commit = ? AND status IN ('CREATED', 'STARTING', 'RUNNING')`).get(run.id, run.taskId, baseCommit)) {
+        throw new IssueQError("INVALID_STATE_TRANSITION", "QA is already running for this target commit", { runId, baseCommit });
+      }
+      this.db.prepare("UPDATE agent_runs SET base_commit = ?, base_snapshot_id = ? WHERE id = ?").run(baseCommit, baseSnapshotId ?? null, runId);
+      this.events.append({ type: "RUN_INPUT_BOUND", entityType: "agent_run", entityId: runId, payload: { baseCommit, baseSnapshotId: baseSnapshotId ?? null } });
+      return this.getRun(runId);
+    })();
   }
 
   transitionRun(

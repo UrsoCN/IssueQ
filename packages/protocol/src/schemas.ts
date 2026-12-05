@@ -163,6 +163,7 @@ export const AgentRunRecordSchema = z.object({
 export type AgentRunRecord = z.infer<typeof AgentRunRecordSchema>;
 
 export const RunSpawnInputSchema = z.object({
+  idempotencyKey: z.string().min(1).max(200).optional(),
   taskId: z.string().min(1),
   role: AgentRoleSchema.default("coding"),
   adapter: z.string().min(1).default("mock"),
@@ -225,6 +226,7 @@ export const QAReportSchema = z.object({
 export type QAReport = z.infer<typeof QAReportSchema>;
 
 export const QaSubmitInputSchema = z.object({
+  idempotencyKey: z.string().min(1).max(200).optional(),
   taskId: z.string().min(1),
   targetCommit: z.string().min(1).optional(),
   adapter: z.string().min(1).default("mock"),
@@ -522,6 +524,7 @@ export const TaskPreparationRecordSchema = z.object({
 export type TaskPreparationRecord = z.infer<typeof TaskPreparationRecordSchema>;
 
 export const TaskPrepareInputSchema = z.object({
+  idempotencyKey: z.string().min(1).max(200).optional(),
   taskId: z.string().min(1),
   adapter: z.string().min(1).default("mock"),
   instructions: z.string().default(""),

@@ -477,6 +477,7 @@ export function createProgram(): Command {
     .command("prepare")
     .argument("<taskId>", "Task ID to prepare")
     .description("Spawn a read-only Preparation worker against an immutable Snapshot")
+    .option("--idempotency-key <key>", "Reuse this key when retrying the same launch request")
     .option("-a, --adapter <name>", "Adapter name", "mock")
     .option("-i, --instructions <text>", "Preparation instructions", "")
     .option("--snapshot <snapshotId>", "Pin specific base snapshot ID")
@@ -490,6 +491,7 @@ export function createProgram(): Command {
             adapter: string;
             instructions: string;
             snapshot?: string;
+            idempotencyKey?: string;
             timeout?: number;
             worktree: boolean;
           },
@@ -498,6 +500,7 @@ export function createProgram(): Command {
           const repoRoot = await detectWorkspaceRoot(globals.cwd);
           const client = await ensureDaemonRunning(repoRoot);
           const run = await client.call<AgentRunRecord>("task.prepare", {
+            idempotencyKey: cmdOpts.idempotencyKey,
             taskId,
             adapter: cmdOpts.adapter,
             instructions: cmdOpts.instructions,
@@ -718,6 +721,7 @@ export function createProgram(): Command {
   run
     .command("spawn")
     .description("Spawn an asynchronous worker run via Supervisor daemon")
+    .option("--idempotency-key <key>", "Reuse this key when retrying the same launch request")
     .requiredOption("--task <taskId>", "Task ID")
     .option("-r, --role <role>", "Agent role", "coding")
     .option("-a, --adapter <name>", "Adapter name", "mock")
@@ -729,6 +733,7 @@ export function createProgram(): Command {
         async (cmdOpts: {
           task: string;
           role: string;
+          idempotencyKey?: string;
           adapter: string;
           instructions: string;
           timeout?: number;
@@ -738,6 +743,7 @@ export function createProgram(): Command {
           const repoRoot = await detectWorkspaceRoot(globals.cwd);
           const client = await ensureDaemonRunning(repoRoot);
           const record = await client.call<AgentRunRecord>("run.spawn", {
+            idempotencyKey: cmdOpts.idempotencyKey,
             taskId: cmdOpts.task,
             role: AgentRoleSchema.parse(cmdOpts.role),
             adapter: cmdOpts.adapter,
@@ -865,6 +871,7 @@ export function createProgram(): Command {
   qa.command("submit")
     .argument("<taskId>", "Task ID")
     .description("Submit a task for asynchronous QA")
+    .option("--idempotency-key <key>", "Reuse this key when retrying the same launch request")
     .option("-a, --adapter <name>", "Adapter name", "mock")
     .option("-i, --instructions <text>", "QA instructions", "")
     .option("--commit <sha>", "Target commit SHA")
@@ -877,6 +884,7 @@ export function createProgram(): Command {
             adapter: string;
             instructions: string;
             commit?: string;
+            idempotencyKey?: string;
             timeout?: number;
           },
         ) => {
@@ -884,6 +892,7 @@ export function createProgram(): Command {
           const repoRoot = await detectWorkspaceRoot(globals.cwd);
           const client = await ensureDaemonRunning(repoRoot);
           const result = await client.call<QaSubmitOutput>("qa.submit", {
+            idempotencyKey: cmdOpts.idempotencyKey,
             taskId,
             adapter: cmdOpts.adapter,
             instructions: cmdOpts.instructions,

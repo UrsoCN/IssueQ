@@ -22,7 +22,9 @@
   - 同时修正全局「最新」的语义：[getLatestSnapshot](packages/core/src/snapshot.ts#L196) 按插入顺序选择结果，而并行任务的提交可能互不包含。区分任务结果快照与依赖输入快照，按依赖闭包生成确定性输入；组合冲突应阻止执行并返回原因。
   - 验收：下游真正读取并使用上游新接口；两个上游分别修改文件、逆序完成时，下游输入包含两者；验证后等待资源期间上游 Repair 不会造成旧计划执行。
 
-- [ ] **R2：统一启动准入，防止重复 Worker 与配额绕过（已复现）**
+- [x] **R2：统一启动准入，防止重复 Worker 与配额绕过（已复现，已修复）**
+  - 落地：Scheduler / run.spawn / task.prepare / qa.submit 共用准入，异步操作前以 CREATED Run 原子认领并预留角色、Worktree、speculative 配额；migration 005 约束活跃阶段和 QA 提交唯一性，持久化请求幂等键及输入指纹。三个 CLI 入口支持 --idempotency-key；重用键但改变输入明确拒绝。
+  - 回归：`admission.integration.test.ts` 覆盖同任务 RPC / Scheduler 竞争、各角色入口配额、Worktree / speculative 限制、客户端超时重试、能力拒绝、PID 写入失败时取消 Handle 并清理工作区及预留；断开的 RPC Socket 不再使 daemon 崩溃。
   - 现状：[spawnRun](packages/runtime/src/supervisor.ts#L1013) 在异步 Git / Adapter 操作前读取 Task 状态，没有原子认领；同一 `ACTION_READY` 任务的两个并发 RPC 都能启动成功。直接 `run.spawn`、`task.prepare` 和 `qa.submit` 还使用 `enforceLimits: false`，复现中 coding 上限为 1，实际启动了 2 个 Worker。
   - 建议：Scheduler 与手动 RPC 共用准入路径，先原子认领任务并预留角色 / Worktree / speculative 配额，再启动 Worker；核对 Adapter capabilities。添加适合角色阶段的数据库唯一约束与请求幂等键，启动失败时取消已创建进程并回滚认领和资源预留。
   - 验收：同任务并发启动、Scheduler 与手动 RPC 竞争、客户端超时重试均只产生一个有效 Worker；全部入口遵守配额，失败路径无孤儿进程或残留预留。

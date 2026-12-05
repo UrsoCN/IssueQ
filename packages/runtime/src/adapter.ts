@@ -275,6 +275,7 @@ export class ShellAdapter implements AgentAdapter {
   readonly name = "shell";
   readonly capabilities: readonly AgentRole[] = [
     "coding",
+    "prep",
     "qa",
     "repair",
     "integrator",
