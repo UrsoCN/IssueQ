@@ -12,7 +12,7 @@ pnpm issueq config show --json
 | 字段 | 生效时机 |
 | --- | --- |
 | `concurrency`、`maxWorktrees`、`scheduler.speculativeBudget` | 下次准入 / Scheduler Tick |
-| Adapter、调度策略、Tick 间隔、租约、心跳、重试次数、retention | 重启 daemon |
+| Adapter、调度策略、Tick 间隔、租约、心跳、重试次数、retention、workflow、integration | 重启 daemon |
 
 配额必须为有限非负整数，0 表示暂停新增占用；降低配额不取消已运行的 Worker。心跳间隔必须小于租约时间。CLI Adapter 名称不能重复或占用 `mock` / `shell`；`defaultAdapter` 必须已定义。
 
@@ -46,7 +46,21 @@ pnpm issueq status --json
 
 `pause` 只暂停新调度，不中断当前 Worker；`run cancel` 会同时暂停该任务的自动化。`resume` 保留预算与退避，耗尽预算时须显式 `reset`。`reset` 要求无活跃 Worker，清空重试与阻塞并恢复自动化，但不解除其他原因的 `BLOCKED`。终态 Task 不支持重启。状态的 `automation` 列表给出暂停、计数、下一次尝试和预算阻塞；容量原因见 `scoreboard.backpressureReasons` 与 `storage`。容量不足只等待，不消耗循环预算。
 
-Repair 的 `ISSUEQ_REPAIR_INPUT_PATH` 包含持久化完整缺陷及验收标准；详见 `skills/issueq-repair/SKILL.md`。自动化尚不包含集成交付，安全交付按 TODO 的 Milestone 4 推进。
+Repair 的 `ISSUEQ_REPAIR_INPUT_PATH` 包含持久化完整缺陷及验收标准；详见 `skills/issueq-repair/SKILL.md`。自动 QA/Repair 不自动发起集成或代替审批；显式交付流程见 `docs/INTEGRATION.md`。
+
+## 集成默认设置
+
+`integration.targetRef` 默认 `refs/heads/issueq/integration`，`timeoutMs` 默认 600000。`ciCommand` 可省略，但每次请求必须从配置或请求得到非空 argv；没有默认 no-op CI。设置在 daemon 启动时冻结，并在请求时复制到持久化记录。并发与容量使用已有的 `concurrency.integrator` / `maxWorktrees`。
+
+```json
+{
+  "integration": {
+    "targetRef": "refs/heads/issueq/integration",
+    "ciCommand": ["pnpm", "test:ci"],
+    "timeoutMs": 600000
+  }
+}
+```
 
 ## 执行结果版本与显式重做
 

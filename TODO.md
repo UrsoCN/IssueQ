@@ -1,6 +1,6 @@
 # IssueQ 近期实施计划（TODO）
 
-> 架构与接口约定见 `DESIGN.md`，已完成记录见 `RELEASE_NOTE.md`（Milestone 0–2 / Tags `0.1`–`0.3`；P1 / P2 Review 与运维补强 / Tag `0.4`；Milestone 3 / 未发布）。
+> 架构与接口约定见 `DESIGN.md`，已完成记录见 `RELEASE_NOTE.md`（Milestone 0–2 / Tags `0.1`–`0.3`；P1 / P2 Review 与运维补强 / Tag `0.4`；Milestone 3–4 / 未发布）。
 > 策略：优先以 **Core + Supervisor Daemon + CLI (`--json`) + Skills** 跑通最小闭环，严格保持交互层薄封装，为后续 MCP / dsh-plugin 留出平滑扩展面。
 
 ---
@@ -8,14 +8,6 @@
 ## 实施顺序与验收
 
 以 0.4 为基线，先完成自动工程闭环，再实现安全交付与认知产物优化。以下只保留未完成任务；完成后移入 `RELEASE_NOTE.md`。每项先固化行为回归，里程碑通过全量测试、覆盖率与 release 门禁后提交。
-
-## Milestone 4 — 安全集成与交付（原 Phase 5）
-
-- [ ] **M4.1 — Integration 领域与接口**：独立持久化请求、候选、验证、审批与交付状态；CLI / RPC `integration request / status / list / approve`，按 integration 依赖顺序退休。
-- [ ] **M4.2 — 隔离候选与版本门禁**：从明确的目标 Ref 构建 Merge Candidate；校验任务当前提交、执行依赖版本和上游交付版本；主工作区 clean 保护，冲突报告与修复 / 人工路由。
-- [ ] **M4.3 — 候选 CI 与审批**：在独立工作区验证 candidate，审批绑定 source / target 基线 / candidate / CI 结果；目标或源版本变化使旧审批失效，默认保留人工审批边界。
-- [ ] **M4.4 — 原子交付与恢复**：比较旧值更新目标 Ref，持久化 Git 副作用意图；恢复目标更新与数据库投影之间的崩溃窗口，发布 repository Snapshot 并解锁下游，重复执行不得重复集成。
-- [ ] **M4.5 — 集成验收与指南**：新增 `skills/issueq-integrate/SKILL.md`；覆盖逆序完成、多目标 / 目标移动、冲突、CI 失败、脏工作区、重复审批和 SIGKILL 恢复。
 
 ## Milestone 5 — Artifact DAG 与局部重算（原 Phase 3）
 

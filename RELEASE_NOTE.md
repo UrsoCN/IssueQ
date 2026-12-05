@@ -2,6 +2,17 @@
 
 本文档归档已完成的里程碑；未完成工作仅保留在 `TODO.md`。版本与 Tag 规则见 `README.md` 与 `AGENTS.md`。
 
+## 未发布 — Milestone 4 安全集成与交付（2026-12-06）
+
+- **独立集成领域**：持久化请求、不可变候选 / CI、精确审批及交付意图；CLI / RPC `integration request/status/list/approve` 与离线总览。同目标 action/integration 上游按匹配 source 版本交付后解锁，支持逆序请求与多目标。
+- **版本与工作区门禁**：source / QA / 验收规格 / 依赖图绑定；隔离候选执行显式 CI argv，失败或修改 tracked 内容不能通过。目标 / 源变化拒绝旧审批，冲突升级人工；首版仅交付未 checkout 的本地分支，主工作区必须 clean，不修改用户索引 / 文件或 push。
+- **原子交付与恢复**：持久化 intent、Git 单事务 target CAS + receipt、原子 Snapshot / DONE 投影；互斥 RPC 写入与 Worker 结果。SIGKILL 后按 receipt 和 durable CI exit 恢复，不能仅凭目标值相等认定成功。
+- **验收与升级**：追加 migrations 013–014；46 个测试文件 / 222 个用例、build/typecheck/lint/覆盖率及 OpenCode / DeepSeek Harness 真实 smoke 通过，覆盖冲突、脏工作区、失败 CI、精确审批、逆序 / 多目标及 4 个真实 SIGKILL 窗口。新增 Integration Skill 与 `docs/INTEGRATION.md`；旧 QA 缺少规格绑定时先重新 QA。
+
+M4.1–M4.5 已完成，未创建新发布 Tag；后续 Artifact DAG 与测量优化保留在 `TODO.md`。
+
+---
+
 ## 未发布 — Milestone 3 自动 QA / Repair 与结果版本保护（2026-12-06）
 
 - **自动工程循环**：默认关闭的 QA→Repair→Re-QA，共享准入和容量配额；持久化独立预算、退避及 pause / resume / reset。完整 QA 缺陷传给提交绑定的 Repair 输入与 Skill；非法自动 QA 报告记 INCONCLUSIVE，手动 QA 保留退出码回退。

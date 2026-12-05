@@ -242,6 +242,7 @@ export type RunWaitInput = z.infer<typeof RunWaitInputSchema>;
 // --- QA Runs ---
 
 export const QARunRecordSchema = z.object({
+  specificationKey: z.string().nullable().optional(),
   report: z.lazy(() => QAReportSchema).nullable().optional(),
   attempt: z.number().int().positive().default(1),
   reportedVerdict: z.enum(["PASSED", "FAILED", "INCONCLUSIVE"]).nullable().default(null),
@@ -330,6 +331,18 @@ export type CliAdapterTemplate = z.infer<typeof CliAdapterTemplateSchema>;
 export type CliAdapterTemplateInput = z.input<typeof CliAdapterTemplateSchema>;
 
 const quota = z.number().finite().int().nonnegative();
+// Full local branch refs only: never accept revision expressions or remote refs.
+export const IntegrationTargetRefSchema = z.string().startsWith("refs/heads/").refine(ref =>
+  !/[\x00-\x20\x7f~^:?*\[\\]/.test(ref) && !ref.includes("..") && !ref.includes("@{") &&
+  ref.split("/").every(part => part.length > 0 && !part.startsWith(".") && !part.endsWith(".") && !part.endsWith(".lock")),
+"must be a valid full local branch ref");
+export const CiCommandSchema = z.array(z.string().refine(arg => !arg.includes("\0"), "NUL is not allowed"))
+  .min(1, "CI command must contain an executable").refine(args => !!args[0]?.trim(), "CI command must contain an executable");
+export const IntegrationConfigSchema = z.object({
+  targetRef: IntegrationTargetRefSchema.default("refs/heads/issueq/integration"),
+  ciCommand: CiCommandSchema.optional(),
+  timeoutMs: z.number().finite().int().positive().max(3_600_000).default(600_000),
+}).strict();
 export const WorkflowConfigSchema = z.object({
   autoQa: z.boolean().default(false),
   autoRepair: z.boolean().default(false),
@@ -360,6 +373,7 @@ export const IssueQConfigSchema = z.object({
   scheduler: SchedulerConfigSchema.default({}), cliAdapters: z.array(CliAdapterTemplateSchema.strict()).default([]),
   retention: z.object({ worktreeMs: quota.default(86_400_000), refMs: quota.default(604_800_000) }).strict().default({}),
   workflow: WorkflowConfigSchema.default({}),
+  integration: IntegrationConfigSchema.default({}),
 }).strict().superRefine((config, ctx) => {
   if (config.heartbeatIntervalMs >= config.leaseMs) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["heartbeatIntervalMs"], message: "must be less than leaseMs" });
   const names = new Set(["mock", "shell"]);
@@ -525,7 +539,53 @@ export const GcItemSchema = z.object({ kind: z.enum(["worktree", "ref"]), target
 export const GcOutputSchema = z.object({ apply: z.boolean(), candidates: z.array(GcItemSchema), protected: z.array(GcItemSchema), removed: z.array(z.string()), errors: z.array(z.object({ target: z.string(), message: z.string() })) });
 export type GcOutput = z.infer<typeof GcOutputSchema>;
 
+// Integration has its own lifecycle; Task DONE is not proof of delivery to a given target.
+export const IntegrationStatusSchema = z.enum(["QUEUED", "BUILDING", "VALIDATING", "WAITING_APPROVAL", "APPROVED", "DELIVERING", "DELIVERED", "FAILED", "STALE"]);
+export type IntegrationStatus = z.infer<typeof IntegrationStatusSchema>;
+export const IntegrationRequestInputSchema = z.object({
+  taskId: z.string().min(1), targetRef: IntegrationTargetRefSchema.optional(), ciCommand: CiCommandSchema.optional(),
+  idempotencyKey: z.string().min(1).max(200).optional(),
+}).strict();
+export type IntegrationRequestInput = z.infer<typeof IntegrationRequestInputSchema>;
+export const IntegrationGetInputSchema = z.object({ integrationId: z.string().min(1) }).strict();
+export const IntegrationListInputSchema = z.object({
+  taskId: z.string().min(1).optional(), targetRef: IntegrationTargetRefSchema.optional(), status: IntegrationStatusSchema.optional(),
+  limit: z.number().int().min(1).max(500).default(50),
+}).strict();
+export type IntegrationListInput = z.input<typeof IntegrationListInputSchema>;
+export const IntegrationApproveInputSchema = z.object({
+  integrationId: z.string().min(1), candidateCommit: z.string().min(1), validationId: z.string().min(1), approver: z.string().trim().min(1),
+}).strict();
+export type IntegrationApproveInput = z.infer<typeof IntegrationApproveInputSchema>;
+export const IntegrationBuildSchema = z.object({ runId: z.string(), targetCommit: z.string().nullable(), baseCommit: z.string(), worktreePath: z.string(), logPath: z.string() });
+export const IntegrationCandidateSchema = z.object({
+  key: z.string(), commit: z.string(), ref: z.string(), snapshotId: z.string(), sourceCommit: z.string(), targetCommit: z.string().nullable(),
+});
+export const IntegrationValidationSchema = z.object({
+  id: z.string(), runId: z.string(), candidateKey: z.string(), report: QAReportSchema.nullable(), reportHash: z.string().nullable(), completedAt: z.string().nullable(),
+});
+export const IntegrationApprovalSchema = z.object({
+  id: z.string(), approver: z.string(), sourceCommit: z.string(), targetCommit: z.string().nullable(), candidateKey: z.string(),
+  candidateCommit: z.string(), validationId: z.string(), reportHash: z.string(), createdAt: z.string(),
+});
+export const IntegrationDeliverySchema = z.object({
+  integrationId: z.string(), expectedTargetCommit: z.string().nullable(), candidateCommit: z.string(), targetRef: IntegrationTargetRefSchema,
+  receiptRef: z.string(), checkoutPaths: z.array(z.string()), appliedAt: z.string().nullable(), snapshotId: z.string().nullable(),
+});
+export type IntegrationDelivery = z.infer<typeof IntegrationDeliverySchema>;
+export const IntegrationRecordSchema = z.object({
+  id: z.string(), taskId: z.string(), status: IntegrationStatusSchema, sourceCommit: z.string(), sourceRunId: z.string().nullable(), sourceQaRunId: z.string(),
+  targetRef: IntegrationTargetRefSchema, ciCommand: CiCommandSchema, timeoutMs: z.number().int().positive(), rootCommit: z.string(),
+  executionInput: ExecutionInputSchema, specificationKey: z.string(), graphKey: z.string(),
+  dependencyVersions: z.array(z.object({ taskId: z.string(), sourceCommit: z.string() })),
+  build: IntegrationBuildSchema.nullable(), candidate: IntegrationCandidateSchema.nullable(), validation: IntegrationValidationSchema.nullable(),
+  approval: IntegrationApprovalSchema.nullable(), delivery: IntegrationDeliverySchema.nullable(),
+  failure: z.object({ reason: z.string(), details: z.record(z.unknown()) }).nullable(), createdAt: z.string(), updatedAt: z.string(),
+});
+export type IntegrationRecord = z.infer<typeof IntegrationRecordSchema>;
+
 export const WorkflowStatusOutputSchema = z.object({
+  integrations: z.array(IntegrationRecordSchema).optional(),
   automation: z.array(TaskAutomationStatusSchema).optional(),
   diagnostics: z.array(DiagnosticRecordSchema),
   dependencyBlockers: z.array(TaskDependencyCheckOutputSchema),
@@ -551,7 +611,7 @@ export type SnapshotManifest = z.infer<typeof SnapshotManifestSchema>;
 export type SnapshotManifestInput = z.input<typeof SnapshotManifestSchema>;
 
 export const SnapshotRecordSchema = z.object({
-  kind: z.enum(["repository", "task_result", "dependency_input"]).default("repository"),
+  kind: z.enum(["repository", "task_result", "dependency_input", "merge_candidate"]).default("repository"),
   id: z.string(),
   gitCommit: z.string(),
   manifest: SnapshotManifestSchema,
@@ -562,7 +622,7 @@ export const SnapshotRecordSchema = z.object({
 export type SnapshotRecord = z.infer<typeof SnapshotRecordSchema>;
 
 export const SnapshotCreateInputSchema = z.object({
-  kind: z.enum(["repository", "task_result", "dependency_input"]).default("repository"),
+  kind: z.enum(["repository", "task_result", "dependency_input", "merge_candidate"]).default("repository"),
   gitCommit: z.string().min(1),
   files: RepositoryHashesSchema.default({}),
   contractHashes: RepositoryHashesSchema.default({}),
@@ -727,6 +787,7 @@ export const RunFinalizationSchema = z.object({
   snapshot: SnapshotCreateInputSchema.optional(),
   preparation: z.object({ baseSnapshotId: z.string(), manifest: PreparationReportSchema }).optional(),
   qa: z.object({ qaRunId: z.string(), verdict: QAVerdictSchema, summary: z.string(), reportPath: z.string().nullable().optional(), report: QAReportSchema.optional() }).optional(),
+  integration: z.object({ integrationId: z.string(), validationId: z.string(), candidateKey: z.string(), report: QAReportSchema }).optional(),
 });
 export type RunFinalization = z.infer<typeof RunFinalizationSchema>;
 export type RunFinalizationInput = z.input<typeof RunFinalizationSchema>;

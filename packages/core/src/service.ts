@@ -80,6 +80,7 @@ import {
 import { SnapshotValidator } from "./validator.js";
 import { automaticTaskEligible, automationBudgetBlocker, workflowRetryAt } from "./automation.js";
 import { captureExecutionInput } from "./execution-input.js";
+import { IntegrationStore } from "./integration.js";
 
 interface TaskRow {
   result_valid?: number;
@@ -130,6 +131,7 @@ interface AgentRunRow {
 }
 
 interface QARunRow {
+  specification_key?: string | null;
   report_json: string | null;
   attempt: number;
   reported_verdict: QAVerdict | null;
@@ -206,6 +208,7 @@ function rowToAgentRun(row: AgentRunRow): AgentRunRecord {
 
 function rowToQARun(row: QARunRow): QARunRecord {
   return {
+    specificationKey: row.specification_key ?? null,
     report: row.report_json ? QAReportSchema.parse(JSON.parse(row.report_json)) : null,
     attempt: row.attempt,
     reportedVerdict: row.reported_verdict,
@@ -248,12 +251,14 @@ export class IssueQService {
   readonly db: IssueQDatabase;
   readonly events: EventStore;
   readonly snapshots: SnapshotManager;
+  readonly integrations: IntegrationStore;
 
   private constructor(paths: IssueQPaths, db: IssueQDatabase) {
     this.paths = paths;
     this.db = db;
     this.events = new EventStore(db);
     this.snapshots = new SnapshotManager(db, this.events);
+    this.integrations = new IntegrationStore(this);
   }
 
   static initWorkspace(
@@ -1191,6 +1196,11 @@ export class IssueQService {
 
   // --- QA Runs ---
 
+  getTaskSpecificationKey(taskId: string): string {
+    const { title, description, acceptanceCriteria } = this.getTask(taskId);
+    return crypto.createHash("sha256").update(JSON.stringify({ title, description, acceptanceCriteria })).digest("hex");
+  }
+
   createQARun(params: {
     taskId: string;
     targetCommit: string;
@@ -1208,8 +1218,8 @@ export class IssueQService {
       this.db
         .prepare(
           `INSERT INTO qa_runs (
-             id, task_id, agent_run_id, target_commit, phase, status, created_at, updated_at, attempt
-           ) VALUES (?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?)`,
+             id, task_id, agent_run_id, target_commit, phase, status, created_at, updated_at, attempt, specification_key
+           ) VALUES (?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -1220,6 +1230,7 @@ export class IssueQService {
           now,
           now,
           attempt,
+          phase === "task_qa" ? this.getTaskSpecificationKey(task.id) : null,
         );
 
       if (phase === "task_qa" && task.status === "QA_PENDING" && task.headCommit === params.targetCommit) {
@@ -1368,7 +1379,8 @@ export class IssueQService {
       const qa = this.getQARun(qaRunId);
       const task = this.getTask(qa.taskId);
       const current = qa.phase === "task_qa" && task.headCommit === qa.targetCommit && task.currentQaRunId === qa.id && task.result?.valid !== false;
-      const stale = qa.status === "STALE" || (qa.phase === "task_qa" && task.headCommit !== null && !current);
+      const stale = qa.status === "STALE" || (qa.phase === "task_qa" && ((task.headCommit !== null && !current) ||
+        (qa.specificationKey && qa.specificationKey !== this.getTaskSpecificationKey(task.id))));
       if (qa.reportedVerdict) {
         // A legacy terminal QA can predate its Task / Completion projection. Replay the
         // stored verdict, never the incoming callback, and never a superseded attempt.
@@ -1400,7 +1412,8 @@ export class IssueQService {
         const updatedTask = this.getTask(task.id);
         const blocker = automationBudgetBlocker(updatedTask, config);
         if (blocker && !updatedTask.automation?.paused) this.blockTaskAutomation(task.id, blocker);
-      } else if (qa.phase === "task_qa" && task.headCommit !== null && qa.targetCommit !== task.headCommit) this.updateCompletionQaStatus(task.id, "STALE", qa.targetCommit);
+      } else if (qa.phase === "task_qa" && task.headCommit !== null &&
+        (qa.targetCommit !== task.headCommit || task.currentQaRunId === qa.id)) this.updateCompletionQaStatus(task.id, "STALE", qa.targetCommit);
       this.events.append({ type: "QA_RESULT_RECORDED", entityType: "qa_run", entityId: qa.id,
         payload: { targetCommit: qa.targetCommit, attempt: qa.attempt, reportedVerdict: result.verdict, authoritative: current && !stale } });
       return updated;
@@ -1669,6 +1682,8 @@ export class IssueQService {
         this.transitionTask(task.id, "PREPARED", { reason: "prep_completed", extraPayload: { runId, baseSnapshotId: outcome.preparation.baseSnapshotId } });
         const deps = this.checkTaskDependencies(task.id, "action", { requireQaForDependencies: outcome.requireQaForDependencies });
         if (!deps.satisfied) this.transitionTask(task.id, "WAITING_DEPENDENCY", { reason: "action_deps_unmet", extraPayload: { blockingTaskIds: deps.blockingTaskIds } });
+      } else if (current.role === "integrator") {
+        this.integrations.completeValidation(runId, outcome);
       } else if (current.role === "qa") {
         const qa = this.getQARunByAgentRunId(runId);
         if (qa) {

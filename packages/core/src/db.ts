@@ -296,6 +296,36 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE completion_buffer ADD COLUMN result_valid INTEGER NOT NULL DEFAULT 1;
     `,
   },
+  {
+    version: 13,
+    name: "013_integration_domain",
+    sql: `
+      CREATE TABLE integrations (
+        id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), target_ref TEXT NOT NULL,
+        source_commit TEXT NOT NULL, status TEXT NOT NULL, request_key TEXT UNIQUE, request_hash TEXT NOT NULL,
+        record_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE INDEX integrations_queue ON integrations(status, created_at);
+      CREATE INDEX integrations_source ON integrations(task_id, target_ref, source_commit, status);
+      CREATE TABLE integration_validations (
+        id TEXT PRIMARY KEY, integration_id TEXT NOT NULL UNIQUE REFERENCES integrations(id),
+        run_id TEXT NOT NULL UNIQUE REFERENCES agent_runs(id), candidate_key TEXT NOT NULL,
+        record_json TEXT NOT NULL
+      );
+      CREATE TABLE integration_approvals (
+        id TEXT PRIMARY KEY, integration_id TEXT NOT NULL UNIQUE REFERENCES integrations(id),
+        validation_id TEXT NOT NULL REFERENCES integration_validations(id), record_json TEXT NOT NULL
+      );
+      CREATE TABLE integration_deliveries (
+        integration_id TEXT PRIMARY KEY REFERENCES integrations(id), record_json TEXT NOT NULL
+      );
+    `,
+  },
+  {
+    version: 14,
+    name: "014_qa_specification_binding",
+    sql: `ALTER TABLE qa_runs ADD COLUMN specification_key TEXT;`,
+  },
 ];
 
 export type IssueQDatabase = Database.Database;

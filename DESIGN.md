@@ -231,7 +231,8 @@ stateDiagram-v2
 | `read_sets` | `id`, `task_id`, `artifact_id`, `snapshot_id`, `resource_uri`, `resource_hash`, `importance` (`critical \| medium \| low`), `read_policy` (`eager \| selective \| deferred`) | 产物级读取依赖集合 |
 | `agent_runs` | `id`, `task_id`, `role`, `adapter`, `status`, `worktree_path`, `base_snapshot_id`, `output_commit`, `pid`, `lease_expires_at`, `heartbeat_at`, `exit_code`, `log_path`, `result_json` | Worker 执行记录 |
 | `qa_runs` | `id`, `task_id`, `agent_run_id`, `target_commit`, `phase` (`task_qa \| integration_qa`), `status`, `summary`, `report_path` | 验证历史 |
-| `integration_requests` | `id`, `task_id`, `source_commit`, `target_branch`, `merge_candidate_commit`, `status` (`QUEUED \| CHECKING \| WAITING_APPROVAL \| MERGED \| CONFLICT \| FAILED`), `approved_by` | 集成队列与审批证据 |
+| `integrations` | source / QA / 规格 / 依赖版本、target Ref、候选与独立状态记录 | 持久化集成请求与候选 |
+| `integration_validations` / `integration_approvals` / `integration_deliveries` | Run / candidate / CI 结果精确绑定、审批、CAS 旧值与 receipt | 不可变验证、审批证据与副作用恢复意图 |
 | `event_cursors` | `cursor_name (PK)`, `last_seq`, `updated_at` | 客户端事件消费位点 |
 
 ---
@@ -282,11 +283,11 @@ Scheduler 以事件驱动 + 定时 Tick（例如每 1s）运行，完全确定�
 - **Git Ref 锚定与 Worktree GC**：
   - Worker 在 detached HEAD Worktree 中产出的 Commit 若在 Worktree 清理后无引用指向，会被 `git gc` 回收。
   - 每次捕获到新 `outputCommit` 后，`@issueq/git` 自动写入内部引用 `refs/issueq/runs/<runId>`（并更新任务最新指针 `refs/issueq/tasks/<taskId>`），确保 Worktree 安全清理后 Commit 依然永久可寻址；待任务 `DONE` 或 `CANCELLED` 后由 GC 策略统一回收过期 Worktree 与临时 ref。
-- **依赖顺序退休（而非全局 TODO 顺序）**：相互无依赖的已完成任务通过 QA 后即可独立进入 `Integration Queue`；存在共享依赖或冲突风险的任务按 `integration` 依赖顺序排队。
+- **依赖顺序退休（而非全局 TODO 顺序）**：无依赖任务可独立交付；action 和 integration 上游必须已在相同目标交付匹配 source 版本，且目标仍含该交付。Task DONE 不是某目标交付证据；独立 Integration 记录支持多目标。
 - **目标分支保护与两阶段验证**：Task 自身 `QA_PASSED` 仅证明其在各自 Base Commit 上正确。进入集成时：
-  1. 在临时集成 Worktree 中将 `source_commit` rebase/merge 到最新 `target_branch`（默认推荐使用独立集成分支如 `issueq/integration`；若配置直接合入主分支，须校验主工作区 clean，避免污染用户正在编辑的本地工作树），生成 `merge_candidate_commit`；
-  2. 检测冲突并执行集成 CI / 合并候选验证；若发生合并冲突，生成冲突报告并按策略路由回 `REPAIRING` 或升级人工处理；
-  3. 根据策略走自动批准或人工审批（`issueq integration approve`），审批通过后快进/合并到目标分支并发布新 Snapshot，触发下游依赖解锁。
+  1. 从明确的 target Ref 基线构建不可变 merge candidate，隔离 Worktree 验证；首版要求主工作区 clean，拒绝任何已 checkout 的目标（默认 `refs/heads/issueq/integration`），不移动用户索引 / 文件；
+  2. 在隔离工作区执行显式 CI argv；冲突、失败或修改候选的 CI 保留报告并升级人工，不自动更改主工作区；
+  3. 默认人工审批绑定 source / target / candidate / CI。持久化 intent 后，Git 单事务执行目标 CAS 与 receipt 创建，再原子发布 Snapshot / DONE；互斥 Worker 完成投影，按 receipt 恢复崩溃窗口，不以相同目标值推断成功。详见 `docs/INTEGRATION.md`。
 
 ### 5.4 异构 Agent Adapter
 
@@ -376,7 +377,8 @@ export interface AgentAdapter {
 | `qa.submit` | `issueq qa submit <taskId>` | `qa_submit` | 异步（返回 `qaRunId`） |
 | `event.read` | `issueq event read` | `event_read` | 同步 |
 | `integration.request` | `issueq integration request <taskId>` | `integration_request` | 异步 |
-| `integration.approve` | `issueq integration approve <reqId>` | `integration_approve` | 同步 |
+| `integration.get/list` | `issueq integration status/list` | `integration_get/list` | 同步 / 离线只读 |
+| `integration.approve` | `issueq integration approve <reqId>` | `integration_approve` | 同步接受审批，异步交付 |
 
 ### 6.2 CLI 机器可读契约
 

@@ -7,14 +7,19 @@ const execFileAsync = promisify(execFile);
 export async function runGit(
   cwd: string,
   args: readonly string[],
-  options: { env?: Record<string, string> } = {},
+  options: { env?: Record<string, string>; input?: string } = {},
 ): Promise<{ stdout: string; stderr: string }> {
   try {
-    const res = await execFileAsync("git", [...args], {
+    const execution = execFileAsync("git", [...args], {
       cwd,
       maxBuffer: 10 * 1024 * 1024,
       ...(options.env ? { env: { ...process.env, ...options.env } } : {}),
     });
+    if (options.input !== undefined) {
+      execution.child.stdin?.on("error", () => { /* Git's exit / stderr owns early pipe failures. */ });
+      execution.child.stdin?.end(options.input);
+    }
+    const res = await execution;
     return {
       stdout: res.stdout.trim(),
       stderr: res.stderr.trim(),

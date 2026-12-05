@@ -25,6 +25,10 @@ import {
   GcInputSchema,
   ArtifactRegisterInputSchema,
   CompletionListInputSchema,
+  IntegrationRequestInputSchema,
+  IntegrationGetInputSchema,
+  IntegrationListInputSchema,
+  IntegrationApproveInputSchema,
   EventReadInputSchema,
   IssueQError,
   JsonRpcRequestSchema,
@@ -75,6 +79,7 @@ import {
   CliAgentAdapter,
   MockAdapter,
   ShellAdapter,
+  CiAdapter,
   parseStructuredCliOutput,
   type AgentRunHandle,
   type AgentRunResult,
@@ -89,6 +94,8 @@ import {
 import { SchedulerLoop } from "./scheduler-loop.js";
 import { prepareActionInput, verifyActionArtifacts } from "./action-input.js";
 import { collectGarbage, getStorageStatus, refreshWorktreeAccounting } from "./maintenance.js";
+import { IntegrationCoordinator } from "./integration.js";
+import type { IntegrationRecord } from "@issueq/protocol";
 
 export interface SupervisorSchedulerOptions {
   enabled?: boolean;
@@ -152,6 +159,9 @@ export class SupervisorDaemon {
   private lockAcquired = false;
   private stopping = false;
   private maintenanceRunning = false;
+  private mutationBarrier: Promise<void> | null = null;
+  private readonly rpcMutations = new Set<Promise<unknown>>();
+  private readonly integrationCoordinator: IntegrationCoordinator;
 
   constructor(options: SupervisorOptions) {
     this.service = IssueQService.open(options.repoRoot);
@@ -193,6 +203,11 @@ export class SupervisorDaemon {
         options.scheduler?.speculativeBudget ?? config.scheduler.speculativeBudget,
     });
 
+    this.integrationCoordinator = new IntegrationCoordinator(this.service, this.scoreboard, {
+      launchCi: record => this.launchIntegrationCi(record), cleanupWorktree: workspace => this.cleanupWorktreeBestEffort(workspace),
+      exclusive: operation => this.exclusiveMutation(operation), stopping: () => this.stopping || this.maintenanceRunning,
+    });
+
     this.schedulerLoop = new SchedulerLoop({
       service: this.service,
       scoreboard: this.scoreboard,
@@ -208,6 +223,7 @@ export class SupervisorDaemon {
         config.scheduler.speculativeBudget,
       needsWorktree: this.schedulerCreateWorktree,
       validateReadyPreparations: async () => {
+        if (this.maintenanceRunning) return 0;
         this.service.reconcileResultValidity();
         await this.reconcileInvalidResultWorkers();
         await this.reconcileStaleQaWorkers();
@@ -291,6 +307,7 @@ export class SupervisorDaemon {
       });
 
       this.startBackgroundLoops();
+      void this.integrationCoordinator.drain();
       if (this.schedulerLoop.getState().enabled) {
         this.schedulerLoop.start();
       }
@@ -325,6 +342,7 @@ export class SupervisorDaemon {
       this.interruptRun(run.id, "CANCELLED", "Supervisor stopped gracefully", "supervisor_stop")));
     await Promise.allSettled([...this.launchPromises.values()]);
     await Promise.allSettled([...this.finalizations.values()]);
+    await this.integrationCoordinator.wait();
     this.activeRuns.clear();
     this.scoreboard.clear();
 
@@ -372,7 +390,8 @@ export class SupervisorDaemon {
   }
 
   private async checkExpiredLeases(): Promise<void> {
-    if (this.stopping) return;
+    if (this.stopping || this.maintenanceRunning) return;
+    void this.integrationCoordinator.drain();
     this.service.reconcileResultValidity();
     await this.reconcileInvalidResultWorkers();
     await this.reconcileStaleQaWorkers();
@@ -576,7 +595,7 @@ export class SupervisorDaemon {
     // Terminal pins / temporary worktrees can be left behind by pre-R6 versions or cleanup crashes.
     for (const run of this.service.listTerminalRuns()) {
       this.service.releaseRunSnapshot(run.id);
-      if ((run.role === "qa" || run.role === "prep" || run.status !== "COMPLETED") && run.worktreePath && run.worktreePath !== this.service.paths.repoRoot) {
+      if ((run.role === "qa" || run.role === "prep" || run.role === "integrator" || run.status !== "COMPLETED") && run.worktreePath && run.worktreePath !== this.service.paths.repoRoot) {
         await this.cleanupWorktreeBestEffort(run.worktreePath);
       }
     }
@@ -657,19 +676,37 @@ export class SupervisorDaemon {
     }
   }
 
-  private async dispatch(method: string, params: unknown): Promise<unknown> {
-    if (this.maintenanceRunning && !["daemon.status", "workflow.status", "config.show", "config.validate", "run.status", "task.get", "task.list", "qa.get", "qa.list", "snapshot.get", "snapshot.list", "artifact.list", "scheduler.status"].includes(method)) {
+  private dispatch(method: string, params: unknown): Promise<unknown> {
+    const readonly = ["daemon.status", "workflow.status", "config.show", "config.validate", "run.status", "task.get", "task.list", "qa.get", "qa.list", "snapshot.get", "snapshot.list", "artifact.list", "scheduler.status", "integration.get", "integration.list"].includes(method);
+    if (!readonly && this.maintenanceRunning) return Promise.reject(new IssueQError("RESOURCE_LIMIT", "Maintenance or delivery is applying; retry after mutation barrier"));
+    const promise = this.dispatchMethod(method, params);
+    if (!readonly) {
+      this.rpcMutations.add(promise);
+      void promise.finally(() => this.rpcMutations.delete(promise)).catch(() => {});
+    }
+    return promise;
+  }
+
+  /** Existing operations drain; new RPC writes reject and new Worker projections wait for release. */
+  private async exclusiveMutation<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.maintenanceRunning) throw new IssueQError("RESOURCE_LIMIT", "Another mutation barrier is active");
+    const existing = [...this.rpcMutations, ...this.launchPromises.values(), ...this.finalizations.values()];
+    this.maintenanceRunning = true;
+    let release!: () => void;
+    this.mutationBarrier = new Promise<void>(resolve => { release = resolve; });
+    try { await Promise.allSettled(existing); return await operation(); }
+    finally { this.mutationBarrier = null; this.maintenanceRunning = false; release(); refreshWorktreeAccounting(this.service, this.scoreboard); }
+  }
+
+  private async dispatchMethod(method: string, params: unknown): Promise<unknown> {
+    if (this.maintenanceRunning && !["daemon.status", "workflow.status", "config.show", "config.validate", "run.status", "task.get", "task.list", "qa.get", "qa.list", "snapshot.get", "snapshot.list", "artifact.list", "scheduler.status", "integration.get", "integration.list"].includes(method)) {
       throw new IssueQError("RESOURCE_LIMIT", "GC is applying; retry after maintenance");
     }
     switch (method) {
       case "gc": {
         const { apply } = GcInputSchema.parse(params ?? {});
         if (!apply) return collectGarbage(this.service);
-        this.maintenanceRunning = true;
-        try {
-          await Promise.allSettled([...this.launchPromises.values(), ...this.finalizations.values()]);
-          return await collectGarbage(this.service, true);
-        } finally { this.maintenanceRunning = false; refreshWorktreeAccounting(this.service, this.scoreboard); }
+        return this.exclusiveMutation(() => collectGarbage(this.service, true));
       }
       case "config.validate":
         this.service.readConfig();
@@ -821,6 +858,7 @@ export class SupervisorDaemon {
           activeRuns: this.activeRuns.size,
         };
         const status: WorkflowStatusOutput = {
+          integrations: this.service.integrations.list(),
           automation: this.service.getTaskAutomationStatus(),
           diagnostics: this.service.listDiagnostics(),
           dependencyBlockers: this.service.getDependencyBlockers({ requireQaForDependencies: this.requireQaForDependencies }),
@@ -853,6 +891,29 @@ export class SupervisorDaemon {
       }
       case "qa.list":
         return this.service.listQARuns(QaListInputSchema.parse(params ?? {}));
+      case "integration.request": {
+        const input = IntegrationRequestInputSchema.parse(params);
+        const rootCommit = await getHeadCommit(this.service.paths.repoRoot);
+        if (!rootCommit) throw new IssueQError("GIT_ERROR", "Integration requires a committed Git HEAD");
+        const record = this.service.integrations.request(input, { rootCommit });
+        void this.integrationCoordinator.drain();
+        return record;
+      }
+      case "integration.get":
+        return this.service.integrations.get(IntegrationGetInputSchema.parse(params).integrationId);
+      case "integration.list":
+        return this.service.integrations.list(IntegrationListInputSchema.parse(params ?? {}));
+      case "integration.approve": {
+        const input = IntegrationApproveInputSchema.parse(params);
+        const record = this.service.integrations.get(input.integrationId);
+        if (record.candidate && !record.delivery?.appliedAt) {
+          try { await this.integrationCoordinator.assertTarget(record); }
+          catch (error) { this.service.integrations.fail(record.id, "approval_binding_changed", { message: toIssueQError(error).message }, true); throw error; }
+        }
+        const approved = this.service.integrations.approve(input);
+        void this.integrationCoordinator.drain();
+        return approved;
+      }
       case "event.read":
         return this.service.readEvents(EventReadInputSchema.parse(params ?? {}));
       default:
@@ -1388,6 +1449,39 @@ export class SupervisorDaemon {
     }
   }
 
+  private async launchIntegrationCi(record: IntegrationRecord): Promise<void> {
+    const build = record.build!; const candidate = record.candidate!;
+    const launch = (async () => {
+      let handle: AgentRunHandle | undefined;
+      try {
+        this.assertStartupState(build.runId);
+        this.service.transitionRun(build.runId, "STARTING");
+        const env = this.buildWorkerEnv({ runId: build.runId, taskId: record.taskId, role: "integrator", workspace: build.worktreePath, baseCommit: candidate.commit });
+        handle = await new CiAdapter(record.ciCommand, { killGraceMs: this.killGraceMs }).start({
+          runId: build.runId, taskId: record.taskId, role: "integrator", workspace: build.worktreePath, baseCommit: candidate.commit,
+          snapshotId: candidate.snapshotId, instructions: "", timeoutMs: record.timeoutMs, logPath: build.logPath, env,
+        });
+        this.service.transitionRun(build.runId, "RUNNING", { pid: handle.pid ?? null, leaseExpiresAt: new Date(Date.now() + this.leaseMs).toISOString() });
+        await handle.activate?.(async () => {
+          this.assertStartupState(build.runId);
+          await this.integrationCoordinator.assertTarget(record);
+          if (await getHeadCommit(build.worktreePath) !== candidate.commit) throw new IssueQError("INVALID_INPUT", "CI candidate changed before execution");
+        });
+        this.assertStartupState(build.runId);
+        const entry: ActiveRunEntry = { runId: build.runId, taskId: record.taskId, role: "integrator", handle, workspace: build.worktreePath,
+          createdWorktree: true, baseSnapshotId: candidate.snapshotId, startedAtMs: Date.now(), timeoutMs: record.timeoutMs };
+        this.activeRuns.set(build.runId, entry);
+        this.attachCompletionHandler(entry);
+        return this.service.getRun(build.runId);
+      } catch (error) {
+        await handle?.cancel();
+        throw error;
+      }
+    })();
+    this.launchPromises.set(build.runId, launch);
+    try { await launch; } finally { this.launchPromises.delete(build.runId); }
+  }
+
   private attachCompletionHandler(entry: ActiveRunEntry): void {
     void entry.handle.done
       .then(async (res) => {
@@ -1463,6 +1557,12 @@ export class SupervisorDaemon {
       }
       const manifest = this.readStructuredPrepManifest(entry);
       outcome.preparation = { baseSnapshotId: entry.baseSnapshotId!, manifest: { ...manifest, snapshotId: entry.baseSnapshotId! } };
+    } else if (entry.role === "integrator") {
+      const record = this.service.integrations.forRun(entry.runId);
+      if (record?.validation && record.candidate) {
+        outcome.integration = { integrationId: record.id, validationId: record.validation.id, candidateKey: record.candidate.key,
+          report: await this.integrationCoordinator.validateResult(record, res.exitCode, status === "TIMEOUT", res.summary) };
+      }
     } else if (entry.role === "qa" && entry.qaRunId) {
       const report = status === "TIMEOUT" ? null : this.readStructuredQAReport(entry.qaReportPath);
       const verdict: QAVerdict = status === "TIMEOUT" ? "INCONCLUSIVE" : report?.verdict ?? (current.automatic ? "INCONCLUSIVE" : res.exitCode === 0 ? "PASSED" : "FAILED");
@@ -1488,12 +1588,14 @@ export class SupervisorDaemon {
     if (!this.service.db.open) return Promise.resolve();
     const pending = this.finalizations.get(runId);
     if (pending) return pending;
+    const barrier = this.mutationBarrier;
     const promise = Promise.resolve().then(async () => {
+      await barrier;
       await operation();
     }).finally(async () => {
       const run = this.service.getRun(runId);
       if (!isTerminalAgentRunStatus(run.status)) return; // Keep pending intents, worktrees and pins for replay.
-      if ((run.role === "qa" || run.role === "prep" || run.status !== "COMPLETED") && run.worktreePath && run.worktreePath !== this.service.paths.repoRoot) {
+      if ((run.role === "qa" || run.role === "prep" || run.role === "integrator" || run.status !== "COMPLETED") && run.worktreePath && run.worktreePath !== this.service.paths.repoRoot) {
         await this.cleanupWorktreeBestEffort(run.worktreePath);
       }
       this.releaseRunSnapshotBestEffort(runId);
@@ -1501,6 +1603,7 @@ export class SupervisorDaemon {
       this.scoreboard.release(runId);
       refreshWorktreeAccounting(this.service, this.scoreboard);
       this.schedulerLoop.notify();
+      void this.integrationCoordinator.drain();
     }).finally(() => { this.finalizations.delete(runId); });
     this.finalizations.set(runId, promise);
     return promise;

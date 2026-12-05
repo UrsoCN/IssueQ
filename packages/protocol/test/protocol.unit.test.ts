@@ -1,7 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { CliAdapterTemplateSchema, ERROR_EXIT_CODE, EventTypeSchema, IssueQError, QAReportSchema, QaSubmitInputSchema, RunWaitInputSchema, TaskCreateInputSchema, type TaskCreateInput, okEnvelope } from "@issueq/protocol";
+import { CliAdapterTemplateSchema, ERROR_EXIT_CODE, EventTypeSchema, IssueQError, QAReportSchema, QaSubmitInputSchema, RunWaitInputSchema, TaskCreateInputSchema, type TaskCreateInput, okEnvelope, IntegrationConfigSchema, IntegrationRequestInputSchema, IntegrationApproveInputSchema } from "@issueq/protocol";
 
 describe("@issueq/protocol", () => {
+  it("validates integration refs, exact approval identifiers and bounded literal CI configuration", () => {
+    expect(IntegrationConfigSchema.parse({})).toEqual({ targetRef: "refs/heads/issueq/integration", timeoutMs: 600000 });
+    for (const targetRef of ["HEAD", "refs/remotes/origin/main", "refs/heads/../main", "refs/heads/.hidden", "refs/heads/main.lock", "refs/heads/main@{1}", "refs/heads/main\n"]) {
+      expect(IntegrationRequestInputSchema.safeParse({ taskId: "A", targetRef }).success).toBe(false);
+    }
+    for (const ciCommand of [[], [""], ["   "], ["node", "\0"]]) expect(IntegrationRequestInputSchema.safeParse({ taskId: "A", ciCommand }).success).toBe(false);
+    expect(IntegrationConfigSchema.safeParse({ timeoutMs: 2 ** 31 }).success).toBe(false);
+    expect(IntegrationApproveInputSchema.safeParse({ integrationId: "I", candidateCommit: "c", validationId: "v", approver: " " }).success).toBe(false);
+    expect(IntegrationRequestInputSchema.parse({ taskId: "A", ciCommand: ["node", "{{workspace}};$(echo literal)"] }).ciCommand![1]).toBe("{{workspace}};$(echo literal)");
+  });
   it("applies defaults on TaskCreateInputSchema", () => {
     const input: TaskCreateInput = { title: "Implement auth API" };
     const parsed = TaskCreateInputSchema.parse(input);

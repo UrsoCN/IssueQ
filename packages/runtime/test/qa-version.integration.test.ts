@@ -48,6 +48,19 @@ async function fixture(oldVerdict = "FAILED") {
 }
 
 describe("QA commit and attempt binding", () => {
+  it("marks QA and Completion stale when acceptance criteria change during QA, then permits a fresh attempt", async () => {
+    const { service, controlled, submit, settled, current } = await fixture();
+    const first = await submit(current);
+    service.updateTask({ taskId: "A", acceptanceCriteria: ["new requirement"] });
+    await controlled.complete("A", "qa"); await settled(first.agentRun.id);
+    expect(service.getQARun(first.qaRun.id)).toMatchObject({ status: "STALE", reportedVerdict: "PASSED" });
+    expect(service.listCompletionBuffer()[0]!.qaStatus).toBe("STALE");
+    expect(service.getTask("A").status).toBe("QA_PENDING");
+    const next = await submit(current);
+    await controlled.complete("A", "qa"); await settled(next.agentRun.id);
+    expect(service.getTask("A").status).toBe("QA_PASSED");
+    expect(service.listCompletionBuffer()[0]!.qaStatus).toBe("PASSED");
+  });
   it.each(["PASSED", "FAILED"])("does not let old-commit %s affect the current commit", async (verdict) => {
     const { service, controlled, submit, settled, old } = await fixture(verdict);
     const historical = await submit(old);

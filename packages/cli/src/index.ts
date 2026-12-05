@@ -18,11 +18,15 @@ import {
   ArtifactStatusSchema,
   DependencyStageSchema,
   IssueQError,
+  IntegrationRequestInputSchema,
+  IntegrationApproveInputSchema,
+  IntegrationListInputSchema,
   RunWaitInputSchema,
   TaskStatusSchema,
   TaskAutomationInputSchema,
   TaskRedoInputSchema,
   type AgentRunRecord,
+  type IntegrationRecord,
   type ArtifactRecord,
   type DaemonStatusOutput,
   type EventReadOutput,
@@ -182,6 +186,7 @@ export function createProgram(): Command {
             scoreboard.syncFromActiveRuns(activeRuns, service.paths.repoRoot);
             refreshWorktreeAccounting(service, scoreboard);
             status = {
+              integrations: service.integrations.list(),
               automation: service.getTaskAutomationStatus(),
               diagnostics: service.listDiagnostics(),
               dependencyBlockers: service.getDependencyBlockers({ requireQaForDependencies: cfg.scheduler.requireQaForDependencies }),
@@ -1018,6 +1023,50 @@ export function createProgram(): Command {
         }
       }),
     );
+
+  // --- issueq integration ---
+  const integration = program.command("integration").description("Build, validate, approve and deliver isolated merge candidates");
+  integration.command("request").argument("<taskId>")
+    .option("--target <ref>", "Full local branch ref (default from integration config)")
+    .option("--ci-command <json>", "Explicit CI argv as a JSON array, e.g. '[\"pnpm\",\"test\"]'")
+    .option("--idempotency-key <key>", "Replay the original request")
+    .action(runAction(async (taskId: string, options: { target?: string; ciCommand?: string; idempotencyKey?: string }) => {
+      const globals = getGlobalOpts();
+      let ciCommand: unknown;
+      if (options.ciCommand !== undefined) {
+        try { ciCommand = JSON.parse(options.ciCommand); }
+        catch { throw new IssueQError("INVALID_INPUT", "CI command must be a JSON argv array"); }
+      }
+      const input = IntegrationRequestInputSchema.parse({ taskId, targetRef: options.target, ciCommand, idempotencyKey: options.idempotencyKey });
+      const client = await ensureDaemonRunning(await detectWorkspaceRoot(globals.cwd));
+      printSuccess(await client.call<IntegrationRecord>("integration.request", input), globals, record => `${record.id} [${record.status}] source=${record.sourceCommit} target=${record.targetRef}`);
+    }));
+  integration.command("status").argument("<integrationId>")
+    .action(runAction(async (integrationId: string) => {
+      const globals = getGlobalOpts();
+      const service = IssueQService.open(await detectWorkspaceRoot(globals.cwd), { readonly: true });
+      try { printSuccess(service.integrations.get(integrationId), globals); }
+      finally { service.close(); }
+    }));
+  integration.command("list").option("--task <taskId>").option("--target <ref>").option("--status <status>")
+    .option("-l, --limit <n>", "Max results", Number, 50)
+    .action(runAction(async (options: { task?: string; target?: string; status?: string; limit: number }) => {
+      const globals = getGlobalOpts();
+      const input = IntegrationListInputSchema.parse({ taskId: options.task, targetRef: options.target, status: options.status, limit: options.limit });
+      const service = IssueQService.open(await detectWorkspaceRoot(globals.cwd), { readonly: true });
+      try { printSuccess(service.integrations.list(input), globals); }
+      finally { service.close(); }
+    }));
+  integration.command("approve").argument("<integrationId>")
+    .requiredOption("--candidate <commit>", "Exact validated candidate commit")
+    .requiredOption("--validation <validationId>", "Successful immutable CI result")
+    .requiredOption("--approver <name>", "Explicit approval identity (audit label, not authentication)")
+    .action(runAction(async (integrationId: string, options: { candidate: string; validation: string; approver: string }) => {
+      const globals = getGlobalOpts();
+      const input = IntegrationApproveInputSchema.parse({ integrationId, candidateCommit: options.candidate, validationId: options.validation, approver: options.approver });
+      const client = await ensureDaemonRunning(await detectWorkspaceRoot(globals.cwd));
+      printSuccess(await client.call<IntegrationRecord>("integration.approve", input), globals);
+    }));
 
   // --- issueq scheduler ---
   const scheduler = program

@@ -62,6 +62,32 @@ async function stopTestDaemon(repo: string): Promise<void> {
 }
 
 describe("@issueq/cli cross-process E2E", () => {
+  it("persists integration requests and exposes source-bound online and offline status", async () => {
+    const repo = await makeTempGitRepo();
+    const run = (args: string[], expectFailure = false) => runCliJson([...args, "--cwd", repo, "--json"], { expectFailure });
+    await run(["init"]);
+    await run(["task", "create", "--id", "INTEGRATE", "--title", "Integration"]);
+    const spawned = await run(["run", "spawn", "--task", "INTEGRATE", "--adapter", "shell", "--instructions", "echo output > output.txt; git add output.txt; git commit -m output"]);
+    if (!spawned.body.ok) throw new Error("worker failed");
+    await run(["run", "wait", (spawned.body.data as AgentRunRecord).id, "--timeout", "5000"]);
+    const qa = await run(["qa", "submit", "INTEGRATE"]);
+    if (!qa.body.ok) throw new Error("QA failed");
+    await run(["run", "wait", (qa.body.data as QaSubmitOutput).agentRun.id, "--timeout", "5000"]);
+    expect((await run(["integration", "request", "INTEGRATE"], true)).body).toMatchObject({ ok: false, error: { code: "INVALID_INPUT" } });
+    const args = ["integration", "request", "INTEGRATE", "--ci-command", '["node","-e","process.exit(0)"]', "--idempotency-key", "integration-e2e"];
+    const response = await run(args);
+    expect(response.body).toMatchObject({ ok: true, data: { taskId: "INTEGRATE", targetRef: "refs/heads/issueq/integration" } });
+    if (!response.body.ok) throw new Error("request failed");
+    const integrationId = (response.body.data as { id: string }).id;
+    expect((await run(args)).body).toMatchObject({ ok: true, data: { id: integrationId } });
+    expect((await run(["integration", "status", integrationId])).body).toMatchObject({ ok: true, data: { id: integrationId } });
+    expect((await run(["integration", "list", "--task", "INTEGRATE"])).body).toMatchObject({ ok: true, data: [{ id: integrationId }] });
+    expect((await run(["status"])).body).toMatchObject({ ok: true, data: { integrations: [{ id: integrationId }] } });
+    await stopTestDaemon(repo);
+    expect((await run(["integration", "status", integrationId])).body).toMatchObject({ ok: true, data: { id: integrationId } });
+    expect((await run(["status"])).body).toMatchObject({ ok: true, data: { daemon: { running: false }, integrations: [{ id: integrationId }] } });
+  });
+
   it("exposes invalid results and explicit task redo through the built CLI", async () => {
     const repo = await makeTempGitRepo();
     const run = (args: string[]) => runCliJson([...args, "--cwd", repo, "--json"]);

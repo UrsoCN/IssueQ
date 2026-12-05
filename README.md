@@ -8,7 +8,7 @@ IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU
 
 ---
 
-## 当前状态（0.4 / P1 与 P2 Review 已完成）
+## 当前状态（0.4 基线 / Milestone 3–4 已完成，未发布）
 
 项目已完成 **Milestone 0（最小执行闭环，Tag `0.1`）**、**Milestone 1（乱序任务调度器，Tag `0.2`）** 与 **Milestone 2（两阶段推测准备与 RCU Snapshot，Tag `0.3`）**，详见 `RELEASE_NOTE.md`：
 
@@ -24,7 +24,7 @@ IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU
 - **实施顺序（详见 `TODO.md`）**：
   - Milestone 3：自动 QA/Repair 与下游结果版本保护；Milestone 4：安全集成与交付；Milestone 5：Artifact DAG 与局部重算，测量先于动态推测优化。
 
-开发分支已完成 Milestone 3：可选自动 QA/Repair、任务级暂停 / 恢复 / 预算重置、持久化缺陷与 Repair 输入，以及上游变更后的下游结果失效与 `task redo`；默认不启用自动循环。配置与控制语义见 `docs/CONFIGURATION.md`，Repair 指南见 `skills/issueq-repair/SKILL.md`。该里程碑尚未创建发布 Tag，安全集成交付仍待 Milestone 4。
+开发分支已完成 Milestone 3–4：默认关闭的自动 QA/Repair、持久化缺陷 / 预算及结果版本保护；独立 Integration 队列、隔离候选 CI、精确人工审批与 receipt-backed CAS 交付。46 个测试文件 / 222 个用例及覆盖率门禁通过，未创建新发布 Tag。配置见 `docs/CONFIGURATION.md`，交付 / 升级与未 checkout 本地目标限制见 `docs/INTEGRATION.md`；指南新增 `skills/issueq-repair` 与 `skills/issueq-integrate`。
 
 ---
 

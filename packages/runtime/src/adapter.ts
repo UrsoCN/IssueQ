@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   CliAdapterTemplateSchema,
+  CiCommandSchema,
   IssueQError,
   QAReportSchema,
   PreparedManifestSchema,
@@ -272,12 +273,15 @@ export class ShellAdapter implements AgentAdapter {
 
   private readonly killGraceMs: number;
 
-  constructor(options: ProcessTerminationOptions = {}) {
+  private readonly argv?: readonly string[];
+
+  constructor(options: ProcessTerminationOptions & { argv?: readonly string[] } = {}) {
     this.killGraceMs = options.killGraceMs ?? 1500;
+    this.argv = options.argv;
   }
 
   async start(req: AgentRequest): Promise<AgentRunHandle> {
-    if (!req.instructions.trim()) {
+    if (!this.argv && !req.instructions.trim()) {
       throw new IssueQError(
         "INVALID_INPUT",
         "ShellAdapter requires a command in instructions",
@@ -287,7 +291,7 @@ export class ShellAdapter implements AgentAdapter {
     fs.mkdirSync(path.dirname(req.logPath), { recursive: true });
     const logStream = fs.createWriteStream(req.logPath, { flags: "a" });
 
-    const { child, activate } = spawnManagedWorker(req, "sh", ["-lc", req.instructions],
+    const { child, activate } = spawnManagedWorker(req, this.argv?.[0] ?? "sh", this.argv ? [...this.argv.slice(1)] : ["-lc", req.instructions],
       { ...process.env, ...req.env }, "ignore");
 
     child.stdout?.pipe(logStream);
@@ -367,6 +371,17 @@ export class ShellAdapter implements AgentAdapter {
       },
     };
   }
+}
+
+/** Reuses durable process lifecycle, but argv is executed literally without a shell or prompt rendering. */
+export class CiAdapter implements AgentAdapter {
+  readonly name = "integration-ci";
+  readonly capabilities: readonly AgentRole[] = ["integrator"];
+  private readonly processAdapter: ShellAdapter;
+  constructor(argv: readonly string[], options: ProcessTerminationOptions = {}) {
+    this.processAdapter = new ShellAdapter({ ...options, argv: CiCommandSchema.parse([...argv]) });
+  }
+  start(req: AgentRequest): Promise<AgentRunHandle> { return this.processAdapter.start(req); }
 }
 
 interface ParsedCliOutput {
