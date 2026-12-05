@@ -449,8 +449,7 @@ export class SupervisorDaemon {
     if (manifest.snapshotId !== entry.baseSnapshotId) return fail("Preparation report snapshotId does not match the pinned input");
     const snapshot = this.service.getSnapshot(entry.baseSnapshotId!);
     manifest.read_set = manifest.read_set.map((read) => {
-      const resourceUri = path.posix.normalize(read.resourceUri.replaceAll("\\", "/"));
-      if (path.posix.isAbsolute(resourceUri) || resourceUri === ".." || resourceUri.startsWith("../")) return fail("Read Set paths must be repository-relative", { resourceUri });
+      const resourceUri = read.resourceUri; // PreparationReportSchema canonicalizes all repository paths.
       const hash = snapshot.manifest.files[resourceUri];
       if (read.readPolicy === "eager" && (!hash || (read.resourceHash && read.resourceHash !== hash))) {
         return fail("Read Set hash does not match the pinned Snapshot", { resourceUri, expected: hash, actual: read.resourceHash });

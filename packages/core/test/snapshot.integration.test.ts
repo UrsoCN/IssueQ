@@ -145,7 +145,7 @@ describe("@issueq/core SnapshotManager, Artifacts & ReadSets", () => {
       const prep = service.getTaskPreparation(task.id);
       expect(prep).not.toBeNull();
       expect(prep!.baseSnapshotId).toBe(snap.id);
-      expect(prep!.watchedBoundaries).toEqual(["src/api/"]);
+      expect(prep!.watchedBoundaries).toEqual(["src/api"]);
       expect(prep!.deferredResources).toEqual(["src/api/handler.ts"]);
       expect(prep!.assumptions).toEqual(["API response keeps envelope shape"]);
 

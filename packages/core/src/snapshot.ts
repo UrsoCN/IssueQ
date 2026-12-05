@@ -3,6 +3,7 @@ import {
   ArtifactListInputSchema,
   ArtifactRegisterInputSchema,
   IssueQError,
+  normalizeRepositoryPath,
   PreparedManifestSchema,
   SnapshotCreateInputSchema,
   SnapshotManifestSchema,
@@ -104,7 +105,7 @@ function rowToReadSet(row: ReadSetRow): ReadSetRecord {
     taskId: row.task_id,
     artifactId: row.artifact_id,
     snapshotId: row.snapshot_id,
-    resourceUri: row.resource_uri,
+    resourceUri: normalizeRepositoryPath(row.resource_uri),
     resourceHash: row.resource_hash,
     importance: row.importance,
     readPolicy: row.read_policy,
@@ -120,8 +121,8 @@ function rowToTaskPreparation(row: TaskPreparationRow): TaskPreparationRecord {
     manifest: PreparedManifestSchema.parse(
       JSON.parse(row.manifest_json) as unknown,
     ),
-    watchedBoundaries: JSON.parse(row.watched_boundaries_json) as string[],
-    deferredResources: JSON.parse(row.deferred_resources_json) as string[],
+    watchedBoundaries: (JSON.parse(row.watched_boundaries_json) as string[]).map(normalizeRepositoryPath),
+    deferredResources: (JSON.parse(row.deferred_resources_json) as string[]).map(normalizeRepositoryPath),
     assumptions: JSON.parse(row.assumptions_json) as string[],
     updatedAt: row.updated_at,
   };
@@ -559,6 +560,13 @@ export class SnapshotManager {
     const rows = this.db
       .prepare("SELECT * FROM read_sets WHERE task_id = ? ORDER BY created_at ASC")
       .all(taskId) as ReadSetRow[];
-    return rows.map(rowToReadSet);
+    return rows.map(row => {
+      const record = rowToReadSet(row);
+      // Old rows resolved aliases before canonicalization and could store MISSING.
+      if (row.resource_uri !== record.resourceUri && record.resourceHash === "MISSING") {
+        record.resourceHash = this.getSnapshot(row.snapshot_id).manifest.files[record.resourceUri] ?? "MISSING";
+      }
+      return record;
+    });
   }
 }

@@ -70,7 +70,7 @@
 - [x] **R7.1 / R7.2**：Action 输入清单通过请求对象与 `ISSUEQ_ACTION_INPUT_PATH` 交付；migration 009 保存 SHA-256，执行输入复制并复核产物，刷新 deferred 内容。Worker 指南与 3 个真实文件消费 / 缺失 / 篡改回归通过（全量 27 文件 / 132 用例）。
 - [x] **R8.1 / R8.2**：完整配置 Schema、字段错误与 `config validate / show`；配额热更新，其他配置启动时冻结并显示 restartRequired。9 个配置回归及全量 29 文件 / 141 用例通过，规则见 `docs/CONFIGURATION.md`。
 - [x] **R9.1 / R9.2**：调度扫描与展示 limit 解耦；批量依赖检查、拓扑 bitset fanout 和事件失效缓存；510 个阻塞任务回归通过。1k / 10k 基准见 `benchmarks/README.md`，10k Tick 约 36ms / 8 次 SQL。
-- [ ] **R10.1 / R10.2**：协议入口统一仓库相对路径和根目录边界，兼容旧 Read Set；兑现 requiredArtifactType 的当前版本 / 有效状态检查及阻塞原因。
+- [x] **R10.1 / R10.2**：协议入口统一仓库相对路径和根目录边界，读取时兼容旧 Read Set；requiredArtifactType 检查当前已验证 Prep 或当前任务结果的 VALID 产物，并返回 blockingReasons。路径 / 根边界 / 缺失、无效及旧版本产物回归通过。
 - [ ] **R11.1 / R11.2**：持久化派发 / 验证 / 清理诊断并在 status 展示；统计活跃预留、保留工作区和磁盘占用；提供受 pin / Artifact 保护的保留策略与 GC dry-run / apply。
 - [ ] **R12.1 / R12.2**：迁移升级、旧状态重开、单例启动竞争、进程组 leader 退出后的清理回归；CI 跑全量与 release dry-run，明确平台支持范围。
 - [ ] **0.4 发布准备**：更新设计、使用和发布文档；全量检查、启用的真实 Harness smoke、版本同步、发布提交与本地 `0.4` Tag。
@@ -90,7 +90,7 @@
   - 建议：用分页或面向可调度候选的查询保证完整性，区分展示 limit 与调度范围；增加 1k / 10k 任务 DAG 基准，再按测量结果缓存图结构与 fanout，利用事件失效缓存。
   - 验收：500 个高优先级阻塞任务之后的可运行任务仍能派发；记录 Tick 延迟、SQL 次数与事件循环延迟，周期扫描不影响租约心跳。
 
-- [ ] **R10：统一 Read Set 路径规范，并兑现产物依赖条件（静态审查）**
+- [x] **R10：统一 Read Set 路径规范，并兑现产物依赖条件（已完成）**
   - [recordPreparedManifest](packages/core/src/snapshot.ts#L413) 在原始 resourceUri 上查哈希，[SnapshotValidator](packages/core/src/validator.ts#L115) 再规范路径，两端可能对 `./src/a.ts` 得到不同结果；根目录边界与 `..` 路径也缺少统一约定。[DependencyChecker](packages/core/src/dag.ts#L274) 只按上游 Task 状态判定，没有检查已持久化的 requiredArtifactType。
   - 建议：在协议 / Core 入口统一仓库相对路径规则，持久化与比较使用同一形式；在 Phase 3 中让 requiredArtifactType 检查指定类型产物的存在、版本及有效状态，未支持前显式拒绝该条件。
   - 验收：等价路径不会无故返工，根边界能检测变更；上游 Task 已准备完成但所需 Artifact 缺失或 INVALID 时，下游仍被阻塞并报告原因。

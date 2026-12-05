@@ -4,6 +4,13 @@
 
 ---
 
+## Engineering Checkpoint (2026-12-05) — R10 路径与产物依赖
+
+- 协议统一快照 / Read Set / deferred / boundary 的相对路径，拒绝越界、绝对路径、NUL 与冲突哈希；`.` 表示根边界，旧路径别名在读取时兼容。
+- requiredArtifactType 限定已知类型，要求当前已验证 Preparation 或当前 Task head 结果快照中的 VALID 产物；直接检查与批量调度返回一致的阻塞原因。
+
+---
+
 ## Engineering Checkpoint (2026-12-05) — R9 完整调度与 DAG 成本
 
 - 调度不再受展示 limit 限制；批量刷新依赖状态，使用拓扑 bitset 计算去重 fanout，并按依赖事件 / 外部数据库版本失效缓存。

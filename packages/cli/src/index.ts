@@ -601,7 +601,7 @@ export function createProgram(): Command {
             taskId,
             dependsOnTaskId: cmdOpts.on,
             depStage: DependencyStageSchema.parse(cmdOpts.stage),
-            ...(cmdOpts.artifact ? { requiredArtifactType: cmdOpts.artifact } : {}),
+            ...(cmdOpts.artifact ? { requiredArtifactType: ArtifactKindSchema.parse(cmdOpts.artifact) } : {}),
           };
 
           const client = await getRunningDaemonClient(repoRoot);

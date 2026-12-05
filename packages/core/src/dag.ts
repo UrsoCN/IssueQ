@@ -230,6 +230,18 @@ const fanoutCache = new WeakMap<IssueQDatabase, { revision: string; counts: Map<
 
 export class DependencyChecker {
   private batch?: Map<string, Array<TaskDependencyRow & { upstream_status: TaskStatus }>>;
+  private availableArtifacts?: Set<string>;
+
+  private loadCurrentArtifacts(): Set<string> {
+    const rows = this.db.prepare(`SELECT DISTINCT a.task_id, a.kind FROM artifacts a
+      JOIN tasks t ON t.id = a.task_id JOIN snapshots s ON s.id = a.snapshot_id
+      LEFT JOIN task_preparations p ON p.task_id = a.task_id
+      WHERE a.status = 'VALID' AND (
+        (a.snapshot_id = p.base_snapshot_id AND p.validated_snapshot_id IS NOT NULL)
+        OR (s.kind = 'task_result' AND s.git_commit = t.head_commit)
+      )`).all() as Array<{ task_id: string; kind: string }>;
+    return new Set(rows.map(row => JSON.stringify([row.task_id, row.kind])));
+  }
 
   /** One consistent status snapshot for one synchronous scheduling pass. */
   prepareBatch(): this {
@@ -241,6 +253,7 @@ export class DependencyChecker {
       if (!this.batch.has(key)) this.batch.set(key, []);
       this.batch.get(key)!.push(row);
     }
+    this.availableArtifacts = rows.some(row => row.required_artifact_type) ? this.loadCurrentArtifacts() : new Set();
     return this;
   }
   constructor(
@@ -323,11 +336,17 @@ export class DependencyChecker {
 
     const dependencies: TaskDependencyRecord[] = [];
     const blockingTaskIds: string[] = [];
+    const blockingReasons: TaskDependencyCheckOutput["blockingReasons"] = [];
+    const availableArtifacts = this.availableArtifacts ?? (rows.some(row => row.required_artifact_type) ? this.loadCurrentArtifacts() : new Set<string>());
 
     for (const row of rows) {
       dependencies.push(rowToDependency(row));
       if (!isStatusSatisfyingStage(row.upstream_status, stage, this.options)) {
         blockingTaskIds.push(row.depends_on_task_id);
+        blockingReasons.push({ taskId: row.depends_on_task_id, reason: "upstream_status", requiredArtifactType: row.required_artifact_type });
+      } else if (row.required_artifact_type && !availableArtifacts.has(JSON.stringify([row.depends_on_task_id, row.required_artifact_type]))) {
+        blockingTaskIds.push(row.depends_on_task_id);
+        blockingReasons.push({ taskId: row.depends_on_task_id, reason: "required_artifact_unavailable", requiredArtifactType: row.required_artifact_type });
       }
     }
 
@@ -336,6 +355,7 @@ export class DependencyChecker {
       stage,
       satisfied: blockingTaskIds.length === 0,
       blockingTaskIds,
+      blockingReasons,
       dependencies,
     };
   }

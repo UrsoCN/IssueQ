@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { RepositoryPathSchema, RepositoryFileSchema, RepositoryHashesSchema } from "./paths.js";
 import {
   AgentRoleSchema,
   AgentRunStatusSchema,
@@ -107,7 +108,7 @@ export const TaskDepAddInputSchema = z.object({
   taskId: z.string().min(1),
   dependsOnTaskId: z.string().min(1),
   depStage: DependencyStageSchema.default("action"),
-  requiredArtifactType: z.string().min(1).nullable().optional(),
+  requiredArtifactType: ArtifactKindSchema.nullable().optional(),
 });
 export type TaskDepAddInput = z.input<typeof TaskDepAddInputSchema>;
 
@@ -135,6 +136,7 @@ export const TaskDependencyCheckOutputSchema = z.object({
   stage: DependencyStageSchema,
   satisfied: z.boolean(),
   blockingTaskIds: z.array(z.string()),
+  blockingReasons: z.array(z.object({ taskId: z.string(), reason: z.enum(["upstream_status", "required_artifact_unavailable"]), requiredArtifactType: z.string().nullable() })),
   dependencies: z.array(TaskDependencyRecordSchema),
 });
 export type TaskDependencyCheckOutput = z.infer<
@@ -447,8 +449,8 @@ export type WorkflowStatusOutput = z.infer<typeof WorkflowStatusOutputSchema>;
 // --- RCU Snapshots, Artifacts & Read Sets (Phase 2) ---
 
 export const SnapshotManifestSchema = z.object({
-  files: z.record(z.string(), z.string()).default({}),
-  contractHashes: z.record(z.string(), z.string()).default({}),
+  files: RepositoryHashesSchema.default({}),
+  contractHashes: RepositoryHashesSchema.default({}),
   metadata: z.record(z.unknown()).optional(),
 });
 export type SnapshotManifest = z.infer<typeof SnapshotManifestSchema>;
@@ -468,8 +470,8 @@ export type SnapshotRecord = z.infer<typeof SnapshotRecordSchema>;
 export const SnapshotCreateInputSchema = z.object({
   kind: z.enum(["repository", "task_result", "dependency_input"]).default("repository"),
   gitCommit: z.string().min(1),
-  files: z.record(z.string(), z.string()).default({}),
-  contractHashes: z.record(z.string(), z.string()).default({}),
+  files: RepositoryHashesSchema.default({}),
+  contractHashes: RepositoryHashesSchema.default({}),
   metadata: z.record(z.unknown()).optional(),
 });
 export type SnapshotCreateInput = z.input<typeof SnapshotCreateInputSchema>;
@@ -518,7 +520,7 @@ export const ReadSetImportanceSchema = z.enum(["critical", "medium", "low"]);
 export type ReadSetImportance = z.infer<typeof ReadSetImportanceSchema>;
 
 export const ReadSetEntryInputSchema = z.object({
-  resourceUri: z.string().min(1),
+  resourceUri: RepositoryFileSchema,
   resourceHash: z.string().min(1).optional(),
   importance: ReadSetImportanceSchema.default("medium"),
   readPolicy: ReadPolicySchema.default("eager"),
@@ -549,8 +551,8 @@ export const PreparedManifestSchema = z.object({
   snapshotId: z.string().min(1).optional(),
   artifacts: z.array(PreparedManifestArtifactSchema).default([]),
   read_set: z.array(ReadSetEntryInputSchema).default([]),
-  watched_boundaries: z.array(z.string().min(1)).default([]),
-  deferred_resources: z.array(z.string().min(1)).default([]),
+  watched_boundaries: z.array(RepositoryPathSchema).default([]),
+  deferred_resources: z.array(RepositoryFileSchema).default([]),
   assumptions: z.array(z.string().min(1)).default([]),
 });
 export type PreparedManifest = z.infer<typeof PreparedManifestSchema>;

@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { IssueQService } from "@issueq/core";
-import { ActionInputManifestSchema, IssueQError, type ActionInputManifest, type SnapshotRecord } from "@issueq/protocol";
+import { ActionInputManifestSchema, IssueQError, normalizeRepositoryPath, type ActionInputManifest, type SnapshotRecord } from "@issueq/protocol";
 
 const sha256 = (bytes: Buffer): string => crypto.createHash("sha256").update(bytes).digest("hex");
 
@@ -40,8 +40,7 @@ export function prepareActionInput(service: IssueQService, runId: string, snapsh
   });
   const deferred = new Set([...prep.deferredResources, ...service.listReadSets(run.taskId).filter((read) => read.readPolicy === "deferred").map((read) => read.resourceUri)]);
   for (const resource of deferred) {
-    const resourceUri = path.posix.normalize(resource.replaceAll("\\", "/"));
-    if (path.posix.isAbsolute(resourceUri) || resourceUri === ".." || resourceUri.startsWith("../")) throw new IssueQError("INVALID_INPUT", "Deferred resources must be repository-relative", { resourceUri });
+    const resourceUri = normalizeRepositoryPath(resource);
     const resourceHash = snapshot.manifest.files[resourceUri] ?? null;
     let contentPath: string | null = null;
     if (resourceHash) {

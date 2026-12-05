@@ -3,6 +3,7 @@ import type {
   SnapshotRecord,
   TaskPreparationRecord,
 } from "@issueq/protocol";
+import { normalizeRepositoryPath as normalizePath } from "@issueq/protocol";
 
 export interface ValidationDecision {
   valid: boolean;
@@ -20,10 +21,6 @@ const CONTRACT_FILE_PATTERNS: readonly RegExp[] = [
   /\.d\.ts$/i,
 ];
 
-function normalizePath(p: string): string {
-  return p.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+/g, "/");
-}
-
 function parentDir(filePath: string): string | null {
   const norm = normalizePath(filePath);
   const idx = norm.lastIndexOf("/");
@@ -39,7 +36,7 @@ export function isContractOrSharedTypePath(filePath: string): boolean {
 export function matchesBoundary(filePath: string, boundary: string): boolean {
   const normFile = normalizePath(filePath);
   const normBoundary = normalizePath(boundary);
-  if (!normBoundary) return false;
+  if (normBoundary === ".") return true;
   if (normFile === normBoundary) return true;
   const dirPrefix = normBoundary.endsWith("/")
     ? normBoundary
