@@ -1,38 +1,13 @@
 # IssueQ 近期实施计划（TODO）
 
-> 架构与接口约定见 `DESIGN.md`，已完成里程碑记录见 `RELEASE_NOTE.md`（Milestone 0 / Tag `0.1`、Milestone 1 / Tag `0.2` 已归档）。
+> 架构与接口约定见 `DESIGN.md`，已完成里程碑记录见 `RELEASE_NOTE.md`（Milestone 0 / Tag `0.1`、Milestone 1 / Tag `0.2`、Milestone 2 / Tag `0.3` 已归档）。
 > 策略：优先以 **Core + Supervisor Daemon + CLI (`--json`) + Skills** 跑通最小闭环，严格保持交互层薄封装，为后续 MCP / dsh-plugin 留出平滑扩展面。
-
-> **Milestone 1 之后的路线取舍**：若优先尽早在日常开发中形成完整工程闭环，可先将 **Phase 4（基础 QA/Repair 闭环）与 Phase 5（基础安全集成）**前置到 Milestone 2 之前；若优先验证「CPU 乱序 + RCU 推测执行」核心架构构想，则按下方 Milestone 2 → Milestone 3 顺序推进。
-
----
-
-## Milestone 2（Phase 2）：Preparation / Action 两阶段与 RCU Snapshot
-
-**阶段目标**：允许下游任务在依赖未满足时提前做认知准备（Read / Analyze / Plan / Draft），并基于不可变 Snapshot 与 Read Set 在执行前做版本验证。
-
-- [ ] **Snapshot 管理器**
-  - 新增 SQLite 表 `snapshots`、`artifacts`、`read_sets`
-  - 实现 `snapshot_create` / `snapshot_get` 与引用计数（`ref_count`）管理；Writer 发布新 Snapshot 不阻塞旧 Reader
-- [ ] **两阶段状态流转与调度支持**
-  - 启用 `PREPARING -> PREPARED -> WAITING_DEPENDENCY -> VALIDATING -> ACTION_READY / REPREPARING`
-  - Scheduler 支持在 `action` 依赖未满足、但 `prep` 依赖已满足且在 Speculative Budget 内时，提前发射 `prep` Worker
-- [ ] **Read Set、防静默脏读与基础版本验证**
-  - 定义 `PreparedManifest` Schema（包含 `artifacts[]`、`read_set[]`、`watched_boundaries[]`、`deferred_resources[]`、`assumptions[]`）
-  - 新增 CLI 命令：`issueq task prepare`、`issueq task validate`、`issueq artifact register | list`
-  - 实现基础版本验证器：对比 `base_snapshot` 与最新 Snapshot 的文件哈希（支持 `eager` 与 `deferred` 策略），并对同模块契约/公共类型目录变更执行保守校验，防范 LLM 漏报 Read Set 导致的静默脏读
-- [ ] **Preparation Skill**
-  - 编写 `skills/issueq-preparation/SKILL.md`，规范 Agent 如何只读分析、声明 Read Set 与模块边界、标记 Deferred 资源与未验证假设
-- [ ] **验收标准（DoD）**
-  - 模拟 `Task A -> Task B`：在 A 运行期间 B 自动完成 Preparation 并保存 Artifact 与 Read Set；A 完成后触发 B 的 Validation：
-    - 场景 1（A 未改动 B 的 Read Set 与声明边界）：B 直接复用 Preparation 结果进入 `ACTION_READY`
-    - 场景 2（A 改动了 B 的关键资源或契约边界）：B 进入 `REPREPARING` 刷新后再执行
 
 ---
 
 ## Milestone 3（后续阶段规划概要）
 
-待 Milestone 0~2 跑稳后，按以下顺序推进并细化 TODO：
+Milestone 0~2 均已验收落地，后续按以下顺序细化并推进：
 
 - [ ] **Phase 3 — Artifact DAG 与选择性失效（Selective Invalidation）**
   - 产物级依赖图，优先基于确定性文件/目录与显式契约文件哈希（按需接入外部代码图索引，避免在 core 中自研多语言 AST 解析器），只重算受影响的单个认知产物

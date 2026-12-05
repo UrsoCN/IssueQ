@@ -4,6 +4,47 @@
 
 ---
 
+## 0.3 (2026-12-05) — Milestone 2 / Phase 2 两阶段推测准备与 RCU Snapshot
+
+**Checkpoint Tag**：`0.3`（包版本号：`0.3.261205`）
+
+Milestone 2 在乱序任务调度器之上引入了 **Preparation / Action 两阶段执行** 与 **RCU-inspired 不可变 Snapshot** 机制：允许下游任务在 `action` 依赖尚未满足时，基于不可变快照提前完成只读认知准备（分析、规划、草稿与 Read Set 声明），并在上游完成后通过确定性哈希与保守契约边界校验决定直接复用或局部重算。
+
+### 核心交付摘要
+
+- **RCU Snapshot 管理器、Artifact 与 Read Set（`@issueq/git` + `@issueq/protocol` + `@issueq/core`）**
+  - `@issueq/git` 新增基于 `execFile("git", ...)` 的 `captureGitFileHashes`（`git ls-tree -r -z`）与 `listChangedFilesBetweenCommits`。
+  - 追加 SQL Migration `003_milestone2_snapshots_artifacts_readsets`，新增 `snapshots`、`artifacts`、`read_sets`、`task_preparations` 表及 `agent_runs.base_snapshot_id` 列。
+  - 实现 `SnapshotManager`（`packages/core/src/snapshot.ts`）：支持无锁发布不可变 Snapshot（Writer 发布新 Snapshot 绝不阻塞旧 Reader）、`ref_count` 读写引用计数管理与 `gc_eligible` 标记，以及 Artifact 注册与 `PreparedManifest`（`artifacts[]`、`read_set[]`、`watched_boundaries[]`、`deferred_resources[]`、`assumptions[]`）事务化持久化。
+
+- **保守版本验证与防静默脏读（`@issueq/core`）**
+  - 实现 `SnapshotValidator`（`packages/core/src/validator.ts`）与 `IssueQService.validateTaskPreparation`：
+    - 对比 `base_snapshot` 与最新 Snapshot 的文件哈希，支持 `eager`（变更即失效）与 `deferred`（延迟至 Action 阶段刷新，不触发重算）策略。
+    - 校验显式 `watched_boundaries[]`，并对 Read Set 所在模块目录内发生变更的契约/公共类型文件执行保守校验，防范 LLM 漏报 Read Set 导致的静默脏读（Silent Stale Read）。
+    - 验证通过触发 `VALIDATING -> ACTION_READY`（Artifact 置 `VALID`，写入 `VALIDATION_PASSED`）；失效触发 `VALIDATING -> REPREPARING`（Artifact 置 `INVALID`，写入 `VALIDATION_FAILED`）。
+
+- **两阶段调度流转与 Speculative Budget（`@issueq/core` + `@issueq/runtime` + `@issueq/cli`）**
+  - 完整启用 `PREPARING -> PREPARED -> WAITING_DEPENDENCY -> VALIDATING -> ACTION_READY / REPREPARING` 两阶段状态流转。
+  - `ResourceScoreboard` 与 `IssueQueue` 支持 `speculativePrepEnabled` 与 `speculativeBudget`：当 `action` 依赖未满足、`prep` 依赖已满足且在推测预算内时提前发射 `prep` Worker，同时确保 `coding` 与紧急 `REPREPARING` 优先级始终高于新推测准备任务。
+  - `SupervisorDaemon` 在启动与每次 Coding/Repair 捕获新 Commit 时自动发布新 RCU Snapshot，并在 `SchedulerLoop` 中自动对依赖已解锁的 `WAITING_DEPENDENCY` 任务执行版本验证与重算调度。
+  - 新增 `snapshot.create|get|list`、`artifact.register|list`、`task.prepare`、`task.validate` RPC 与对应 CLI 命令（`issueq snapshot ...`、`issueq artifact ...`、`issueq task prepare`、`issueq task validate`）。
+
+- **Preparation Skill（`skills/issueq-preparation/SKILL.md`）**
+  - 新增 `issueq-preparation` Skill，规范 Prep Worker 的只读分析边界、`PreparedManifest` 输出格式、`eager`/`deferred` 读取策略、模块边界声明与未验证假设记录。
+
+### 验证与验收（DoD）
+
+- 通过 12 组 Vitest 测试套件（共 45 个用例），新增 RCU Snapshot 生命周期单测、`SnapshotValidator` 防静默脏读单测、跨进程 CLI `snapshot`/`artifact`/`prepare`/`validate` E2E 测试，以及 **Milestone 2 DoD 端到端测试**（`packages/runtime/test/speculative-e2e.test.ts`）：
+  - **场景 1（干净复用）**：A 运行期间修改无关文件与 `deferred` 资源，B 提前完成 Preparation 并等待；A 完成后自动触发验证通过，B 直接复用结果进入 `ACTION_READY -> EXECUTING`（零重算）。
+  - **场景 2（契约失效与重算）**：A 修改 B 所属模块的契约类型文件（即使未在 `read_set` 显式列举），B 验证捕获边界冲突转入 `REPREPARING`，基于最新 Snapshot 重算并通过验证后自动完成执行。
+  - **Speculative Budget 校验**：多下游任务并发争抢时严格受 `speculativeBudget` 上限约束。
+
+### 下一阶段规划
+
+- **Milestone 3（Phase 3 ~ Phase 6）**：Artifact DAG 与选择性失效（Phase 3）、QA/Repair 自动闭环（Phase 4）、Integration Queue 与安全交付（Phase 5）、推测执行优化与对照评测（Phase 6），详见 `TODO.md`。
+
+---
+
 ## 0.2 (2026-12-05) — Milestone 1 / Phase 1 乱序任务调度器（Out-of-Order Scheduling）
 
 **Checkpoint Tag**：`0.2`（包版本号：`0.2.261205`）

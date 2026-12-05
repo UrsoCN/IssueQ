@@ -8,19 +8,19 @@ IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU
 
 ---
 
-## 当前状态（Milestone 1 / Phase 1 已完成）
+## 当前状态（Milestone 2 / Phase 2 已完成）
 
-项目已完成 **Milestone 0（Phase 0 最小执行闭环，Tag `0.1`）** 与 **Milestone 1（Phase 1 乱序任务调度器，Tag `0.2`）**，详见 `RELEASE_NOTE.md`：
+项目已完成 **Milestone 0（最小执行闭环，Tag `0.1`）**、**Milestone 1（乱序任务调度器，Tag `0.2`）** 与 **Milestone 2（两阶段推测准备与 RCU Snapshot，Tag `0.3`）**，详见 `RELEASE_NOTE.md`：
 
-- **已完成（Milestone 0 + Milestone 1）**：
-  - 统一契约层 `@issueq/protocol`（Zod Schema、领域枚举、统一 JSON 信封、错误码与退出码映射、JSON-RPC 2.0 帧、Task DAG / Scoreboard / Scheduler / Completion Buffer 契约）
-  - 核心引擎层 `@issueq/core`（SQLite WAL + 版本化 SQL Migration、Append-only `EventStore` 幂等键与命名游标、`Task` / `AgentRun` / `QARun` 三套正交状态机、Task DAG 环检测与 `DependencyChecker`、`ResourceScoreboard`、`PriorityCalculator` / `IssueQueue`、`CompletionBuffer` 与事务化 `IssueQService`）
-  - Git 隔离层 `@issueq/git`（基于 `execFile("git", ...)` 的安全封装、`WorktreeManager` 与过期回收、Commit 捕获与 `refs/issueq/*` Ref 锚定）
-  - 运行时层 `@issueq/runtime`（`SupervisorDaemon` 单例锁、Unix Domain Socket JSON-RPC 服务、事件驱动 + 周期 Tick `SchedulerLoop`、三套状态机跨实体联动、独立 QA Worktree 评审闭环、租约心跳与超时强杀、重启期孤儿进程 `SIGTERM -> SIGKILL` 崩溃恢复、`DaemonClient`、`MockAdapter` / `ShellAdapter` / `CliAgentAdapter`）
-  - 命令行层 `@issueq/cli`（`init` / `status` / `daemon` / `task`（含 `dep`） / `scheduler` / `run`（含 `wait`） / `qa` / `event`，支持自动拉起后台 Daemon、运行期 RPC 写路由与 `--json` 结构化输出）
-  - 初版跨 Harness Skills（`skills/issueq-planner`、`skills/issueq-worker`、`skills/issueq-review`）
-- **下一阶段（Milestone 2 — 两阶段推测执行与 RCU Snapshot，或前置 Phase 4/5 闭环，详见 `TODO.md`）**：
-  - Snapshot 管理器、`PREPARING -> PREPARED -> VALIDATING` 两阶段流转、Read Set 防静默脏读校验与 Preparation Skill
+- **已完成（Milestone 0 ~ Milestone 2）**：
+  - 统一契约层 `@issueq/protocol`（Zod Schema、领域枚举、统一 JSON 信封、错误码与退出码映射、JSON-RPC 2.0 帧、Task DAG / Scoreboard / Scheduler / Completion Buffer / Snapshot / Artifact / `PreparedManifest` 契约）
+  - 核心引擎层 `@issueq/core`（SQLite WAL + 版本化 SQL Migration、Append-only `EventStore` 幂等键与命名游标、`Task` / `AgentRun` / `QARun` 三套正交状态机、Task DAG 环检测与 `DependencyChecker`、`ResourceScoreboard`（含 `speculativeBudget`）、`PriorityCalculator` / `IssueQueue`、`CompletionBuffer`、RCU `SnapshotManager`、`SnapshotValidator` 防静默脏读校验器与事务化 `IssueQService`）
+  - Git 隔离层 `@issueq/git`（基于 `execFile("git", ...)` 的安全封装、`WorktreeManager` 与过期回收、Commit 捕获、`refs/issueq/*` Ref 锚定及确定性 Git 文件哈希快照捕获）
+  - 运行时层 `@issueq/runtime`（`SupervisorDaemon` 单例锁、Unix Domain Socket JSON-RPC 服务、事件驱动 + 周期 Tick `SchedulerLoop`、自动 RCU Snapshot 发布与两阶段 Preparation/Validation 调度联动、独立 QA Worktree 评审闭环、租约心跳与超时强杀、重启期孤儿进程 `SIGTERM -> SIGKILL` 崩溃恢复、`DaemonClient`、`MockAdapter` / `ShellAdapter` / `CliAgentAdapter`）
+  - 命令行层 `@issueq/cli`（`init` / `status` / `daemon` / `task`（含 `dep` / `prepare` / `validate`） / `scheduler` / `snapshot` / `artifact` / `run`（含 `wait`） / `qa` / `event`，支持自动拉起后台 Daemon、运行期 RPC 写路由与 `--json` 结构化输出）
+  - 跨 Harness Skills（`skills/issueq-planner`、`skills/issueq-preparation`、`skills/issueq-worker`、`skills/issueq-review`）
+- **下一阶段（Milestone 3 — Phase 3 ~ Phase 6，详见 `TODO.md`）**：
+  - Artifact DAG 与选择性失效（Phase 3）、QA/Repair 自动闭环（Phase 4）、Integration Queue 与安全交付（Phase 5）、推测优化与对照实验（Phase 6）
 
 ---
 
@@ -30,21 +30,22 @@ IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU
 flowchart TB
     subgraph L1["交互与指导层（薄适配层）"]
         direction LR
-        CLI["@issueq/cli<br/>Commander · status / task dep / scheduler<br/>TTY / --json"]
-        Skills["skills/*/SKILL.md<br/>Planner · Worker · Review"]
+        CLI["@issueq/cli<br/>status · task dep/prepare/validate<br/>scheduler · snapshot · artifact · TTY / --json"]
+        Skills["skills/*/SKILL.md<br/>Planner · Preparation · Worker · Review"]
         Future["后续规划扩展<br/>@issueq/mcp · @issueq/dsh-plugin · Harness Hooks"]
     end
 
     subgraph L2["运行时与隔离层"]
         direction LR
         Runtime["@issueq/runtime<br/>SupervisorDaemon · SchedulerLoop · DaemonClient<br/>AdapterRegistry（Mock / Shell / CliAgent）"]
-        Git["@issueq/git<br/>execFile git · WorktreeManager<br/>Commit 捕获与 Ref 锚定"]
+        Git["@issueq/git<br/>execFile git · WorktreeManager<br/>Commit / Ref 锚定 &amp; 文件哈希快照"]
     end
 
     subgraph L3["核心引擎层（@issueq/core）"]
         direction LR
         Service["IssueQService &amp; CompletionBuffer<br/>单事务：写 events + 更新投影表"]
         Sched["Task DAG / DependencyChecker<br/>ResourceScoreboard · PriorityCalculator / IssueQueue"]
+        Spec["RCU SnapshotManager · Artifacts &amp; ReadSet<br/>SnapshotValidator（保守防静默脏读）"]
         Store["三套状态机（Task / AgentRun / QARun）<br/>EventStore（SQLite WAL · 命名游标 · 幂等键）"]
     end
 
@@ -60,10 +61,13 @@ flowchart TB
     Runtime --> Git
     Runtime --> Service
     Runtime --> Sched
+    Runtime --> Spec
     Service --- Store
     Sched --> Service
+    Spec --> Service
     Service --> Protocol
     Sched --> Protocol
+    Spec --> Protocol
     Store --> Protocol
     Git --> Protocol
 
@@ -79,7 +83,7 @@ flowchart TB
 | `packages/git` (`@issueq/git`) | 无 shell 拼接的 Git 基础操作与独立 Worktree 管理（`.issueq/worktrees/`） |
 | `packages/runtime` (`@issueq/runtime`) | 后台常驻 `SupervisorDaemon`、Unix Socket JSON-RPC Server、`DaemonClient` 与 `AgentAdapter` 体系 |
 | `packages/cli` (`@issueq/cli`) | `issueq` 命令行入口、后台 Daemon 自动拉起、TTY 与 `--json` 输出渲染 |
-| `skills/` | 跨 Harness 工作方法规范（`issueq-planner`、`issueq-worker`、`issueq-review`） |
+| `skills/` | 跨 Harness 工作方法规范（`issueq-planner`、`issueq-preparation`、`issueq-worker`、`issueq-review`） |
 
 ### 目标仓库状态目录（`.issueq/`）
 
