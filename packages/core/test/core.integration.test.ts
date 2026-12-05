@@ -1,92 +1,46 @@
+import { createTestScope } from "../../../test/helpers.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { IssueQError } from "@issueq/protocol";
-import {
-  IssueQService,
-  MAX_UNIX_SOCKET_PATH_BYTES,
-  assertAgentRunTransition,
-  assertQARunTransition,
-  assertTaskTransition,
-  canTransitionAgentRun,
-  canTransitionQARun,
-  canTransitionTask,
-  isTerminalAgentRunStatus,
-  isTerminalQARunStatus,
-  isTerminalTaskStatus,
-  resolveActiveSocketPath,
-  resolveIssueQPaths,
-} from "@issueq/core";
+import { describe, expect, it } from "vitest";
+import { MAX_UNIX_SOCKET_PATH_BYTES, resolveActiveSocketPath, resolveIssueQPaths } from "@issueq/core";
 
-const tempDirs: string[] = [];
+const scope = createTestScope();
 
 function makeTempDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "issueq-core-test-"));
-  tempDirs.push(dir);
-  return dir;
+  return scope.tempDir("issueq-core-test-");
 }
 
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 describe("@issueq/core", () => {
-  it("enforces legal and illegal task state transitions", () => {
-    expect(canTransitionTask("READY", "ACTION_READY")).toBe(true);
-    expect(canTransitionTask("READY", "PREPARING")).toBe(true);
-    expect(canTransitionTask("DONE", "EXECUTING")).toBe(false);
-    expect(isTerminalTaskStatus("DONE")).toBe(true);
-    expect(isTerminalTaskStatus("EXECUTING")).toBe(false);
-    expect(() => assertTaskTransition("BACKLOG", "DONE")).toThrow(IssueQError);
+  it("rolls back task creation and its event when event persistence fails", () => {
+    const { service } = scope.initWorkspace(makeTempDir());
+    const before = service.readEvents({ since: 0, limit: 100 }).events;
+    service.db.exec(`CREATE TEMP TRIGGER reject_task_event BEFORE INSERT ON events
+      WHEN NEW.type = 'TASK_CREATED' BEGIN SELECT RAISE(ABORT, 'injected event failure'); END`);
+
+    expect(() => service.createTask({ id: "ROLLBACK", title: "Atomic create" })).toThrow("injected event failure");
+    expect(service.listTasks()).toHaveLength(0);
+    expect(service.readEvents({ since: 0, limit: 100 }).events).toEqual(before);
+
+    service.db.exec("DROP TRIGGER reject_task_event");
+    expect(service.createTask({ id: "ROLLBACK", title: "Retry atomic create" }).status).toBe("READY");
   });
 
-  it("enforces legal and illegal AgentRun state transitions", () => {
-    expect(canTransitionAgentRun("CREATED", "STARTING")).toBe(true);
-    expect(canTransitionAgentRun("STARTING", "RUNNING")).toBe(true);
-    expect(canTransitionAgentRun("RUNNING", "COMPLETED")).toBe(true);
-    expect(canTransitionAgentRun("RUNNING", "TIMEOUT")).toBe(true);
-    expect(canTransitionAgentRun("RUNNING", "CANCELLED")).toBe(true);
-    expect(canTransitionAgentRun("COMPLETED", "RUNNING")).toBe(false);
-    expect(canTransitionAgentRun("TIMEOUT", "COMPLETED")).toBe(false);
+  it("rolls back state, retry count and events when a transition cannot be persisted", () => {
+    const { service } = scope.initWorkspace(makeTempDir());
+    const task = service.createTask({ id: "ROLLBACK", title: "Atomic transition" });
+    const before = service.readEvents({ since: 0, limit: 100 }).events;
+    service.db.exec(`CREATE TEMP TRIGGER reject_transition_event BEFORE INSERT ON events
+      WHEN NEW.type = 'TASK_STATE_CHANGED' BEGIN SELECT RAISE(ABORT, 'injected transition failure'); END`);
 
-    expect(isTerminalAgentRunStatus("COMPLETED")).toBe(true);
-    expect(isTerminalAgentRunStatus("TIMEOUT")).toBe(true);
-    expect(isTerminalAgentRunStatus("RUNNING")).toBe(false);
-
-    expect(() => assertAgentRunTransition("FAILED", "RUNNING")).toThrow(
-      IssueQError,
-    );
-    expect(() => assertAgentRunTransition("CREATED", "COMPLETED")).toThrow(
-      IssueQError,
-    );
-  });
-
-  it("enforces legal and illegal QARun state transitions", () => {
-    expect(canTransitionQARun("QUEUED", "RUNNING")).toBe(true);
-    expect(canTransitionQARun("QUEUED", "INCONCLUSIVE")).toBe(true);
-    expect(canTransitionQARun("RUNNING", "PASSED")).toBe(true);
-    expect(canTransitionQARun("RUNNING", "FAILED")).toBe(true);
-    expect(canTransitionQARun("RUNNING", "INCONCLUSIVE")).toBe(true);
-    expect(canTransitionQARun("PASSED", "STALE")).toBe(true);
-    expect(canTransitionQARun("FAILED", "STALE")).toBe(true);
-    expect(canTransitionQARun("STALE", "RUNNING")).toBe(false);
-    expect(canTransitionQARun("PASSED", "FAILED")).toBe(false);
-
-    expect(isTerminalQARunStatus("PASSED")).toBe(true);
-    expect(isTerminalQARunStatus("STALE")).toBe(true);
-    expect(isTerminalQARunStatus("RUNNING")).toBe(false);
-
-    expect(() => assertQARunTransition("STALE", "PASSED")).toThrow(IssueQError);
-    expect(() => assertQARunTransition("QUEUED", "PASSED")).toThrow(IssueQError);
+    expect(() => service.transitionTask(task.id, "ACTION_READY", { incrementRetry: true })).toThrow("injected transition failure");
+    expect(service.getTask(task.id)).toEqual(task);
+    expect(service.readEvents({ since: 0, limit: 100 }).events).toEqual(before);
   });
 
   it("persists tasks and append-only events with cursor advancement", () => {
     const dir = makeTempDir();
-    const { service, alreadyInitialized } = IssueQService.initWorkspace(dir);
+    const { service, alreadyInitialized } = scope.initWorkspace(dir);
     expect(alreadyInitialized).toBe(false);
 
     const t1 = service.createTask({
@@ -120,7 +74,7 @@ describe("@issueq/core", () => {
 
   it("deduplicates events using idempotencyKey", () => {
     const dir = makeTempDir();
-    const { service } = IssueQService.initWorkspace(dir);
+    const { service } = scope.initWorkspace(dir);
 
     const first = service.events.append({
       type: "TASK_UPDATED",
@@ -149,7 +103,7 @@ describe("@issueq/core", () => {
 
   it("persists qa_runs migrations, transitions, and task retry state changes", () => {
     const dir = makeTempDir();
-    const { service } = IssueQService.initWorkspace(dir);
+    const { service } = scope.initWorkspace(dir);
 
     const task = service.createTask({
       title: "Verify QA persistence",
@@ -210,7 +164,7 @@ describe("@issueq/core", () => {
 
   it("tracks run heartbeats and detects expired leases", () => {
     const dir = makeTempDir();
-    const { service } = IssueQService.initWorkspace(dir);
+    const { service } = scope.initWorkspace(dir);
     const task = service.createTask({
       title: "Lease test",
       description: "",

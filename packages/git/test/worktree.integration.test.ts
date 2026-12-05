@@ -1,42 +1,15 @@
+import { createTestGitRepo, createTestScope } from "../../../test/helpers.js";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import {
-  WorktreeManager,
-  anchorRunCommit,
-  captureGitFileHashes,
-  captureWorktreeResult,
-  deleteRef,
-  getHeadCommit,
-  getRepoRoot,
-  isGitRepo,
-  listChangedFilesBetweenCommits,
-  listIssueQRefs,
-  resolveRef,
-  runGit,
-} from "@issueq/git";
+import { describe, expect, it } from "vitest";
+import { WorktreeManager, anchorRunCommit, captureGitFileHashes, captureWorktreeResult, deleteRef, getHeadCommit, getRepoRoot, isGitRepo, listChangedFilesBetweenCommits, listIssueQRefs, resolveRef, runGit } from "@issueq/git";
 
-const tempDirs: string[] = [];
+const scope = createTestScope();
 
 async function makeTempGitRepo(): Promise<string> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "issueq-git-test-"));
-  tempDirs.push(dir);
-  await runGit(dir, ["init"]);
-  await runGit(dir, ["config", "user.email", "test@issueq.local"]);
-  await runGit(dir, ["config", "user.name", "IssueQ Test"]);
-  fs.writeFileSync(path.join(dir, "README.md"), "# Test Repo\n", "utf8");
-  await runGit(dir, ["add", "README.md"]);
-  await runGit(dir, ["commit", "-m", "initial commit"]);
+  const dir = await createTestGitRepo(scope, "issueq-git-test-");
   return dir;
 }
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
 
 describe("@issueq/git", () => {
   it("creates, lists, and removes isolated worktrees", async () => {

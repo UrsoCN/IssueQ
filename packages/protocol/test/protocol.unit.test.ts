@@ -1,19 +1,10 @@
 import { describe, expect, it } from "vitest";
-import {
-  CliAdapterTemplateSchema,
-  ERROR_EXIT_CODE,
-  EventTypeSchema,
-  IssueQError,
-  QAReportSchema,
-  QaSubmitInputSchema,
-  RunWaitInputSchema,
-  TaskCreateInputSchema,
-  okEnvelope,
-} from "@issueq/protocol";
+import { CliAdapterTemplateSchema, ERROR_EXIT_CODE, EventTypeSchema, IssueQError, QAReportSchema, QaSubmitInputSchema, RunWaitInputSchema, TaskCreateInputSchema, type TaskCreateInput, okEnvelope } from "@issueq/protocol";
 
 describe("@issueq/protocol", () => {
   it("applies defaults on TaskCreateInputSchema", () => {
-    const parsed = TaskCreateInputSchema.parse({ title: "Implement auth API" });
+    const input: TaskCreateInput = { title: "Implement auth API" };
+    const parsed = TaskCreateInputSchema.parse(input);
     expect(parsed.priority).toBe(50);
     expect(parsed.speculativeAllowed).toBe(true);
     expect(parsed.initialStatus).toBe("READY");

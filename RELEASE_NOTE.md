@@ -4,6 +4,18 @@
 
 ---
 
+## Engineering Checkpoint (2026-12-05) — TDD 工作流与测试分层
+
+- Vitest 拆分为 unit / integration / e2e 三个 project；源码测试支持即时 watch，CLI E2E 自动构建并验证生产导出。
+- TypeScript 检查覆盖 TS 测试、共用 fixture 与 Vitest 配置；修正 `TaskCreateInput` 的类型，使 Schema 默认字段在原始输入中可省略。
+- 共用临时 Git 仓库、Service / Supervisor 清理和带诊断信息的等待 helper；调度与推测准备通过手动完成的 Adapter 控制顺序。
+- 增加事务回滚、重复配额释放、多读者 snapshot 以及缺失 / 无效 QA 报告的回归验证。
+- 增加 V8 覆盖率与关键模块门槛、GitHub Actions CI，以及 `docs/TESTING.md` 的 Red → Green → Refactor 开发流程。
+- smoke 支撑代码测试重命名为 `agent-smoke-support.unit.test.mjs`，真实 Harness smoke 继续使用独立的 opt-in 入口。
+- 验证：`pnpm test:ci` 与 `pnpm release` 通过，17 个测试文件 / 64 个用例通过；源码 watch 已实测 Red → Green 自动重跑，OpenCode 与 DeepSeek Harness 的真实 Coding → QA 联调均通过。
+
+---
+
 ## 0.3 (2026-12-05) — Milestone 2 / Phase 2 两阶段推测准备与 RCU Snapshot
 
 **Checkpoint Tag**：`0.3`（包版本号：`0.3.261205`）
@@ -34,7 +46,7 @@ Milestone 2 在乱序任务调度器之上引入了 **Preparation / Action 两�
 
 ### 验证与验收（DoD）
 
-- 通过 12 组 Vitest 测试套件（共 45 个用例），新增 RCU Snapshot 生命周期单测、`SnapshotValidator` 防静默脏读单测、跨进程 CLI `snapshot`/`artifact`/`prepare`/`validate` E2E 测试，以及 **Milestone 2 DoD 端到端测试**（`packages/runtime/test/speculative-e2e.test.ts`）：
+- 通过 12 组 Vitest 测试套件（共 45 个用例），新增 RCU Snapshot 生命周期单测、`SnapshotValidator` 防静默脏读单测、跨进程 CLI `snapshot`/`artifact`/`prepare`/`validate` E2E 测试，以及 **Milestone 2 DoD 端到端测试**（现位于 `packages/runtime/test/speculative.integration.test.ts`）：
   - **场景 1（干净复用）**：A 运行期间修改无关文件与 `deferred` 资源，B 提前完成 Preparation 并等待；A 完成后自动触发验证通过，B 直接复用结果进入 `ACTION_READY -> EXECUTING`（零重算）。
   - **场景 2（契约失效与重算）**：A 修改 B 所属模块的契约类型文件（即使未在 `read_set` 显式列举），B 验证捕获边界冲突转入 `REPREPARING`，基于最新 Snapshot 重算并通过验证后自动完成执行。
   - **Speculative Budget 校验**：多下游任务并发争抢时严格受 `speculativeBudget` 上限约束。

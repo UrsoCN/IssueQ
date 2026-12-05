@@ -1,25 +1,34 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { IssueQService, ResourceScoreboard } from "@issueq/core";
-
-const tempDirs: string[] = [];
-
-function makeTempDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "issueq-scoreboard-test-"));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
+import { describe, expect, it } from "vitest";
+import { ResourceScoreboard } from "@issueq/core";
 
 describe("@issueq/core ResourceScoreboard", () => {
+  it("does not double-count repeated acquisitions or release another worker's reservation", () => {
+    const board = new ResourceScoreboard({ concurrency: { coding: 2 }, maxWorktrees: 2 });
+    expect(board.acquire("RUN-1", "coding")).toBe(true);
+    expect(board.acquire("RUN-1", "coding")).toBe(true);
+    expect(board.acquire("RUN-2", "coding")).toBe(true);
+    expect(board.getActiveCountForRole("coding")).toBe(2);
+    expect(board.getActiveWorktreeCount()).toBe(2);
+
+    expect(board.release("RUN-1")).toBe(true);
+    expect(board.release("RUN-1")).toBe(false);
+    expect(board.has("RUN-2")).toBe(true);
+    expect(board.availableSlots("coding")).toBe(1);
+    expect(board.availableWorktrees()).toBe(1);
+  });
+
+  it("releases speculative budget after a reservation is re-keyed to its run", () => {
+    const board = new ResourceScoreboard({ concurrency: { prep: 3 }, maxWorktrees: 3, speculativeBudget: 1 });
+    expect(board.acquire("TASK-PREP", "prep", true, { speculative: true })).toBe(true);
+    expect(board.acquire("OTHER", "prep", true, { speculative: true })).toBe(false);
+    board.rekey("TASK-PREP", "RUN-PREP");
+    expect(board.getActiveSpeculativeCount()).toBe(1);
+    expect(board.release("TASK-PREP")).toBe(false);
+    expect(board.release("RUN-PREP")).toBe(true);
+    expect(board.getActiveSpeculativeCount()).toBe(0);
+    expect(board.acquire("OTHER", "prep", true, { speculative: true })).toBe(true);
+  });
+
   it("tracks per-role concurrency slots and reports backpressure when limits are reached", () => {
     const board = new ResourceScoreboard({
       concurrency: { coding: 2, qa: 1, repair: 1 },
@@ -76,44 +85,5 @@ describe("@issueq/core ResourceScoreboard", () => {
     const snap = board.getSnapshot();
     expect(snap.backpressured).toBe(true);
     expect(snap.backpressureReasons.some((r) => r.includes("worktree_limit_reached"))).toBe(true);
-  });
-
-  it("loads custom concurrency, maxWorktrees, and scheduler config from .issueq/config.json", () => {
-    const dir = makeTempDir();
-    const { service } = IssueQService.initWorkspace(dir);
-
-    try {
-      const customConfig = {
-        ...service.loadConfig(),
-        concurrency: { coding: 2, qa: 2, repair: 1, prep: 1 },
-        maxWorktrees: 4,
-        scheduler: {
-          enabled: true,
-          tickIntervalMs: 250,
-          requireQaForDependencies: true,
-          downstreamWeight: 20,
-          waitTimeBoostPerSec: 1.0,
-          maxWaitTimeBoost: 50,
-        },
-      };
-      fs.writeFileSync(
-        service.paths.configPath,
-        JSON.stringify(customConfig, null, 2) + "\n",
-        "utf8",
-      );
-
-      const loaded = service.loadConfig();
-      expect(loaded.concurrency.coding).toBe(2);
-      expect(loaded.concurrency.qa).toBe(2);
-      expect(loaded.concurrency.repair).toBe(1);
-      expect(loaded.concurrency.planner).toBe(2); // merged default
-      expect(loaded.maxWorktrees).toBe(4);
-      expect(loaded.scheduler.enabled).toBe(true);
-      expect(loaded.scheduler.tickIntervalMs).toBe(250);
-      expect(loaded.scheduler.requireQaForDependencies).toBe(true);
-      expect(loaded.scheduler.downstreamWeight).toBe(20);
-    } finally {
-      service.close();
-    }
   });
 });

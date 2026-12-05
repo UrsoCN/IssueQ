@@ -1,75 +1,62 @@
+import { createTestGitRepo, createTestScope, waitFor } from "../../../test/helpers.js";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { IssueQService } from "@issueq/core";
-import { getHeadCommit, resolveRef, runGit } from "@issueq/git";
-import {
-  IssueQError,
-  type AgentRunRecord,
-  type DaemonStatusOutput,
-  type QaSubmitOutput,
-  type QARunRecord,
-  type TaskRecord,
-} from "@issueq/protocol";
-import {
-  AdapterRegistry,
-  CliAgentAdapter,
-  DaemonClient,
-  MockAdapter,
-  ShellAdapter,
-  SupervisorDaemon,
-  isProcessAlive,
-} from "@issueq/runtime";
+import { describe, expect, it } from "vitest";
+import { getHeadCommit, resolveRef } from "@issueq/git";
+import { IssueQError, type AgentRunRecord, type DaemonStatusOutput, type QaSubmitOutput, type QARunRecord, type TaskRecord, type WorkflowStatusOutput } from "@issueq/protocol";
+import { AdapterRegistry, CliAgentAdapter, DaemonClient, MockAdapter, ShellAdapter, SupervisorDaemon, isProcessAlive } from "@issueq/runtime";
 
-const tempDirs: string[] = [];
+const scope = createTestScope();
 
 function makeTempDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "issueq-runtime-test-"));
-  tempDirs.push(dir);
-  return dir;
+  return scope.tempDir("issueq-runtime-test-");
 }
 
 async function makeTempGitRepo(): Promise<string> {
-  const dir = makeTempDir();
-  await runGit(dir, ["init"]);
-  await runGit(dir, ["config", "user.email", "test@issueq.local"]);
-  await runGit(dir, ["config", "user.name", "IssueQ Test"]);
-  fs.writeFileSync(path.join(dir, "README.md"), "# Test Repo\n", "utf8");
-  await runGit(dir, ["add", "README.md"]);
-  await runGit(dir, ["commit", "-m", "initial commit"]);
+  const dir = await createTestGitRepo(scope, "issueq-runtime-test-");
   return dir;
 }
 
-async function waitFor<T>(
-  fn: () => Promise<T>,
-  predicate: (value: T) => boolean,
-  timeoutMs = 5000,
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  let last = await fn();
-  while (!predicate(last) && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 40));
-    last = await fn();
-  }
-  return last;
-}
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 describe("@issueq/runtime", () => {
+  it.each([
+    { label: "missing", instructions: "true" },
+    { label: "malformed", instructions: `node -e 'require("node:fs").writeFileSync(process.env.ISSUEQ_QA_REPORT_PATH, "not-json")'` },
+  ])("falls back to exit code for a $label QA report and releases QA capacity", async ({ instructions }) => {
+    const repo = await makeTempGitRepo();
+    const { service } = scope.initWorkspace(repo);
+    const task = service.createTask({ title: "QA report validation" });
+    service.transitionTask(task.id, "ACTION_READY");
+    service.transitionTask(task.id, "EXECUTING");
+    service.transitionTask(task.id, "QA_PENDING");
+    service.close();
+    const supervisor = new SupervisorDaemon({ repoRoot: repo, scheduler: { enabled: false } });
+    scope.defer(() => supervisor.stop());
+    await supervisor.start();
+    const client = DaemonClient.forRepo(repo);
+    const submitted = await client.call<QaSubmitOutput>("qa.submit", { taskId: task.id, adapter: "shell", instructions });
+
+    const qa = await waitFor(
+      () => client.call<QARunRecord>("qa.get", { qaRunId: submitted.qaRun.id }),
+      (run) => run.status === "PASSED",
+    );
+    expect(qa.status).toBe("PASSED");
+    expect(qa.reportPath).toBeNull();
+    expect((await client.call<TaskRecord>("task.get", { taskId: task.id })).status).toBe("QA_PASSED");
+    const state = await waitFor(
+      () => client.call<WorkflowStatusOutput>("workflow.status"),
+      (status) => status.activeRuns.length === 0,
+    );
+    expect(state.scoreboard.roles.qa.active).toBe(0);
+  });
+
   it("spawns async mock worker via Supervisor Unix Socket RPC and persists completion", async () => {
     const dir = makeTempDir();
-    const { service } = IssueQService.initWorkspace(dir);
+    const { service } = scope.initWorkspace(dir);
     service.close();
 
     const supervisor = new SupervisorDaemon({ repoRoot: dir });
+    scope.defer(() => supervisor.stop());
     await supervisor.start();
 
     try {
@@ -103,12 +90,13 @@ describe("@issueq/runtime", () => {
   it("drives coding -> commit capture -> ref anchor -> QA_PENDING -> isolated QA -> QA_PASSED", async () => {
     const repo = await makeTempGitRepo();
     const baseCommit = await getHeadCommit(repo);
-    const { service } = IssueQService.initWorkspace(repo, {
+    const { service } = scope.initWorkspace(repo, {
       headCommit: baseCommit,
     });
     service.close();
 
     const supervisor = new SupervisorDaemon({ repoRoot: repo });
+    scope.defer(() => supervisor.stop());
     await supervisor.start();
 
     try {
@@ -197,13 +185,14 @@ describe("@issueq/runtime", () => {
 
   it("handles ShellAdapter timeout with SIGTERM -> SIGKILL escalation and marks TIMEOUT / INCONCLUSIVE", async () => {
     const repo = await makeTempGitRepo();
-    const { service } = IssueQService.initWorkspace(repo);
+    const { service } = scope.initWorkspace(repo);
     service.close();
 
     const supervisor = new SupervisorDaemon({
       repoRoot: repo,
       killGraceMs: 150,
     });
+    scope.defer(() => supervisor.stop());
     await supervisor.start();
 
     try {
@@ -261,7 +250,7 @@ describe("@issueq/runtime", () => {
 
   it("retries coding runs without new commit and blocks task once maxRetries is exceeded", async () => {
     const repo = await makeTempGitRepo();
-    const { service } = IssueQService.initWorkspace(repo);
+    const { service } = scope.initWorkspace(repo);
     // Set maxRetries = 1 so 1st no-commit -> ACTION_READY (retryCount=1), 2nd -> BLOCKED (retryCount=2)
     fs.writeFileSync(
       service.paths.configPath,
@@ -271,6 +260,7 @@ describe("@issueq/runtime", () => {
     service.close();
 
     const supervisor = new SupervisorDaemon({ repoRoot: repo });
+    scope.defer(() => supervisor.stop());
     await supervisor.start();
 
     try {
@@ -321,7 +311,7 @@ describe("@issueq/runtime", () => {
 
   it("runs CliAgentAdapter with templates, stdin instructions, and structured JSON output", async () => {
     const repo = await makeTempGitRepo();
-    const { service } = IssueQService.initWorkspace(repo);
+    const { service } = scope.initWorkspace(repo);
     service.close();
 
     const registry = new AdapterRegistry();
@@ -349,6 +339,7 @@ describe("@issueq/runtime", () => {
       repoRoot: repo,
       adapters: registry,
     });
+    scope.defer(() => supervisor.stop());
     await supervisor.start();
 
     try {
@@ -393,7 +384,7 @@ describe("@issueq/runtime", () => {
 
   it("enforces singleton lock and recovers orphan worker PIDs and active QARuns on startup", async () => {
     const dir = makeTempDir();
-    const { service } = IssueQService.initWorkspace(dir);
+    const { service } = scope.initWorkspace(dir);
 
     const task = service.createTask({
       title: "Orphan recovery task",
@@ -423,6 +414,12 @@ describe("@issueq/runtime", () => {
     });
     orphanChild.unref();
     const orphanPid = orphanChild.pid!;
+    scope.defer(async () => {
+      if (isProcessAlive(orphanPid)) {
+        orphanChild.kill("SIGKILL");
+        await waitFor(() => isProcessAlive(orphanPid), (alive) => !alive, 2_000, "owned orphan worker to exit");
+      }
+    });
     expect(isProcessAlive(orphanPid)).toBe(true);
 
     service.transitionRun(orphanRun.id, "RUNNING", { pid: orphanPid });
@@ -439,6 +436,7 @@ describe("@issueq/runtime", () => {
       repoRoot: dir,
       killGraceMs: 200,
     });
+    scope.defer(() => supervisor1.stop());
     await supervisor1.start();
 
     try {

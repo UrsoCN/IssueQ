@@ -1,28 +1,16 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { IssueQService } from "@issueq/core";
+import { createTestScope } from "../../../test/helpers.js";
+import { describe, expect, it } from "vitest";
 
-const tempDirs: string[] = [];
+const scope = createTestScope();
 
 function makeTempDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "issueq-validator-test-"));
-  tempDirs.push(dir);
-  return dir;
+  return scope.tempDir("issueq-validator-test-");
 }
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
 
 describe("@issueq/core SnapshotValidator & anti-silent-stale-read", () => {
   it("passes validation and transitions to ACTION_READY when only unrelated or deferred resources change", () => {
     const dir = makeTempDir();
-    const { service } = IssueQService.initWorkspace(dir);
+    const { service } = scope.initWorkspace(dir);
 
     try {
       const s1 = service.createSnapshot({
@@ -84,7 +72,7 @@ describe("@issueq/core SnapshotValidator & anti-silent-stale-read", () => {
 
   it("invalidates and transitions to REPREPARING when an eager read_set resource changes", () => {
     const dir = makeTempDir();
-    const { service } = IssueQService.initWorkspace(dir);
+    const { service } = scope.initWorkspace(dir);
 
     try {
       const s1 = service.createSnapshot({
@@ -125,7 +113,7 @@ describe("@issueq/core SnapshotValidator & anti-silent-stale-read", () => {
 
   it("defends against LLM silent stale reads via watched_boundaries and conservative module contract checks", () => {
     const dir = makeTempDir();
-    const { service } = IssueQService.initWorkspace(dir);
+    const { service } = scope.initWorkspace(dir);
 
     try {
       const s1 = service.createSnapshot({

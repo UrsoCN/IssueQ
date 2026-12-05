@@ -64,7 +64,7 @@ export const TaskCreateInputSchema = z.object({
   acceptanceCriteria: z.array(z.string()).default([]),
   initialStatus: z.enum(["BACKLOG", "READY"]).default("READY"),
 });
-export type TaskCreateInput = z.infer<typeof TaskCreateInputSchema>;
+export type TaskCreateInput = z.input<typeof TaskCreateInputSchema>;
 
 export const TaskGetInputSchema = z.object({
   taskId: z.string().min(1),

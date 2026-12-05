@@ -1,33 +1,17 @@
+import { createTestGitRepo, createTestScope, waitFor } from "../../../test/helpers.js";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { getHeadCommit, resolveRef, runGit } from "@issueq/git";
-import type {
-  AgentRunRecord,
-  ArtifactRecord,
-  DaemonStatusOutput,
-  EventReadOutput,
-  QARunRecord,
-  QaSubmitOutput,
-  ResponseEnvelope,
-  SchedulerStateOutput,
-  SnapshotRecord,
-  TaskDependencyCheckOutput,
-  TaskDependencyRecord,
-  TaskRecord,
-  TaskValidationOutput,
-  WorkflowInitOutput,
-  WorkflowStatusOutput,
-} from "@issueq/protocol";
+import type { AgentRunRecord, ArtifactRecord, DaemonStatusOutput, EventReadOutput, QARunRecord, QaSubmitOutput, ResponseEnvelope, SchedulerStateOutput, SnapshotRecord, TaskDependencyCheckOutput, TaskDependencyRecord, TaskRecord, TaskValidationOutput, WorkflowInitOutput, WorkflowStatusOutput } from "@issueq/protocol";
 import { isProcessAlive } from "@issueq/runtime";
 
 const execFileAsync = promisify(execFile);
 const CLI_BIN = path.resolve(import.meta.dirname, "..", "dist", "bin.js");
 
-const tempRepos: string[] = [];
+const scope = createTestScope();
 
 async function runCliJson<T>(
   args: string[],
@@ -58,36 +42,24 @@ async function runCliJson<T>(
 }
 
 async function makeTempGitRepo(): Promise<string> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "issueq-cli-e2e-"));
-  tempRepos.push(dir);
-  await runGit(dir, ["init"]);
-  await runGit(dir, ["config", "user.email", "e2e@issueq.local"]);
-  await runGit(dir, ["config", "user.name", "IssueQ E2E"]);
-  fs.writeFileSync(path.join(dir, "README.md"), "# IssueQ E2E Repo\n", "utf8");
-  await runGit(dir, ["add", "README.md"]);
-  await runGit(dir, ["commit", "-m", "initial commit"]);
+  const dir = await createTestGitRepo(scope, "issueq-cli-e2e-");
+  scope.defer(() => stopTestDaemon(dir));
   return dir;
 }
 
-async function stopDaemonQuietly(repo: string): Promise<void> {
+async function stopTestDaemon(repo: string): Promise<void> {
+  const pidPath = path.join(repo, ".issueq", "supervisor.pid");
+  if (!fs.existsSync(pidPath)) return;
+  const { pid } = JSON.parse(fs.readFileSync(pidPath, "utf8")) as { pid: number };
+  if (!isProcessAlive(pid)) return;
   try {
     await runCliJson(["daemon", "stop", "--cwd", repo, "--json"], {
       expectFailure: true,
     });
-    // Give daemon brief moment to finish shutdown & unlock
-    await new Promise((r) => setTimeout(r, 120));
-  } catch {
-    // Ignore cleanup errors
+  } finally {
+    await waitFor(() => isProcessAlive(pid), (alive) => !alive, 5_000, `test daemon ${pid} to exit`);
   }
 }
-
-afterEach(async () => {
-  while (tempRepos.length > 0) {
-    const repo = tempRepos.pop()!;
-    await stopDaemonQuietly(repo);
-    fs.rmSync(repo, { recursive: true, force: true });
-  }
-});
 
 describe("@issueq/cli cross-process E2E", () => {
   it("runs init -> task create -> async run spawn -> client exit -> run wait -> commit capture -> QA PASSED/FAILED -> event read", async () => {

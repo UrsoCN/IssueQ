@@ -10,7 +10,7 @@ Refer to `DESIGN.md` for the full architecture specification, `TODO.md` for curr
 
 ## Current Status (Milestone 2 / Phase 2 Complete)
 
-The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order task scheduler)**, and **Phase 2 (two-phase Preparation/Action & RCU Snapshot)** across 5 TypeScript workspace packages, 4 `SKILL.md` guides, and 13 Vitest suites (57 tests covering protocol, core, DAG, scoreboard, priority/queue, RCU snapshots, conservative Read Set validation, Git worktree/hashing, Supervisor runtime, out-of-order 5-task DAG E2E, two-phase speculative prep/validation E2E, cross-process CLI E2E + crash recovery, and live-smoke configuration / release gating):
+The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order task scheduler)**, and **Phase 2 (two-phase Preparation/Action & RCU Snapshot)** across 5 TypeScript workspace packages, 4 `SKILL.md` guides, and 17 Vitest suites (64 tests covering protocol, core, DAG, scoreboard, priority/queue, RCU snapshots, conservative Read Set validation, Git worktree/hashing, Supervisor runtime, deterministic out-of-order scheduling and speculative preparation, cross-process CLI E2E + crash recovery, transaction rollback and resource-release regressions, and live-smoke configuration / release gating):
 
 - **Implemented (Milestone 0 — Tag `0.1`)**:
   - Zod protocol schemas, error/exit codes, QA report & CLI adapter config schemas (`@issueq/protocol`).
@@ -36,9 +36,14 @@ Requires Node.js >= 22 and pnpm (managed via `pnpm-workspace.yaml`, with `allowB
 ```bash
 pnpm install              # Install dependencies and build native modules
 pnpm build                # Compile all packages via TypeScript project references
-pnpm typecheck            # Type-check all packages without emitting
+pnpm typecheck            # Type-check production source and TS tests without emitting
 pnpm lint                 # Check ESM .js imports and package layer boundaries
-pnpm test                 # Run all Vitest suites
+pnpm test                 # Build and run all three Vitest projects
+pnpm test:watch           # Watch unit/integration tests against source, without building
+pnpm test:unit            # Pure rules and offline smoke-support tests
+pnpm test:integration     # Real SQLite/Git/runtime integration tests against source
+pnpm test:e2e             # Build and exercise the CLI in child processes
+pnpm test:ci              # Build/typecheck/lint/all tests/coverage thresholds
 pnpm release              # Run build/typecheck/lint/test and sync package.json versions
 pnpm clean                # Remove tsbuildinfo and build outputs
 pnpm issueq --help        # Run the built CLI binary (node packages/cli/dist/bin.js)
@@ -51,11 +56,11 @@ pnpm issueq --help        # Run the built CLI binary (node packages/cli/dist/bin
 Run a single test file or test case:
 
 ```bash
-pnpm vitest run packages/core/test/core.test.ts
+pnpm test:integration packages/core/test/core.integration.test.ts
 pnpm vitest run -t "spawns async mock worker"
 ```
 
-**Important:** Workspace package `exports` resolve to `./dist/index.js`. Always run `pnpm build` after editing source files before running `pnpm test` or invoking `pnpm issueq`.
+**Important:** Unit/integration projects alias workspace packages to `src/index.ts`, so they need no build and watch source changes directly. E2E uses production exports (`./dist/index.js`); `pnpm test` and `pnpm test:e2e` build automatically. Run `pnpm build` before invoking `pnpm issueq` or running raw `pnpm vitest run --project e2e`. See `docs/TESTING.md` for the TDD workflow and coverage limits.
 
 ## High-Level Architecture
 
@@ -109,7 +114,7 @@ Running `issueq init` creates `.issueq/` (gitignored) in the target repository r
 - **Append-only SQL migrations**: Never modify an existing entry in `MIGRATIONS` (`packages/core/src/db.ts`); always append a new numbered migration version.
 - **No shell-interpolated Git calls**: Always route Git commands through `runGit` (`execFile("git", args)`) in `@issueq/git`.
 - **Documentation diagrams**: Prefer **Mermaid** code blocks (` ```mermaid `) over ASCII art for architecture diagrams, dependency graphs, state machines, and sequence flows across repository documentation (`README.md`, `DESIGN.md`, `AGENTS.md`, `docs/`). Reserve plain-text trees for simple directory/file layouts.
-- **Test hygiene**: Create isolated temporary directories/Git repos under `os.tmpdir()` and remove them in `afterEach`. Remember to run `pnpm build && pnpm typecheck && pnpm lint && pnpm test` (or `pnpm release` prior to committing) before finishing changes.
+- **TDD and test hygiene**: Name tests `*.unit.test.ts`, `*.integration.test.ts`, or `*.e2e.test.ts` (offline script tests use `*.unit.test.mjs`). Write a failing behavior test before changing a contract or rule. Use `test/helpers.ts` for isolated temporary repositories, immediate resource registration and reverse-order cleanup; use `ControlledAdapter` for completion ordering and shared `waitFor` for observable state. Keep real signals/processes in integration/E2E tests. Run `pnpm test:ci` (and `pnpm release` prior to committing) before finishing changes.
 
 ## Submission and Release
 

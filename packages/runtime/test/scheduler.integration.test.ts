@@ -1,121 +1,65 @@
+import { createTestGitRepo, createTestScope, waitFor } from "../../../test/helpers.js";
+import { ControlledAdapter } from "../../../test/controlled-adapter.js";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { IssueQService } from "@issueq/core";
+import { describe, expect, it } from "vitest";
 import { getHeadCommit, resolveRef, runGit } from "@issueq/git";
-import type {
-  CompletionBufferEntry,
-  QaSubmitOutput,
-  QARunRecord,
-  TaskRecord,
-  WorkflowStatusOutput,
-} from "@issueq/protocol";
-import {
-  AdapterRegistry,
-  DaemonClient,
-  MockAdapter,
-  ShellAdapter,
-  SupervisorDaemon,
-} from "@issueq/runtime";
+import type { CompletionBufferEntry, QaSubmitOutput, QARunRecord, TaskRecord, WorkflowStatusOutput } from "@issueq/protocol";
+import { AdapterRegistry, DaemonClient, MockAdapter, ShellAdapter, SupervisorDaemon } from "@issueq/runtime";
 
-const tempDirs: string[] = [];
-
-function makeTempDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "issueq-m1-e2e-"));
-  tempDirs.push(dir);
-  return dir;
-}
+const scope = createTestScope();
 
 async function makeTempGitRepo(): Promise<string> {
-  const dir = makeTempDir();
-  await runGit(dir, ["init"]);
-  await runGit(dir, ["config", "user.email", "scheduler@issueq.local"]);
-  await runGit(dir, ["config", "user.name", "IssueQ Scheduler Test"]);
-  fs.writeFileSync(path.join(dir, "README.md"), "# Milestone 1 Test Repo\n", "utf8");
-  await runGit(dir, ["add", "README.md"]);
-  await runGit(dir, ["commit", "-m", "initial commit"]);
+  const dir = await createTestGitRepo(scope, "issueq-scheduler-test-");
   return dir;
 }
 
-async function waitFor<T>(
-  fn: () => Promise<T>,
-  predicate: (value: T) => boolean,
-  timeoutMs = 15_000,
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  let last = await fn();
-  while (!predicate(last) && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 40));
-    last = await fn();
-  }
-  return last;
-}
-
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-describe("Milestone 1 Out-of-Order Scheduler E2E", () => {
-  it("dispatches A/B/D concurrently, completes B/D out-of-order before slow A, auto-triggers C after A, and E after B+C", async () => {
+describe("Milestone 1 Out-of-Order Scheduler Integration", () => {
+  it("dispatches A/B/D concurrently, completes B/D out-of-order before A, auto-triggers C after A, and E after B+C", async () => {
     const repo = await makeTempGitRepo();
     const baseCommit = await getHeadCommit(repo);
-    const { service } = IssueQService.initWorkspace(repo, {
+    const { service } = scope.initWorkspace(repo, {
       headCommit: baseCommit,
     });
     service.close();
 
-    const startedAt = new Map<string, number>();
-    const completedAt = new Map<string, number>();
+    const timeline: string[] = [];
     const startOrder: string[] = [];
     const completionOrder: string[] = [];
     let currentConcurrent = 0;
     let maxConcurrent = 0;
 
-    const delays: Record<string, number> = {
-      A: 450,
-      B: 60,
-      D: 60,
-      C: 60,
-      E: 60,
-    };
-
     const adapters = new AdapterRegistry();
-    adapters.register(
-      new MockAdapter({
-        delayForTask: (req) => {
-          startedAt.set(req.taskId, Date.now());
-          startOrder.push(req.taskId);
-          currentConcurrent += 1;
-          if (currentConcurrent > maxConcurrent) {
-            maxConcurrent = currentConcurrent;
-          }
-          return delays[req.taskId] ?? 50;
-        },
-        onStart: async (req) => {
-          if (req.role === "coding") {
-            const filename = `${req.taskId}.txt`;
-            fs.writeFileSync(
-              path.join(req.workspace, filename),
-              `output from ${req.taskId}\n`,
-              "utf8",
-            );
-            await runGit(req.workspace, ["add", filename]);
-            await runGit(req.workspace, [
-              "commit",
-              "-m",
-              `feat: complete ${req.taskId}`,
-            ]);
-          }
-          completedAt.set(req.taskId, Date.now());
-          completionOrder.push(req.taskId);
-          currentConcurrent -= 1;
-        },
-      }),
-    );
+    const controlled = new ControlledAdapter({
+      onStart: (req) => {
+        timeline.push(`start:${req.taskId}`);
+        startOrder.push(req.taskId);
+        currentConcurrent += 1;
+        if (currentConcurrent > maxConcurrent) {
+          maxConcurrent = currentConcurrent;
+        }
+      },
+      onComplete: async (req) => {
+        if (req.role === "coding") {
+          const filename = `${req.taskId}.txt`;
+          fs.writeFileSync(
+            path.join(req.workspace, filename),
+            `output from ${req.taskId}\n`,
+            "utf8",
+          );
+          await runGit(req.workspace, ["add", filename]);
+          await runGit(req.workspace, [
+            "commit",
+            "-m",
+            `feat: complete ${req.taskId}`,
+          ]);
+        }
+        timeline.push(`complete:${req.taskId}`);
+        completionOrder.push(req.taskId);
+        currentConcurrent -= 1;
+      },
+    });
+    adapters.register(controlled);
 
     const supervisor = new SupervisorDaemon({
       repoRoot: repo,
@@ -126,6 +70,7 @@ describe("Milestone 1 Out-of-Order Scheduler E2E", () => {
         defaultAdapter: "mock",
       },
     });
+    scope.defer(() => supervisor.stop());
     await supervisor.start();
 
     try {
@@ -158,6 +103,24 @@ describe("Milestone 1 Out-of-Order Scheduler E2E", () => {
       // Start SchedulerLoop
       await client.call("scheduler.start");
 
+      await waitFor(() => controlled.requests, (runs) => runs.length === 3, 5_000, "A/B/D to start");
+      expect(new Set(controlled.requests.map((run) => run.taskId))).toEqual(new Set(["A", "B", "D"]));
+      await Promise.all([controlled.complete("B"), controlled.complete("D")]);
+      const beforeA = await waitFor(
+        () => client.call<WorkflowStatusOutput>("workflow.status"),
+        (state) => state.completionBuffer.length === 2,
+      );
+      expect(beforeA.activeRuns.map((run) => run.taskId)).toEqual(["A"]);
+      expect(startOrder).not.toContain("C");
+      expect(startOrder).not.toContain("E");
+
+      await controlled.complete("A");
+      await waitFor(() => controlled.requests, (runs) => runs.some((run) => run.taskId === "C"));
+      expect(startOrder).not.toContain("E");
+      await controlled.complete("C");
+      await waitFor(() => controlled.requests, (runs) => runs.some((run) => run.taskId === "E"));
+      await controlled.complete("E");
+
       // Wait until all 5 tasks complete coding and enter Completion Buffer
       const finalStatus = await waitFor(
         () => client.call<WorkflowStatusOutput>("workflow.status"),
@@ -173,19 +136,19 @@ describe("Milestone 1 Out-of-Order Scheduler E2E", () => {
       expect(new Set(startOrder.slice(0, 3))).toEqual(new Set(["A", "B", "D"]));
       expect(maxConcurrent).toBeGreaterThanOrEqual(3);
 
-      // 2. B and D complete out-of-order before slow A finishes
-      const doneA = completedAt.get("A")!;
-      const doneB = completedAt.get("B")!;
-      const doneC = completedAt.get("C")!;
-      const doneD = completedAt.get("D")!;
+      // 2. B and D complete out-of-order before A finishes
+      const doneA = timeline.indexOf("complete:A");
+      const doneB = timeline.indexOf("complete:B");
+      const doneC = timeline.indexOf("complete:C");
+      const doneD = timeline.indexOf("complete:D");
       expect(doneB).toBeLessThan(doneA);
       expect(doneD).toBeLessThan(doneA);
 
       // 3. C is triggered only after A completes
-      expect(startedAt.get("C")!).toBeGreaterThanOrEqual(doneA);
+      expect(timeline.indexOf("start:C")).toBeGreaterThan(doneA);
 
       // 4. E is triggered only after BOTH B and C complete
-      expect(startedAt.get("E")!).toBeGreaterThanOrEqual(Math.max(doneB, doneC));
+      expect(timeline.indexOf("start:E")).toBeGreaterThan(Math.max(doneB, doneC));
 
       // 5. Completion Buffer reflects out-of-order completion sequence (B/D before A, A before C, C before E)
       const bufferIds = finalStatus.completionBuffer.map((c) => c.taskId);
@@ -213,7 +176,7 @@ describe("Milestone 1 Out-of-Order Scheduler E2E", () => {
   it("enforces coding concurrency limits with backpressure and prioritizes higher-fanout / higher-priority tasks first", async () => {
     const repo = await makeTempGitRepo();
     const baseCommit = await getHeadCommit(repo);
-    const { service } = IssueQService.initWorkspace(repo, {
+    const { service } = scope.initWorkspace(repo, {
       headCommit: baseCommit,
     });
     const cfg = service.loadConfig();
@@ -238,23 +201,21 @@ describe("Milestone 1 Out-of-Order Scheduler E2E", () => {
     let observedBackpressure = false;
 
     const adapters = new AdapterRegistry();
-    adapters.register(
-      new MockAdapter({
-        delayForTask: (req) => {
-          startOrder.push(req.taskId);
-          currentActive += 1;
-          if (currentActive > peakActive) peakActive = currentActive;
-          return 180;
-        },
-        onStart: async (req) => {
-          const filename = `${req.taskId}.txt`;
-          fs.writeFileSync(path.join(req.workspace, filename), req.taskId, "utf8");
-          await runGit(req.workspace, ["add", filename]);
-          await runGit(req.workspace, ["commit", "-m", `feat: ${req.taskId}`]);
-          currentActive -= 1;
-        },
-      }),
-    );
+    const controlled = new ControlledAdapter({
+      onStart: (req) => {
+        startOrder.push(req.taskId);
+        currentActive += 1;
+        if (currentActive > peakActive) peakActive = currentActive;
+      },
+      onComplete: async (req) => {
+        const filename = `${req.taskId}.txt`;
+        fs.writeFileSync(path.join(req.workspace, filename), req.taskId, "utf8");
+        await runGit(req.workspace, ["add", filename]);
+        await runGit(req.workspace, ["commit", "-m", `feat: ${req.taskId}`]);
+        currentActive -= 1;
+      },
+    });
+    adapters.register(controlled);
 
     const supervisor = new SupervisorDaemon({
       repoRoot: repo,
@@ -265,6 +226,7 @@ describe("Milestone 1 Out-of-Order Scheduler E2E", () => {
         defaultAdapter: "mock",
       },
     });
+    scope.defer(() => supervisor.stop());
     await supervisor.start();
 
     try {
@@ -294,6 +256,13 @@ describe("Milestone 1 Out-of-Order Scheduler E2E", () => {
         observedBackpressure = true;
       }
 
+      let completed = 0;
+      while (completed < 7) {
+        const pending = await waitFor(() => controlled.requests, (runs) => runs.length > 0);
+        await Promise.all(pending.map((run) => controlled.complete(run.taskId, run.role)));
+        completed += pending.length;
+      }
+
       const finalStatus = await waitFor(
         () => client.call<WorkflowStatusOutput>("workflow.status"),
         (s) => s.completionBuffer.length === 7 && s.activeRuns.length === 0,
@@ -313,7 +282,7 @@ describe("Milestone 1 Out-of-Order Scheduler E2E", () => {
   it("synchronizes Completion Buffer qaStatus when QA runs pass", async () => {
     const repo = await makeTempGitRepo();
     const baseCommit = await getHeadCommit(repo);
-    const { service } = IssueQService.initWorkspace(repo, {
+    const { service } = scope.initWorkspace(repo, {
       headCommit: baseCommit,
     });
     service.close();
@@ -343,6 +312,7 @@ describe("Milestone 1 Out-of-Order Scheduler E2E", () => {
         defaultAdapter: "mock",
       },
     });
+    scope.defer(() => supervisor.stop());
     await supervisor.start();
 
     try {

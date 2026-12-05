@@ -118,7 +118,17 @@ pnpm typecheck
 pnpm test
 ```
 
-> 提示：Workspace 包通过 `./dist/index.js` 导出，修改源码后请先执行 `pnpm build` 再运行 `pnpm test` 或 `pnpm issueq`。
+日常 TDD 可以使用源码测试的快速反馈入口：
+
+```bash
+pnpm test:watch        # 单元 + 集成测试，直接加载源码
+pnpm test:unit         # 纯规则与脚本支撑代码
+pnpm test:integration  # SQLite / Git / runtime 协作
+pnpm test:e2e          # 自动构建并运行 CLI 跨进程 E2E
+pnpm test:ci           # 完整类型检查、lint、全量测试与覆盖率门槛
+```
+
+测试分层、资源清理、覆盖率与 Red → Green → Refactor 流程见 [测试与 TDD 工作流](docs/TESTING.md)。Workspace 的生产导出仍为 `./dist/index.js`；`pnpm test` 和 `pnpm test:e2e` 自动构建，调用 `pnpm issueq` 前需手动构建。
 
 ### 可选：真实 Agent Smoke Test
 
@@ -220,4 +230,5 @@ pnpm release --dry-run  # 仅运行全部检查并预览目标版本，不改写
 - [DESIGN.md](./DESIGN.md) — 整体分层架构、三套状态机、SQLite 表结构、乱序调度与推测执行设计
 - [TODO.md](./TODO.md) — 分阶段实施路线（Milestone 0 ~ 3 与生态封装）
 - [AGENTS.md](./AGENTS.md) — 面向 Coding Agent 的仓库开发约束与工程约定
+- [docs/TESTING.md](./docs/TESTING.md) — 测试分层、TDD 循环、测试类型检查、覆盖率与 CI
 - [docs/面向Coding_Agent的异步乱序多Agent执行引擎.md](./docs/面向Coding_Agent的异步乱序多Agent执行引擎.md) — 原始概念与理论构想

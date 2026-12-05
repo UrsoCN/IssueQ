@@ -1,0 +1,78 @@
+# IssueQ 测试与 TDD 工作流
+
+IssueQ 的确定性规则通过快速测试驱动开发，SQLite、Git 和进程边界通过集成测试与 E2E 验证。测试预期来自验收条件和架构约束；修改行为前，先写能复现问题的测试并确认它因目标行为失败。
+
+## 测试分层与入口
+
+| 层级 | 文件命名 | 运行入口 | 加载方式 |
+| --- | --- | --- | --- |
+| 单元测试 | `*.unit.test.ts`、`*.unit.test.mjs` | `pnpm test:unit` | Vitest 将 `@issueq/*` 映射到源码 |
+| 集成测试 | `*.integration.test.ts` | `pnpm test:integration` | 源码 + 真实 SQLite、Git、Socket 与子进程 |
+| CLI E2E | `*.e2e.test.ts` | `pnpm test:e2e` | 自动构建，再通过 Node 执行 `dist/bin.js` |
+| 本地全量检查 | 上述全部 | `pnpm test` | 自动构建并运行三个 project |
+| 真实 Harness 联调 | `scripts/agent-smoke.mjs` | 见下文 | 实际 Harness 与模型 API，显式配置启用 |
+
+将纯状态转换、DAG 算法、优先级和资源配额放在单元测试中；事务、快照持久化和 runtime 协作放在集成测试中。CLI E2E 保留完整主流程、错误信封和崩溃恢复，用于验证构建产物及跨进程行为。
+
+QA 回归测试遵循 `DESIGN.md` 的现有契约：优先使用有效结构化报告，缺失或无效报告时回退到退出码；超时、取消、崩溃等无法得到有效结论的情况记录 `INCONCLUSIVE`。
+
+## 日常开发循环
+
+```bash
+# 持续运行源码测试，修改 src 后无需手动 build
+pnpm test:watch
+
+# 聚焦一个行为或一个文件
+pnpm test:watch packages/core/test/state-machine.unit.test.ts
+pnpm test:unit -t "repeated acquisitions"
+pnpm test:integration packages/core/test/validator.integration.test.ts
+
+# TS 测试、fixture 与 Vitest 配置的类型检查
+pnpm typecheck:test
+```
+
+1. **Red**：将一个验收条件写成测试，先运行目标用例，确认失败原因是目标行为不成立，而不是配置、构建或导入错误。
+2. **Green**：按 schema-first 约定从 protocol 到 core，再到 runtime、CLI，实现让目标用例通过的最小改动。
+3. **Refactor**：在测试保持通过时整理代码，补充必要的事务、持久化或进程边界验证。
+4. **验证里程碑**：运行 `pnpm test:ci`；提交前按仓库约定运行 `pnpm release`，仅暂存当前改动并提交。
+
+例如开发 QA/Repair 自动闭环时，先验证同一 QA 失败事件重放不会创建两个 Repair 任务，再验证 runtime 自动调度，最后验证 CLI 可查询结果。预期值应独立表达契约，避免从实现的状态转换表推导测试答案。
+
+`pnpm typecheck` 同时检查生产源码和 TS 测试。`tsconfig.test.json` 使用源码路径映射、`noEmit`，覆盖各包的 TS 测试、共用 helper 和 Vitest 配置；`.mjs` 脚本测试通过 Vitest 执行。
+
+## 异步行为与资源清理
+
+- 使用 `test/helpers.ts` 的 `createTestScope()`：创建临时目录或打开 Service 后立即注册清理；teardown 逆序执行所有清理，即使某项失败，也会继续并报告错误。
+- 使用 `createTestGitRepo()` 创建独立的临时 Git 仓库。测试仓库固定 Git 身份，并禁用个人签名与全局 hooks 对测试的影响。
+- Supervisor 在启动前注册 `scope.defer(() => supervisor.stop())`；测试直接创建的孤儿子进程也必须注册清理。先关闭数据库、进程与 Socket，再删除目录。
+- 使用共用 `waitFor(read, predicate, timeoutMs, description)` 等待可观察状态。到期会报告最后状态；内部等待时间应短于外层测试超时，为清理留出时间。
+- 乱序调度和推测准备使用 `ControlledAdapter`。通过 `complete(taskId, role)` 明确决定 Worker 完成顺序，并在放行下一步前验证当前 Task、Completion Buffer 或运行状态。
+- 时间相关的纯规则使用显式时钟参数，如 `nowMs`。Socket、进程退出、SIGTERM / SIGKILL 与崩溃恢复使用真实进程和真实时间。
+
+## 覆盖率与 CI
+
+```bash
+pnpm test:coverage  # 单元 + 集成测试，生成源码覆盖率
+pnpm test:ci        # build + 全部 typecheck + lint + 全部测试 + 覆盖率门槛
+```
+
+报告位于 `coverage/index.html`，机器可读摘要位于 `coverage/coverage-summary.json`。配置显式包含全部生产源码，未被测试加载的文件也会出现在报告中。CLI 子进程的覆盖率不会自动合并进 Vitest，因此 CLI 源码的低覆盖率需要结合 E2E 结果判断。
+
+当前全局门槛为 statements / lines / branches 65%、functions 85%；状态机、scoreboard 和 validator 有独立且更高的门槛。门槛建立在现有基线上，新行为应补充对应分支测试，避免通过排除文件或降低门槛解决回归。
+
+GitHub Actions 在 push、PR 和手动触发时使用 Node 22、冻结锁文件安装，运行 `pnpm test:ci` 并上传覆盖率报告。CI 不注入真实 Harness 的凭据；真实联调通过下面的显式入口执行。
+
+## Smoke 回归与真实联调
+
+`scripts/test/agent-smoke-support.unit.test.mjs` 是 smoke 支撑代码的本地回归测试：使用伪造凭据和模拟的版本探测、执行函数，验证配置优先级、应用版本、隔离、脱敏、用量解析和 release 错误传播。它属于日常单元测试。
+
+真正的联调入口是 `scripts/agent-smoke.mjs`：让实际 Coding Worker 修复一个有失败测试的临时项目并提交，再让独立 QA Worker 输出报告；同时验证提交 / Ref、工作区隔离及资源释放。
+
+```bash
+pnpm build
+node scripts/agent-smoke.mjs --check
+node scripts/agent-smoke.mjs --platform opencode
+node scripts/agent-smoke.mjs --platform deepseek-harness
+```
+
+`--check` 只检查配置与应用版本，不请求模型。真实联调需要 `DEEPSEEK_API_KEY` 与支持的应用；缺少前提时记录 `SKIPPED`。`pnpm release` 和 `pnpm release --dry-run` 都会运行已配置且可用的真实 smoke；`--dry-run` 仅禁止版本写入，仍会产生 API 用量。已启动的 smoke 失败会阻止版本同步。

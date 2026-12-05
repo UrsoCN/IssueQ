@@ -1,29 +1,31 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { IssueQService } from "@issueq/core";
+import { createTestScope } from "../../../test/helpers.js";
+import { describe, expect, it } from "vitest";
 import { IssueQError } from "@issueq/protocol";
 
-const tempDirs: string[] = [];
+const scope = createTestScope();
 
 function makeTempDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "issueq-snapshot-test-"));
-  tempDirs.push(dir);
-  return dir;
+  return scope.tempDir("issueq-snapshot-test-");
 }
 
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 describe("@issueq/core SnapshotManager, Artifacts & ReadSets", () => {
+  it("keeps a retired snapshot alive until all readers release it and never makes its ref_count negative", () => {
+    const { service } = scope.initWorkspace(makeTempDir());
+    const old = service.createSnapshot({ gitCommit: "1".repeat(40), files: { "src/a.ts": "old" } });
+    service.acquireSnapshot(old.id);
+    service.acquireSnapshot(old.id);
+    const latest = service.createSnapshot({ gitCommit: "2".repeat(40), files: { "src/a.ts": "new" } });
+
+    expect(service.releaseSnapshot(old.id)).toMatchObject({ refCount: 1, gcEligible: false });
+    expect(service.releaseSnapshot(old.id)).toMatchObject({ refCount: 0, gcEligible: true });
+    expect(service.releaseSnapshot(old.id)).toMatchObject({ refCount: 0, gcEligible: true });
+    expect(service.getSnapshot(old.id).manifest.files["src/a.ts"]).toBe("old");
+    expect(service.releaseSnapshot(latest.id)).toMatchObject({ refCount: 0, gcEligible: false });
+  });
+
   it("supports RCU snapshot semantics: publishing new snapshots never blocks active readers and tracks ref_count/gc_eligible", () => {
     const dir = makeTempDir();
-    const { service } = IssueQService.initWorkspace(dir);
+    const { service } = scope.initWorkspace(dir);
 
     try {
       const s1 = service.createSnapshot({
@@ -69,7 +71,7 @@ describe("@issueq/core SnapshotManager, Artifacts & ReadSets", () => {
 
   it("registers artifacts and records PreparedManifest with read_set hash resolution", () => {
     const dir = makeTempDir();
-    const { service } = IssueQService.initWorkspace(dir);
+    const { service } = scope.initWorkspace(dir);
 
     try {
       const snap = service.createSnapshot({

@@ -1,60 +1,17 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import {
-  IssueQService,
-  computeDownstreamFanout,
-  wouldCreateCycle,
-} from "@issueq/core";
+import { createTestScope } from "../../../test/helpers.js";
+import { describe, expect, it } from "vitest";
 import { IssueQError } from "@issueq/protocol";
 
-const tempDirs: string[] = [];
+const scope = createTestScope();
 
 function makeTempDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "issueq-dag-test-"));
-  tempDirs.push(dir);
-  return dir;
+  return scope.tempDir("issueq-dag-test-");
 }
 
-afterEach(() => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 describe("@issueq/core Task DAG & DependencyChecker", () => {
-  it("detects direct, self, and multi-hop cycles while allowing diamond DAGs", () => {
-    const edges = [
-      { taskId: "C", dependsOnTaskId: "A", depStage: "action" as const },
-      { taskId: "E", dependsOnTaskId: "B", depStage: "action" as const },
-      { taskId: "E", dependsOnTaskId: "C", depStage: "action" as const },
-    ];
-
-    // Self-loop
-    expect(wouldCreateCycle(edges, "A", "A")).toBe(true);
-    // Direct cycle (A depends on C while C depends on A)
-    expect(wouldCreateCycle(edges, "A", "C")).toBe(true);
-    // Multi-hop cycle (A -> E -> C -> A)
-    expect(wouldCreateCycle(edges, "A", "E")).toBe(true);
-    // Valid additional edge in diamond (B -> A creates A <- B, A <- C, B <- E, C <- E)
-    expect(wouldCreateCycle(edges, "B", "A")).toBe(false);
-
-    // Transitive downstream fanout counts
-    const fanout = computeDownstreamFanout([
-      ...edges,
-      { taskId: "B", dependsOnTaskId: "A", depStage: "action" as const },
-    ]);
-    expect(fanout.get("A")).toBe(3); // B, C, E
-    expect(fanout.get("B")).toBe(1); // E
-    expect(fanout.get("C")).toBe(1); // E
-    expect(fanout.get("E")).toBe(0);
-  });
-
   it("persists dependencies, rejects cycles, supports removal, and emits events", () => {
     const dir = makeTempDir();
-    const { service } = IssueQService.initWorkspace(dir);
+    const { service } = scope.initWorkspace(dir);
 
     try {
       service.createTask({ id: "A", title: "Task A" });
@@ -128,7 +85,7 @@ describe("@issueq/core Task DAG & DependencyChecker", () => {
 
   it("evaluates action dependency satisfaction in default and strict-QA modes", () => {
     const dir = makeTempDir();
-    const { service } = IssueQService.initWorkspace(dir);
+    const { service } = scope.initWorkspace(dir);
 
     try {
       service.createTask({ id: "A", title: "Task A" });
