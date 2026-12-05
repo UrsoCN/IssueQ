@@ -37,7 +37,10 @@
   - 建议：以 runId 为所有者记录 Snapshot pin，幂等地终结一次；统一清理进程、Task / Run / QA 状态、Completion QA 状态、Worktree 与配额。明确用户取消 Prep 后 Task 的状态和可恢复方式；Graceful Stop 与重启也遵循相同规则。
   - 验收：同快照多个读者中取消一个仅减 1；重复取消、完成与取消竞争、超时后晚到回调不会多释放；无活跃读者时才允许 GC，Task 不遗留在无 Worker 的执行态。
 
-- [ ] **R4：QA 结果必须匹配任务当前提交（已复现）**
+- [x] **R4：QA 结果必须匹配任务当前提交（已复现，已修复）**
+  - 落地：migration 007 持久化 attempt、reportedVerdict 与 Task.currentQaRunId；Core 单事务核对当前提交及有效 attempt 后更新 Task / QARun / Completion。历史 QA 或过期 attempt 记录 STALE 并保留原 verdict；head 变化原子撤销旧 QA，运行异常及取消也通过同一结果入口。
+  - 策略：有效结构化报告优先于退出码（包括两者冲突），报告缺失 / 损坏时按退出码回退，超时 / 取消 / runtime error 为 INCONCLUSIVE。当前 Task 必须有明确 headCommit；无任务提交的独立 QA 不推进 Task。
+  - 回归：旧提交 PASS / FAIL、同提交 attempt 逆序返回、Repair 后旧 QA 晚到、Completion 一致性、报告与退出码冲突；Git HEAD / 短 ref 被规范为实际提交后再比较。
   - 现状：[submitQa](packages/runtime/src/supervisor.ts#L1599) 允许显式选择旧提交，[QA completion](packages/runtime/src/supervisor.ts#L1438) 仅检查 Task 为 `QA_PENDING`。对旧提交提交 `PASSED` 报告，能将 headCommit 已变化的任务推进到 `QA_PASSED`。
   - 建议：保留历史提交 QA 的查询能力，但更新 Task 前必须同时检查 targetCommit、当前 headCommit 和 QA attempt；过期结果标记 `STALE`，不覆盖当前 verdict。明确结构化报告缺失 / 损坏、进程非零退出与报告 verdict 冲突时的处理策略。
   - 验收：旧提交 QA、两个并发 QA 逆序返回、Repair 后旧 QA 晚到，都不会放行或否决当前提交；Completion Buffer 与 Task / QARun 保持一致。

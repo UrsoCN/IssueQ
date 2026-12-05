@@ -4,6 +4,15 @@
 
 ---
 
+## Engineering Checkpoint (2026-12-05) — Review R4 QA 版本门禁
+
+- 持久化当前 QA attempt 和原始 verdict；提交或 attempt 不匹配时记 STALE，禁止旧结果推进 Task 或覆盖当前 Completion。
+- Head 变化撤销旧 QA；所有 QA 完成、异常和启动失败统一通过 Core 结果入口，明确结构化报告优先及退出码回退策略。
+- 8 个回归覆盖旧提交 PASS / FAIL、attempt 逆序、Repair 晚到及报告 / 退出码冲突。
+- 验证：`pnpm test:ci`、`pnpm release` 通过，21 个测试文件 / 91 个用例及覆盖率门槛通过，两个真实 Harness smoke 均通过。
+
+---
+
 ## Engineering Checkpoint (2026-12-05) — Review R3 一次性终结与 Snapshot pin
 
 - Snapshot pin 按 runId 持久化所有权并幂等释放；取消一个 Reader 不影响其他 Reader，也不能通过匿名释放减掉活跃引用。

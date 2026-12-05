@@ -40,6 +40,7 @@ export type DaemonStatusOutput = z.infer<typeof DaemonStatusOutputSchema>;
 // --- Tasks ---
 
 export const TaskRecordSchema = z.object({
+  currentQaRunId: z.string().nullable().optional(),
   id: z.string(),
   title: z.string(),
   description: z.string(),
@@ -193,6 +194,8 @@ export type RunWaitInput = z.infer<typeof RunWaitInputSchema>;
 // --- QA Runs ---
 
 export const QARunRecordSchema = z.object({
+  attempt: z.number().int().positive().default(1),
+  reportedVerdict: z.enum(["PASSED", "FAILED", "INCONCLUSIVE"]).nullable().default(null),
   id: z.string(),
   taskId: z.string(),
   agentRunId: z.string().nullable(),

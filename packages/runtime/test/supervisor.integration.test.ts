@@ -28,7 +28,7 @@ describe("@issueq/runtime", () => {
     const task = service.createTask({ title: "QA report validation" });
     service.transitionTask(task.id, "ACTION_READY");
     service.transitionTask(task.id, "EXECUTING");
-    service.transitionTask(task.id, "QA_PENDING");
+    service.transitionTask(task.id, "QA_PENDING", { headCommit: await getHeadCommit(repo) });
     service.close();
     const supervisor = new SupervisorDaemon({ repoRoot: repo, scheduler: { enabled: false } });
     scope.defer(() => supervisor.stop());
@@ -312,6 +312,10 @@ describe("@issueq/runtime", () => {
   it("runs CliAgentAdapter with templates, stdin instructions, and structured JSON output", async () => {
     const repo = await makeTempGitRepo();
     const { service } = scope.initWorkspace(repo);
+    const task = service.createTask({ title: "CLI adapter QA test" });
+    service.transitionTask(task.id, "ACTION_READY");
+    service.transitionTask(task.id, "EXECUTING");
+    service.transitionTask(task.id, "QA_PENDING", { headCommit: await getHeadCommit(repo) });
     service.close();
 
     const registry = new AdapterRegistry();
@@ -344,22 +348,6 @@ describe("@issueq/runtime", () => {
 
     try {
       const client = DaemonClient.forRepo(repo);
-      const task = await client.call<TaskRecord>("task.create", {
-        title: "CLI adapter QA test",
-      });
-      await client.call<TaskRecord>("task.update", {
-        taskId: task.id,
-        status: "ACTION_READY",
-      });
-      await client.call<TaskRecord>("task.update", {
-        taskId: task.id,
-        status: "EXECUTING",
-      });
-      await client.call<TaskRecord>("task.update", {
-        taskId: task.id,
-        status: "QA_PENDING",
-      });
-
       const qa = await client.call<QaSubmitOutput>("qa.submit", {
         taskId: task.id,
         adapter: "node-cli-agent",

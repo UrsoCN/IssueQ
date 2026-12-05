@@ -235,6 +235,19 @@ const MIGRATIONS: readonly Migration[] = [
         gc_eligible = CASE WHEN EXISTS(SELECT 1 FROM snapshot_pins WHERE snapshot_id = snapshots.id) THEN 0 ELSE gc_eligible END;
     `,
   },
+  {
+    version: 7,
+    name: "007_qa_attempt_binding",
+    sql: `
+      ALTER TABLE tasks ADD COLUMN current_qa_run_id TEXT REFERENCES qa_runs(id);
+      ALTER TABLE qa_runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE qa_runs ADD COLUMN reported_verdict TEXT;
+      UPDATE qa_runs SET attempt = (SELECT COUNT(*) FROM qa_runs previous WHERE previous.task_id = qa_runs.task_id AND previous.rowid <= qa_runs.rowid);
+      UPDATE qa_runs SET reported_verdict = status WHERE status IN ('PASSED', 'FAILED', 'INCONCLUSIVE');
+      UPDATE tasks SET current_qa_run_id = (SELECT id FROM qa_runs WHERE task_id = tasks.id AND target_commit = tasks.head_commit AND phase = 'task_qa' ORDER BY rowid DESC LIMIT 1);
+      CREATE UNIQUE INDEX idx_qa_task_attempt ON qa_runs(task_id, attempt);
+    `,
+  },
 ];
 
 export type IssueQDatabase = Database.Database;

@@ -256,6 +256,8 @@ Scheduler 以事件驱动 + 定时 Tick（例如每 1s）运行，完全确定�
 
 ### 5.3 Completion Buffer、Git Ref 锚定与依赖顺序集成
 
+- **QA 版本门禁（Review R4）**：每个 QARun 有持久化 attempt 和 reportedVerdict，Task 记录当前有效 QA。只有 targetCommit = 当前 headCommit 且 attempt 有效时，结果才更新 Task 和当前 Completion；旧提交、Repair 前 QA 或过期 attempt 记为 STALE，保留历史 verdict。更新 head 时撤销旧 QA；报告缺失或损坏按退出码回退，有效结构化报告优先于退出码，超时 / 取消 / runtime error 记 INCONCLUSIVE。
+
 - **Git Ref 锚定与 Worktree GC**：
   - Worker 在 detached HEAD Worktree 中产出的 Commit 若在 Worktree 清理后无引用指向，会被 `git gc` 回收。
   - 每次捕获到新 `outputCommit` 后，`@issueq/git` 自动写入内部引用 `refs/issueq/runs/<runId>`（并更新任务最新指针 `refs/issueq/tasks/<taskId>`），确保 Worktree 安全清理后 Commit 依然永久可寻址；待任务 `DONE` 或 `CANCELLED` 后由 GC 策略统一回收过期 Worktree 与临时 ref。

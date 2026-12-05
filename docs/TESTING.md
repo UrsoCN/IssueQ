@@ -15,6 +15,7 @@ IssueQ 的确定性规则通过快速测试驱动开发，SQLite、Git 和进程
 将纯状态转换、DAG 算法、优先级和资源配额放在单元测试中；事务、快照持久化和 runtime 协作放在集成测试中。CLI E2E 保留完整主流程、错误信封和崩溃恢复，用于验证构建产物及跨进程行为。
 
 QA 回归测试遵循 `DESIGN.md` 的现有契约：优先使用有效结构化报告，缺失或无效报告时回退到退出码；超时、取消、崩溃等无法得到有效结论的情况记录 `INCONCLUSIVE`。
+有效结构化 verdict 在与非零进程退出码冲突时仍优先；AgentRun 保留真实退出状态。QA 更新 Task / Completion 前还必须匹配当前 headCommit 与有效 attempt，过期 QA 记为 STALE 并保留 reportedVerdict。模拟 QA_PENDING 的 fixture 必须显式设置被验证的 headCommit。
 
 ## 日常开发循环
 

@@ -17,6 +17,7 @@ import {
   composeDependencyCommit,
   getHeadCommit,
   isGitRepo,
+  resolveRef,
 } from "@issueq/git";
 import {
   ArtifactListInputSchema,
@@ -479,8 +480,7 @@ export class SupervisorDaemon {
       await this.interruptRun(run.id, "FAILED", "Supervisor startup recovery (supervisor_crash_recovery)", "supervisor_crash_recovery");
     }
     for (const qa of this.service.listActiveQARuns()) {
-      this.service.transitionQARun(qa.id, "INCONCLUSIVE", { summary: "Supervisor startup recovery (supervisor_crash_recovery)" });
-      this.service.updateCompletionQaStatus(qa.taskId, "INCONCLUSIVE", qa.targetCommit);
+      this.service.completeQARun(qa.id, { verdict: "INCONCLUSIVE", summary: "Supervisor startup recovery (supervisor_crash_recovery)" });
     }
   }
 
@@ -1477,59 +1477,12 @@ export class SupervisorDaemon {
           }
         }
       } else if (entry.role === "qa" && entry.qaRunId) {
-        const qaRun = this.service.getQARun(entry.qaRunId);
-        if (!isTerminalQARunStatus(qaRun.status)) {
-          if (finalStatus === "TIMEOUT") {
-            this.service.transitionQARun(qaRun.id, "INCONCLUSIVE", {
-              summary: res.summary,
-            });
-            this.service.updateCompletionQaStatus(
-              entry.taskId,
-              "INCONCLUSIVE",
-              qaRun.targetCommit,
-            );
-          } else {
-            const report = this.readStructuredQAReport(entry.qaReportPath);
-            let verdict: QAVerdict;
-            let summary: string;
-            let reportPath: string | null = null;
-
-            if (report) {
-              verdict = report.verdict;
-              summary = report.summary || res.summary;
-              reportPath = entry.qaReportPath ?? null;
-            } else {
-              verdict = res.exitCode === 0 ? "PASSED" : "FAILED";
-              summary = res.summary;
-            }
-
-            this.service.transitionQARun(qaRun.id, verdict, {
-              summary,
-              reportPath,
-            });
-            this.service.updateCompletionQaStatus(
-              entry.taskId,
-              verdict,
-              qaRun.targetCommit,
-            );
-
-            const task = this.service.getTask(entry.taskId);
-            if (task.status === "QA_PENDING") {
-              if (verdict === "PASSED") {
-                this.service.transitionTask(task.id, "QA_PASSED", {
-                  reason: "qa_passed",
-                  extraPayload: { qaRunId: qaRun.id, runId: entry.runId },
-                });
-              } else if (verdict === "FAILED") {
-                this.service.transitionTask(task.id, "QA_FAILED", {
-                  reason: "qa_failed",
-                  extraPayload: { qaRunId: qaRun.id, runId: entry.runId },
-                });
-              }
-              // INCONCLUSIVE leaves task in QA_PENDING
-            }
-          }
-        }
+        const report = finalStatus === "TIMEOUT" ? null : this.readStructuredQAReport(entry.qaReportPath);
+        const verdict: QAVerdict = finalStatus === "TIMEOUT" ? "INCONCLUSIVE" : report?.verdict ?? (res.exitCode === 0 ? "PASSED" : "FAILED");
+        this.service.completeQARun(entry.qaRunId, {
+          verdict, summary: report?.summary || res.summary,
+          reportPath: report ? entry.qaReportPath : null,
+        });
       }
   }
 
@@ -1589,11 +1542,12 @@ export class SupervisorDaemon {
     const task = this.service.getTask(input.taskId);
     const repoRoot = this.service.paths.repoRoot;
     const gitRepo = await isGitRepo(repoRoot);
-    const targetCommit =
+    const requestedCommit =
       input.targetCommit ??
       task.headCommit ??
       (gitRepo ? await getHeadCommit(repoRoot) : null) ??
       "HEAD";
+    const targetCommit = gitRepo ? await resolveRef(repoRoot, `${requestedCommit}^{commit}`) ?? requestedCommit : requestedCommit;
 
     const run = this.service.bindRunInput(runId, targetCommit);
 
@@ -1631,13 +1585,9 @@ export class SupervisorDaemon {
           logPath,
           summary: `Failed to checkout QA worktree for ${targetCommit}: ${message}`,
         });
-        const inconclusiveQa = this.service.transitionQARun(
-          qaRun.id,
-          "INCONCLUSIVE",
-          {
-            summary: `Failed to checkout QA worktree for ${targetCommit}: ${message}`,
-          },
-        );
+        const inconclusiveQa = this.service.completeQARun(qaRun.id, {
+          verdict: "INCONCLUSIVE", summary: `Failed to checkout QA worktree for ${targetCommit}: ${message}`,
+        });
         return { qaRun: inconclusiveQa, agentRun: failedRun };
       }
     }
@@ -1680,11 +1630,9 @@ export class SupervisorDaemon {
         leaseExpiresAt,
       });
       const runningQaRun = this.service.transitionQARun(qaRun.id, "RUNNING");
-      this.service.updateCompletionQaStatus(
-        input.taskId,
-        "RUNNING",
-        targetCommit,
-      );
+      if (this.service.getTask(task.id).currentQaRunId === qaRun.id) {
+        this.service.updateCompletionQaStatus(input.taskId, "RUNNING", targetCommit);
+      }
 
       const entry: ActiveRunEntry = {
         runId: run.id,
@@ -1713,12 +1661,7 @@ export class SupervisorDaemon {
       const failedRun = !isTerminalAgentRunStatus(currentRun.status)
         ? this.service.transitionRun(run.id, "FAILED", { summary: message })
         : currentRun;
-      const currentQa = this.service.getQARun(qaRun.id);
-      const inconclusiveQa = !isTerminalQARunStatus(currentQa.status)
-        ? this.service.transitionQARun(qaRun.id, "INCONCLUSIVE", {
-            summary: message,
-          })
-        : currentQa;
+      const inconclusiveQa = this.service.completeQARun(qaRun.id, { verdict: "INCONCLUSIVE", summary: message });
       return { qaRun: inconclusiveQa, agentRun: failedRun };
     }
   }

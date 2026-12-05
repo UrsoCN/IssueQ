@@ -46,6 +46,7 @@ import {
   type TaskStatus,
   type TaskUpdateInput,
   type TaskValidationOutput,
+  type QAVerdict,
 } from "@issueq/protocol";
 import { DependencyChecker, type DependencyCheckerOptions } from "./dag.js";
 import { openDatabase, type IssueQDatabase } from "./db.js";
@@ -62,6 +63,7 @@ import {
 import { SnapshotValidator } from "./validator.js";
 
 interface TaskRow {
+  current_qa_run_id: string | null;
   id: string;
   title: string;
   description: string;
@@ -97,6 +99,8 @@ interface AgentRunRow {
 }
 
 interface QARunRow {
+  attempt: number;
+  reported_verdict: QAVerdict | null;
   id: string;
   task_id: string;
   agent_run_id: string | null;
@@ -122,6 +126,7 @@ interface CompletionBufferRow {
 
 function rowToTask(row: TaskRow): TaskRecord {
   return {
+    currentQaRunId: row.current_qa_run_id,
     id: row.id,
     title: row.title,
     description: row.description,
@@ -161,6 +166,8 @@ function rowToAgentRun(row: AgentRunRow): AgentRunRecord {
 
 function rowToQARun(row: QARunRow): QARunRecord {
   return {
+    attempt: row.attempt,
+    reportedVerdict: row.reported_verdict,
     id: row.id,
     taskId: row.task_id,
     agentRunId: row.agent_run_id,
@@ -567,6 +574,7 @@ export class IssueQService {
     const tx = this.db.transaction(() => {
       const current = this.getTask(taskId);
       assertTaskTransition(current.status, to);
+      if (options.headCommit !== undefined && options.headCommit !== current.headCommit) this.markTaskQARunsStale(taskId);
 
       const now = new Date().toISOString();
       const nextRetry = options.incrementRetry
@@ -1034,16 +1042,17 @@ export class IssueQService {
     phase?: "task_qa" | "integration_qa";
   }): QARunRecord {
     const tx = this.db.transaction(() => {
-      this.getTask(params.taskId);
+      const task = this.getTask(params.taskId);
       const id = makeId("QA");
       const now = new Date().toISOString();
       const phase = params.phase ?? "task_qa";
+      const attempt = (this.db.prepare("SELECT COALESCE(MAX(attempt), 0) + 1 AS next FROM qa_runs WHERE task_id = ?").get(task.id) as { next: number }).next;
 
       this.db
         .prepare(
           `INSERT INTO qa_runs (
-             id, task_id, agent_run_id, target_commit, phase, status, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, 'QUEUED', ?, ?)`,
+             id, task_id, agent_run_id, target_commit, phase, status, created_at, updated_at, attempt
+           ) VALUES (?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?)`,
         )
         .run(
           id,
@@ -1053,7 +1062,13 @@ export class IssueQService {
           phase,
           now,
           now,
+          attempt,
         );
+
+      if (phase === "task_qa" && task.status === "QA_PENDING" && task.headCommit === params.targetCommit) {
+        this.db.prepare("UPDATE tasks SET current_qa_run_id = ? WHERE id = ?").run(id, task.id);
+        this.updateCompletionQaStatus(task.id, "QUEUED", params.targetCommit);
+      }
 
       this.events.append({
         type: "QA_SCHEDULED",
@@ -1063,6 +1078,7 @@ export class IssueQService {
           taskId: params.taskId,
           targetCommit: params.targetCommit,
           phase,
+          attempt,
         },
       });
 
@@ -1117,21 +1133,18 @@ export class IssueQService {
   }
 
   markTaskQARunsStale(taskId: string, excludeQaRunId?: string): QARunRecord[] {
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM qa_runs WHERE task_id = ? AND status != 'STALE' ORDER BY created_at ASC`,
-      )
-      .all(taskId) as QARunRow[];
-    const updated: QARunRecord[] = [];
-    for (const row of rows) {
-      if (excludeQaRunId && row.id === excludeQaRunId) continue;
-      updated.push(
-        this.transitionQARun(row.id, "STALE", {
-          summary: "Superseded by newer task commit",
-        }),
-      );
-    }
-    return updated;
+    return this.db.transaction(() => {
+      const rows = this.db.prepare("SELECT * FROM qa_runs WHERE task_id = ? AND status != 'STALE' ORDER BY rowid").all(taskId) as QARunRow[];
+      const updated: QARunRecord[] = [];
+      const excluded = excludeQaRunId ? this.getQARun(excludeQaRunId) : null;
+      for (const row of rows) {
+        if (row.id === excludeQaRunId) continue;
+        updated.push(this.transitionQARun(row.id, "STALE", { summary: "Superseded by newer task commit or attempt" }));
+        if (row.target_commit !== excluded?.targetCommit) this.updateCompletionQaStatus(taskId, "STALE", row.target_commit);
+      }
+      this.db.prepare("UPDATE tasks SET current_qa_run_id = ? WHERE id = ?").run(excludeQaRunId ?? null, taskId);
+      return updated;
+    })();
   }
 
   transitionQARun(
@@ -1191,6 +1204,26 @@ export class IssueQService {
     });
 
     return tx();
+  }
+
+  completeQARun(qaRunId: string, result: { verdict: QAVerdict; summary: string; reportPath?: string | null }): QARunRecord {
+    return this.db.transaction(() => {
+      const qa = this.getQARun(qaRunId);
+      if (qa.reportedVerdict) return qa;
+      const task = this.getTask(qa.taskId);
+      const current = qa.phase === "task_qa" && task.headCommit === qa.targetCommit && task.currentQaRunId === qa.id;
+      const stale = qa.status === "STALE" || (qa.phase === "task_qa" && task.headCommit !== null && !current);
+      this.db.prepare("UPDATE qa_runs SET reported_verdict = ? WHERE id = ?").run(result.verdict, qa.id);
+      const updated = this.transitionQARun(qa.id, stale ? "STALE" : result.verdict, { summary: result.summary, reportPath: result.reportPath });
+      if (current && !stale) {
+        this.updateCompletionQaStatus(task.id, result.verdict, qa.targetCommit);
+        if (task.status === "QA_PENDING" && result.verdict !== "INCONCLUSIVE") this.transitionTask(task.id,
+          result.verdict === "PASSED" ? "QA_PASSED" : "QA_FAILED", { reason: "qa_result", extraPayload: { qaRunId, attempt: qa.attempt } });
+      } else if (qa.phase === "task_qa" && task.headCommit !== null && qa.targetCommit !== task.headCommit) this.updateCompletionQaStatus(task.id, "STALE", qa.targetCommit);
+      this.events.append({ type: "QA_RESULT_RECORDED", entityType: "qa_run", entityId: qa.id,
+        payload: { targetCommit: qa.targetCommit, attempt: qa.attempt, reportedVerdict: result.verdict, authoritative: current && !stale } });
+      return updated;
+    })();
   }
 
   // --- Completion Buffer & Status Summary ---
@@ -1390,8 +1423,7 @@ export class IssueQService {
       if (nextStatus) this.transitionTask(task.id, nextStatus, { reason, incrementRetry: !cancelled, extraPayload: { runId } });
       const qa = this.getQARunByAgentRunId(runId);
       if (qa && !isTerminalQARunStatus(qa.status)) {
-        this.transitionQARun(qa.id, "INCONCLUSIVE", { summary });
-        this.updateCompletionQaStatus(task.id, "INCONCLUSIVE", qa.targetCommit);
+        this.completeQARun(qa.id, { verdict: "INCONCLUSIVE", summary });
       }
       this.releaseRunSnapshot(runId);
       return updated;
