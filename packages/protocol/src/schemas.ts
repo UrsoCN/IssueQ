@@ -315,3 +315,34 @@ export const ResourceScoreboardSnapshotSchema = z.object({
 export type ResourceScoreboardSnapshot = z.infer<
   typeof ResourceScoreboardSnapshotSchema
 >;
+
+// --- Issue Queue & Scheduler ---
+
+export const IssueQueueItemSchema = z.object({
+  taskId: z.string(),
+  title: z.string(),
+  status: TaskStatusSchema,
+  role: AgentRoleSchema,
+  basePriority: z.number().int(),
+  downstreamFanout: z.number().int().nonnegative(),
+  waitSeconds: z.number().nonnegative(),
+  score: z.number(),
+  reason: z.string(),
+});
+export type IssueQueueItem = z.infer<typeof IssueQueueItemSchema>;
+
+export const SchedulerStateOutputSchema = z.object({
+  enabled: z.boolean(),
+  running: z.boolean(),
+  tickIntervalMs: z.number().int().positive(),
+  lastTickAt: z.string().nullable(),
+  dispatchedCount: z.number().int().nonnegative(),
+  lastProcessedSeq: z.number().int().nonnegative(),
+});
+export type SchedulerStateOutput = z.infer<typeof SchedulerStateOutputSchema>;
+
+export const SchedulerTickOutputSchema = z.object({
+  state: SchedulerStateOutputSchema,
+  dispatched: z.array(AgentRunRecordSchema),
+});
+export type SchedulerTickOutput = z.infer<typeof SchedulerTickOutputSchema>;

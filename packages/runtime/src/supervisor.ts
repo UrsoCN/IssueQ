@@ -4,6 +4,7 @@ import net from "node:net";
 import path from "node:path";
 import {
   IssueQService,
+  ResourceScoreboard,
   isTerminalAgentRunStatus,
   isTerminalQARunStatus,
 } from "@issueq/core";
@@ -38,10 +39,14 @@ import {
   type AgentRunRecord,
   type AgentRunStatus,
   type DaemonStatusOutput,
+  type IssueQueueItem,
   type JsonRpcResponse,
   type QaSubmitOutput,
   type QAReport,
   type QAVerdict,
+  type SchedulerStateOutput,
+  type SchedulerTickOutput,
+  type TaskRecord,
 } from "@issueq/protocol";
 import {
   AdapterRegistry,
@@ -58,6 +63,16 @@ import {
   releaseSingletonLock,
   terminateProcessTree,
 } from "./process-utils.js";
+import { SchedulerLoop } from "./scheduler-loop.js";
+
+export interface SupervisorSchedulerOptions {
+  enabled?: boolean;
+  tickIntervalMs?: number;
+  defaultAdapter?: string;
+  requireQaForDependencies?: boolean;
+  createWorktree?: boolean;
+  timeoutMs?: number;
+}
 
 export interface SupervisorOptions {
   repoRoot: string;
@@ -66,6 +81,7 @@ export interface SupervisorOptions {
   heartbeatIntervalMs?: number;
   leaseCheckIntervalMs?: number;
   killGraceMs?: number;
+  scheduler?: SupervisorSchedulerOptions;
 }
 
 interface ActiveRunEntry {
@@ -84,12 +100,18 @@ interface ActiveRunEntry {
 export class SupervisorDaemon {
   private readonly service: IssueQService;
   private readonly adapters: AdapterRegistry;
+  private readonly scoreboard: ResourceScoreboard;
+  private readonly schedulerLoop: SchedulerLoop;
   private readonly activeRuns = new Map<string, ActiveRunEntry>();
   private readonly instanceId = crypto.randomBytes(6).toString("hex");
   private readonly leaseMs: number;
   private readonly heartbeatIntervalMs: number;
   private readonly leaseCheckIntervalMs: number;
   private readonly killGraceMs: number;
+  private readonly schedulerDefaultAdapter: string;
+  private readonly schedulerCreateWorktree: boolean;
+  private readonly schedulerTimeoutMs: number;
+  private readonly requireQaForDependencies: boolean;
 
   private server: net.Server | null = null;
   private startedAt: string | null = null;
@@ -110,6 +132,14 @@ export class SupervisorDaemon {
       Math.max(200, Math.min(this.heartbeatIntervalMs, 5000));
     this.killGraceMs = options.killGraceMs ?? 1500;
 
+    this.schedulerDefaultAdapter =
+      options.scheduler?.defaultAdapter ?? config.defaultAdapter;
+    this.schedulerCreateWorktree = options.scheduler?.createWorktree ?? true;
+    this.schedulerTimeoutMs = options.scheduler?.timeoutMs ?? 300_000;
+    this.requireQaForDependencies =
+      options.scheduler?.requireQaForDependencies ??
+      config.scheduler.requireQaForDependencies;
+
     if (options.adapters) {
       this.adapters = options.adapters;
     } else {
@@ -120,6 +150,23 @@ export class SupervisorDaemon {
         this.adapters.register(new CliAgentAdapter(tpl));
       }
     }
+
+    this.scoreboard = new ResourceScoreboard({
+      concurrency: config.concurrency,
+      maxWorktrees: config.maxWorktrees,
+    });
+
+    this.schedulerLoop = new SchedulerLoop({
+      service: this.service,
+      scoreboard: this.scoreboard,
+      enabled: options.scheduler?.enabled ?? config.scheduler.enabled,
+      tickIntervalMs:
+        options.scheduler?.tickIntervalMs ?? config.scheduler.tickIntervalMs,
+      requireQaForDependencies: this.requireQaForDependencies,
+      needsWorktree: this.schedulerCreateWorktree,
+      dispatch: (item, reservationToken) =>
+        this.dispatchScheduledItem(item, reservationToken),
+    });
   }
 
   get socketPath(): string {
@@ -187,6 +234,9 @@ export class SupervisorDaemon {
       });
 
       this.startBackgroundLoops();
+      if (this.schedulerLoop.getState().enabled) {
+        this.schedulerLoop.start();
+      }
     } catch (err) {
       if (fs.existsSync(this.service.paths.pidPath)) {
         fs.rmSync(this.service.paths.pidPath, { force: true });
@@ -203,6 +253,8 @@ export class SupervisorDaemon {
     if (this.stopping) return;
     this.stopping = true;
 
+    this.schedulerLoop.stop();
+
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -214,6 +266,7 @@ export class SupervisorDaemon {
 
     const entries = [...this.activeRuns.values()];
     this.activeRuns.clear();
+    this.scoreboard.clear();
     await Promise.allSettled(entries.map((entry) => entry.handle.cancel()));
 
     if (this.server) {
@@ -266,6 +319,7 @@ export class SupervisorDaemon {
       if (entry) {
         this.activeRuns.delete(run.id);
       }
+      this.scoreboard.release(run.id);
 
       if (run.pid && isIssueQWorkerProcess(run.pid, run.id, run.worktreePath)) {
         await terminateProcessTree(run.pid, { graceMs: this.killGraceMs });
@@ -296,6 +350,7 @@ export class SupervisorDaemon {
       if (entry?.role === "qa" && entry.createdWorktree) {
         await this.cleanupWorktreeBestEffort(entry.workspace);
       }
+      this.schedulerLoop.notify();
     }
   }
 
@@ -447,24 +502,36 @@ export class SupervisorDaemon {
         }, 20);
         return { stopping: true };
       }
-      case "task.create":
-        return this.service.createTask(TaskCreateInputSchema.parse(params));
+      case "task.create": {
+        const created = this.service.createTask(TaskCreateInputSchema.parse(params));
+        this.schedulerLoop.notify();
+        return created;
+      }
       case "task.get": {
         const { taskId } = TaskGetInputSchema.parse(params);
         return this.service.getTask(taskId);
       }
       case "task.list":
         return this.service.listTasks(TaskListInputSchema.parse(params ?? {}));
-      case "task.update":
-        return this.service.updateTask(TaskUpdateInputSchema.parse(params));
-      case "task.dep.add":
-        return this.service.addTaskDependency(
+      case "task.update": {
+        const updated = this.service.updateTask(TaskUpdateInputSchema.parse(params));
+        this.schedulerLoop.notify();
+        return updated;
+      }
+      case "task.dep.add": {
+        const dep = this.service.addTaskDependency(
           TaskDepAddInputSchema.parse(params),
         );
-      case "task.dep.remove":
-        return this.service.removeTaskDependency(
+        this.schedulerLoop.notify();
+        return dep;
+      }
+      case "task.dep.remove": {
+        const removed = this.service.removeTaskDependency(
           TaskDepRemoveInputSchema.parse(params),
         );
+        this.schedulerLoop.notify();
+        return removed;
+      }
       case "task.dep.list":
         return this.service.listTaskDependencies(
           TaskDepListInputSchema.parse(params ?? {}),
@@ -474,7 +541,22 @@ export class SupervisorDaemon {
         return this.service.checkTaskDependencies(
           parsed.taskId,
           parsed.depStage,
+          { requireQaForDependencies: this.requireQaForDependencies },
         );
+      }
+      case "scheduler.start":
+        return this.schedulerLoop.start();
+      case "scheduler.pause":
+        return this.schedulerLoop.pause();
+      case "scheduler.status":
+        return this.schedulerLoop.getState();
+      case "scheduler.tick": {
+        const dispatched = await this.schedulerLoop.tick({ force: true });
+        const result: SchedulerTickOutput = {
+          state: this.schedulerLoop.getState(),
+          dispatched,
+        };
+        return result;
       }
       case "run.spawn":
         return this.spawnRun(RunSpawnInputSchema.parse(params));
@@ -501,8 +583,44 @@ export class SupervisorDaemon {
     }
   }
 
+  private buildScheduledInstructions(task: TaskRecord): string {
+    const lines = [`Task ${task.id}: ${task.title}`];
+    if (task.description) {
+      lines.push("", task.description);
+    }
+    if (task.acceptanceCriteria.length > 0) {
+      lines.push("", "Acceptance Criteria:");
+      for (const criterion of task.acceptanceCriteria) {
+        lines.push(`- ${criterion}`);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  private async dispatchScheduledItem(
+    item: IssueQueueItem,
+    reservationToken: string,
+  ): Promise<AgentRunRecord> {
+    const task = this.service.getTask(item.taskId);
+    const config = this.service.loadConfig();
+    const adapterName = this.schedulerDefaultAdapter || config.defaultAdapter;
+
+    return this.spawnRun(
+      RunSpawnInputSchema.parse({
+        taskId: item.taskId,
+        role: item.role,
+        adapter: adapterName,
+        instructions: this.buildScheduledInstructions(task),
+        timeoutMs: this.schedulerTimeoutMs,
+        createWorktree: this.schedulerCreateWorktree,
+      }),
+      { reservationToken },
+    );
+  }
+
   private async spawnRun(
     input: ReturnType<typeof RunSpawnInputSchema.parse>,
+    options: { reservationToken?: string } = {},
   ): Promise<AgentRunRecord> {
     const adapter = this.adapters.get(input.adapter);
     const task = this.service.getTask(input.taskId);
@@ -520,7 +638,9 @@ export class SupervisorDaemon {
     }
 
     if (input.role === "coding") {
-      const depCheck = this.service.checkTaskDependencies(task.id, "action");
+      const depCheck = this.service.checkTaskDependencies(task.id, "action", {
+        requireQaForDependencies: this.requireQaForDependencies,
+      });
       if (!depCheck.satisfied) {
         throw new IssueQError(
           "DEPENDENCY_UNSATISFIED",
@@ -638,11 +758,21 @@ export class SupervisorDaemon {
         timeoutMs: input.timeoutMs,
       };
       this.activeRuns.set(run.id, entry);
+      if (options.reservationToken) {
+        this.scoreboard.rekey(options.reservationToken, run.id, createdWorktree);
+      } else {
+        this.scoreboard.acquire(run.id, input.role, createdWorktree, {
+          enforceLimits: false,
+        });
+      }
 
       this.attachCompletionHandler(entry);
 
       return runningRecord;
     } catch (err) {
+      if (options.reservationToken) {
+        this.scoreboard.release(options.reservationToken);
+      }
       const currentRun = this.service.getRun(run.id);
       if (!isTerminalAgentRunStatus(currentRun.status)) {
         this.service.transitionRun(run.id, "FAILED", {
@@ -683,6 +813,7 @@ export class SupervisorDaemon {
     res: AgentRunResult,
   ): Promise<void> {
     this.activeRuns.delete(entry.runId);
+    this.scoreboard.release(entry.runId);
     if (this.stopping) {
       if (entry.role === "qa" && entry.createdWorktree) {
         await this.cleanupWorktreeBestEffort(entry.workspace);
@@ -854,6 +985,7 @@ export class SupervisorDaemon {
       if (entry.role === "qa" && entry.createdWorktree) {
         await this.cleanupWorktreeBestEffort(entry.workspace);
       }
+      this.schedulerLoop.notify();
     }
   }
 
@@ -862,6 +994,7 @@ export class SupervisorDaemon {
     err: unknown,
   ): Promise<void> {
     this.activeRuns.delete(entry.runId);
+    this.scoreboard.release(entry.runId);
     if (this.stopping) {
       if (entry.role === "qa" && entry.createdWorktree) {
         await this.cleanupWorktreeBestEffort(entry.workspace);
@@ -897,6 +1030,7 @@ export class SupervisorDaemon {
       if (entry.role === "qa" && entry.createdWorktree) {
         await this.cleanupWorktreeBestEffort(entry.workspace);
       }
+      this.schedulerLoop.notify();
     }
   }
 
@@ -905,6 +1039,7 @@ export class SupervisorDaemon {
     if (entry) {
       this.activeRuns.delete(runId);
     }
+    this.scoreboard.release(runId);
 
     const current = this.service.getRun(runId);
     let updated = current;
@@ -962,6 +1097,7 @@ export class SupervisorDaemon {
       }
     }
 
+    this.schedulerLoop.notify();
     return updated;
   }
 
@@ -1080,6 +1216,9 @@ export class SupervisorDaemon {
         timeoutMs: input.timeoutMs,
       };
       this.activeRuns.set(run.id, entry);
+      this.scoreboard.acquire(run.id, "qa", createdWorktree, {
+        enforceLimits: false,
+      });
       this.attachCompletionHandler(entry);
 
       return { qaRun: runningQaRun, agentRun: runningAgentRun };

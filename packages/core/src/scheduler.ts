@@ -1,0 +1,182 @@
+import type {
+  AgentRole,
+  IssueQueueItem,
+  TaskRecord,
+} from "@issueq/protocol";
+import type { DependencyCheckerOptions } from "./dag.js";
+import type { IssueQService } from "./service.js";
+
+export interface PriorityCalculatorOptions {
+  downstreamWeight?: number;
+  waitTimeBoostPerSec?: number;
+  maxWaitTimeBoost?: number;
+}
+
+const ROLE_TIER_SCORE: Record<AgentRole, number> = {
+  coding: 1000,
+  repair: 800,
+  qa: 600,
+  integrator: 500,
+  prep: 200,
+  planner: 100,
+};
+
+export interface PriorityScoreBreakdown {
+  roleTier: number;
+  basePriority: number;
+  downstreamFanout: number;
+  fanoutBonus: number;
+  waitSeconds: number;
+  waitBonus: number;
+  score: number;
+  reason: string;
+}
+
+export class PriorityCalculator {
+  private readonly downstreamWeight: number;
+  private readonly waitTimeBoostPerSec: number;
+  private readonly maxWaitTimeBoost: number;
+
+  constructor(options: PriorityCalculatorOptions = {}) {
+    this.downstreamWeight = options.downstreamWeight ?? 15;
+    this.waitTimeBoostPerSec = options.waitTimeBoostPerSec ?? 0.5;
+    this.maxWaitTimeBoost = options.maxWaitTimeBoost ?? 40;
+  }
+
+  scoreTask(params: {
+    task: TaskRecord;
+    role: AgentRole;
+    downstreamFanout: number;
+    nowMs?: number;
+  }): PriorityScoreBreakdown {
+    const nowMs = params.nowMs ?? Date.now();
+    const roleTier = ROLE_TIER_SCORE[params.role] ?? 100;
+    const basePriority = params.task.priority;
+    const downstreamFanout = Math.max(0, params.downstreamFanout);
+    const fanoutBonus = downstreamFanout * this.downstreamWeight;
+
+    const referenceTime = Date.parse(params.task.updatedAt || params.task.createdAt);
+    const waitSeconds = Number.isFinite(referenceTime)
+      ? Math.max(0, (nowMs - referenceTime) / 1000)
+      : 0;
+    const waitBonus = Math.min(
+      waitSeconds * this.waitTimeBoostPerSec,
+      this.maxWaitTimeBoost,
+    );
+
+    const rawScore = roleTier + basePriority + fanoutBonus + waitBonus;
+    const score = Math.round(rawScore * 100) / 100;
+
+    const reason = [
+      `tier(${params.role})=${roleTier}`,
+      `prio=${basePriority}`,
+      `fanout=${downstreamFanout}*${this.downstreamWeight}`,
+      `wait=+${Math.round(waitBonus * 10) / 10}`,
+    ].join(" ");
+
+    return {
+      roleTier,
+      basePriority,
+      downstreamFanout,
+      fanoutBonus,
+      waitSeconds: Math.round(waitSeconds * 100) / 100,
+      waitBonus: Math.round(waitBonus * 100) / 100,
+      score,
+      reason,
+    };
+  }
+}
+
+export interface IssueQueueOptions extends DependencyCheckerOptions {
+  calculator?: PriorityCalculator;
+  nowMs?: number;
+  excludeTaskIds?: ReadonlySet<string>;
+}
+
+/**
+ * Deterministic Issue Queue: scans READY / ACTION_READY tasks whose action
+ * dependencies are satisfied and ranks them via PriorityCalculator.
+ */
+export class IssueQueue {
+  static build(
+    service: IssueQService,
+    options: IssueQueueOptions = {},
+  ): IssueQueueItem[] {
+    const config = service.loadConfig();
+    const calculator =
+      options.calculator ??
+      new PriorityCalculator({
+        downstreamWeight: config.scheduler.downstreamWeight,
+        waitTimeBoostPerSec: config.scheduler.waitTimeBoostPerSec,
+        maxWaitTimeBoost: config.scheduler.maxWaitTimeBoost,
+      });
+
+    const checker = service.getDependencyChecker({
+      requireQaForDependencies:
+        options.requireQaForDependencies ??
+        config.scheduler.requireQaForDependencies,
+    });
+
+    const activeTaskIds = new Set<string>(
+      service.listActiveRuns().map((r) => r.taskId),
+    );
+    if (options.excludeTaskIds) {
+      for (const id of options.excludeTaskIds) {
+        activeTaskIds.add(id);
+      }
+    }
+
+    const candidates = [
+      ...service.listTasks({ status: "ACTION_READY", limit: 500 }),
+      ...service.listTasks({ status: "READY", limit: 500 }),
+    ];
+
+    const fanoutMap = checker.getDownstreamFanoutCounts("action");
+    const nowMs = options.nowMs ?? Date.now();
+    const items: Array<{ item: IssueQueueItem; createdAt: string }> = [];
+
+    for (const task of candidates) {
+      if (activeTaskIds.has(task.id)) continue;
+      if (!checker.areActionDependenciesMet(task.id)) continue;
+
+      const downstreamFanout = fanoutMap.get(task.id) ?? 0;
+      const breakdown = calculator.scoreTask({
+        task,
+        role: "coding",
+        downstreamFanout,
+        nowMs,
+      });
+
+      items.push({
+        createdAt: task.createdAt,
+        item: {
+          taskId: task.id,
+          title: task.title,
+          status: task.status,
+          role: "coding",
+          basePriority: breakdown.basePriority,
+          downstreamFanout: breakdown.downstreamFanout,
+          waitSeconds: breakdown.waitSeconds,
+          score: breakdown.score,
+          reason: breakdown.reason,
+        },
+      });
+    }
+
+    items.sort((a, b) => {
+      if (b.item.score !== a.item.score) return b.item.score - a.item.score;
+      if (b.item.downstreamFanout !== a.item.downstreamFanout) {
+        return b.item.downstreamFanout - a.item.downstreamFanout;
+      }
+      if (b.item.basePriority !== a.item.basePriority) {
+        return b.item.basePriority - a.item.basePriority;
+      }
+      if (a.createdAt !== b.createdAt) {
+        return a.createdAt < b.createdAt ? -1 : 1;
+      }
+      return a.item.taskId < b.item.taskId ? -1 : 1;
+    });
+
+    return items.map((entry) => entry.item);
+  }
+}

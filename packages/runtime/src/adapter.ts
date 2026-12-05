@@ -71,6 +71,7 @@ export class AdapterRegistry {
 
 export interface MockAdapterOptions {
   delayMs?: number;
+  delayForTask?: (req: AgentRequest) => number;
   shouldFail?: boolean;
   simulateTimeout?: boolean;
   qaVerdict?: QAVerdict;
@@ -89,6 +90,7 @@ export class MockAdapter implements AgentAdapter {
   ];
 
   private readonly delayMs: number;
+  private readonly delayForTask?: (req: AgentRequest) => number;
   private readonly shouldFail: boolean;
   private readonly simulateTimeout: boolean;
   private readonly qaVerdict?: QAVerdict;
@@ -96,6 +98,7 @@ export class MockAdapter implements AgentAdapter {
 
   constructor(options: MockAdapterOptions = {}) {
     this.delayMs = options.delayMs ?? 50;
+    this.delayForTask = options.delayForTask;
     this.shouldFail = options.shouldFail ?? false;
     this.simulateTimeout = options.simulateTimeout ?? false;
     this.qaVerdict = options.qaVerdict;
@@ -126,9 +129,12 @@ export class MockAdapter implements AgentAdapter {
       resolveDone(res);
     };
 
-    const effectiveDelay = this.simulateTimeout
-      ? Math.min(this.delayMs, req.timeoutMs)
+    const requestedDelay = this.delayForTask
+      ? this.delayForTask(req)
       : this.delayMs;
+    const effectiveDelay = this.simulateTimeout
+      ? Math.min(requestedDelay, req.timeoutMs)
+      : requestedDelay;
 
     timer = setTimeout(() => {
       if (cancelled || settled) return;

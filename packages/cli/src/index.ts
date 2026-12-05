@@ -17,6 +17,8 @@ import {
   type EventReadOutput,
   type QARunRecord,
   type QaSubmitOutput,
+  type SchedulerStateOutput,
+  type SchedulerTickOutput,
   type TaskDependencyCheckOutput,
   type TaskDependencyRecord,
   type TaskRecord,
@@ -736,6 +738,100 @@ export function createProgram(): Command {
         } finally {
           service.close();
         }
+      }),
+    );
+
+  // --- issueq scheduler ---
+  const scheduler = program
+    .command("scheduler")
+    .description("Control the out-of-order task SchedulerLoop");
+
+  scheduler
+    .command("start")
+    .description("Start automatic out-of-order task scheduling in Supervisor")
+    .action(
+      runAction(async () => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const client = await ensureDaemonRunning(repoRoot);
+        const state = await client.call<SchedulerStateOutput>("scheduler.start");
+        printSuccess(
+          state,
+          globals,
+          (s) =>
+            `Scheduler RUNNING (tick=${s.tickIntervalMs}ms, dispatched=${s.dispatchedCount})`,
+        );
+      }),
+    );
+
+  scheduler
+    .command("pause")
+    .description("Pause automatic out-of-order task scheduling in Supervisor")
+    .action(
+      runAction(async () => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const client = await ensureDaemonRunning(repoRoot);
+        const state = await client.call<SchedulerStateOutput>("scheduler.pause");
+        printSuccess(
+          state,
+          globals,
+          (s) => `Scheduler PAUSED (dispatched=${s.dispatchedCount})`,
+        );
+      }),
+    );
+
+  scheduler
+    .command("tick")
+    .description("Trigger one immediate scheduler evaluation and dispatch pass")
+    .action(
+      runAction(async () => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const client = await ensureDaemonRunning(repoRoot);
+        const res = await client.call<SchedulerTickOutput>("scheduler.tick");
+        printSuccess(
+          res,
+          globals,
+          (r) =>
+            `Scheduler tick completed: dispatched ${r.dispatched.length} run(s) (total=${r.state.dispatchedCount})`,
+        );
+      }),
+    );
+
+  scheduler
+    .command("status")
+    .description("Show SchedulerLoop status")
+    .action(
+      runAction(async () => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const client = await getRunningDaemonClient(repoRoot);
+        let state: SchedulerStateOutput;
+        if (client) {
+          state = await client.call<SchedulerStateOutput>("scheduler.status");
+        } else {
+          const service = IssueQService.open(repoRoot, { readonly: true });
+          try {
+            const cfg = service.loadConfig();
+            state = {
+              enabled: cfg.scheduler.enabled,
+              running: false,
+              tickIntervalMs: cfg.scheduler.tickIntervalMs,
+              lastTickAt: null,
+              dispatchedCount: 0,
+              lastProcessedSeq: 0,
+            };
+          } finally {
+            service.close();
+          }
+        }
+        printSuccess(
+          state,
+          globals,
+          (s) =>
+            `${s.running ? "RUNNING" : "PAUSED"} (enabled=${s.enabled}, tick=${s.tickIntervalMs}ms, dispatched=${s.dispatchedCount})`,
+        );
       }),
     );
 

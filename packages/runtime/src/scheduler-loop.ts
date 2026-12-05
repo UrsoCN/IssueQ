@@ -1,0 +1,212 @@
+import {
+  IssueQueue,
+  type IssueQService,
+  type ResourceScoreboard,
+} from "@issueq/core";
+import type {
+  AgentRunRecord,
+  IssueQueueItem,
+  SchedulerStateOutput,
+} from "@issueq/protocol";
+
+export interface SchedulerLoopOptions {
+  service: IssueQService;
+  scoreboard: ResourceScoreboard;
+  enabled: boolean;
+  tickIntervalMs: number;
+  requireQaForDependencies?: boolean;
+  needsWorktree?: boolean;
+  dispatch: (
+    item: IssueQueueItem,
+    reservationToken: string,
+  ) => Promise<AgentRunRecord>;
+}
+
+export class SchedulerLoop {
+  private readonly service: IssueQService;
+  private readonly scoreboard: ResourceScoreboard;
+  private readonly dispatch: SchedulerLoopOptions["dispatch"];
+  private readonly dispatchingTaskIds = new Set<string>();
+  private readonly requireQaForDependencies?: boolean;
+  private readonly needsWorktree: boolean;
+
+  private enabled: boolean;
+  private running = false;
+  private tickIntervalMs: number;
+  private timer: NodeJS.Timeout | null = null;
+  private ticking = false;
+  private pendingNotify = false;
+  private lastTickAt: string | null = null;
+  private dispatchedCount = 0;
+  private lastProcessedSeq = 0;
+  private disposed = false;
+
+  constructor(options: SchedulerLoopOptions) {
+    this.service = options.service;
+    this.scoreboard = options.scoreboard;
+    this.dispatch = options.dispatch;
+    this.enabled = options.enabled;
+    this.tickIntervalMs = Math.max(50, options.tickIntervalMs);
+    this.requireQaForDependencies = options.requireQaForDependencies;
+    this.needsWorktree = options.needsWorktree ?? true;
+  }
+
+  start(): SchedulerStateOutput {
+    if (this.disposed) return this.getState();
+    this.enabled = true;
+    this.running = true;
+
+    if (!this.timer) {
+      this.timer = setInterval(() => {
+        if (!this.running || this.disposed) return;
+        void this.tick();
+      }, this.tickIntervalMs);
+      this.timer.unref();
+    }
+
+    this.notify();
+    return this.getState();
+  }
+
+  pause(): SchedulerStateOutput {
+    this.running = false;
+    this.enabled = false;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    return this.getState();
+  }
+
+  stop(): void {
+    this.disposed = true;
+    this.pause();
+  }
+
+  /**
+   * Event-driven wake-up trigger. Safe to call rapidly from RPC/completion callbacks.
+   */
+  notify(): void {
+    if (!this.running || this.disposed) return;
+    if (this.ticking) {
+      this.pendingNotify = true;
+      return;
+    }
+    queueMicrotask(() => {
+      if (!this.running || this.disposed) return;
+      void this.tick();
+    });
+  }
+
+  getState(): SchedulerStateOutput {
+    return {
+      enabled: this.enabled,
+      running: this.running,
+      tickIntervalMs: this.tickIntervalMs,
+      lastTickAt: this.lastTickAt,
+      dispatchedCount: this.dispatchedCount,
+      lastProcessedSeq: this.lastProcessedSeq,
+    };
+  }
+
+  getQueueSnapshot(): IssueQueueItem[] {
+    return IssueQueue.build(this.service, {
+      requireQaForDependencies: this.requireQaForDependencies,
+      excludeTaskIds: this.dispatchingTaskIds,
+    });
+  }
+
+  async tick(options: { force?: boolean } = {}): Promise<AgentRunRecord[]> {
+    if (this.disposed) return [];
+    if (!options.force && !this.running) return [];
+    if (this.ticking) {
+      this.pendingNotify = true;
+      return [];
+    }
+
+    this.ticking = true;
+    const dispatched: AgentRunRecord[] = [];
+
+    try {
+      const config = this.service.loadConfig();
+      this.scoreboard.updateLimits({
+        concurrency: config.concurrency,
+        maxWorktrees: config.maxWorktrees,
+      });
+
+      // Consume incremental event cursor so even external SQLite writes advance state cleanly
+      try {
+        const eventBatch = this.service.readEvents({
+          cursor: "scheduler_loop",
+          limit: 500,
+        });
+        this.lastProcessedSeq = eventBatch.lastSeq;
+      } catch {
+        // Ignore transient read issues
+      }
+
+      const queue = this.getQueueSnapshot();
+      this.lastTickAt = new Date().toISOString();
+
+      for (const item of queue) {
+        if (this.disposed) break;
+        if (!options.force && !this.running) break;
+
+        const eligibility = this.scoreboard.canSchedule(
+          item.role,
+          this.needsWorktree,
+        );
+        if (!eligibility.allowed) {
+          if (eligibility.reason?.startsWith("worktree_limit_reached")) {
+            break;
+          }
+          continue;
+        }
+
+        const token = `sched:${item.taskId}:${Date.now()}`;
+        const reserved = this.scoreboard.acquire(
+          token,
+          item.role,
+          this.needsWorktree,
+          { enforceLimits: true },
+        );
+        if (!reserved) {
+          continue;
+        }
+
+        this.dispatchingTaskIds.add(item.taskId);
+        try {
+          const run = await this.dispatch(item, token);
+          this.dispatchedCount += 1;
+          dispatched.push(run);
+
+          this.service.events.append({
+            type: "SCHEDULER_DISPATCHED",
+            entityType: "task",
+            entityId: item.taskId,
+            payload: {
+              taskId: item.taskId,
+              runId: run.id,
+              role: item.role,
+              score: item.score,
+              downstreamFanout: item.downstreamFanout,
+              reason: item.reason,
+            },
+          });
+        } catch {
+          this.scoreboard.release(token);
+        } finally {
+          this.dispatchingTaskIds.delete(item.taskId);
+        }
+      }
+    } finally {
+      this.ticking = false;
+      if (this.pendingNotify && this.running && !this.disposed) {
+        this.pendingNotify = false;
+        this.notify();
+      }
+    }
+
+    return dispatched;
+  }
+}
