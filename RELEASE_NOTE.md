@@ -2,6 +2,14 @@
 
 本文档归档已完成的里程碑；未完成工作仅保留在 `TODO.md`。版本与 Tag 规则见 `README.md` 与 `AGENTS.md`。
 
+## 未发布 — B2 四组工作流对照（2026-12-06）
+
+- **可重复实验**：Baseline / Eager / Selective / Deferred，链 / 扇出 / 混合变更，以真实 Supervisor、子进程和隔离 Git Worktree 验证 archived / deferred 输入及最终内容；错误内容使实验失败，汇总 raw B1 指标与时延范围。
+- **测量边界**：36 次受控工作流全部正确；Eager 并非普遍提速，Selective 的重算减少也不保证墙钟收益。程序 Worker 不伪报 Token / 成本，不包含 QA / 审批 / delivery，结果与复现方式见 `benchmarks/README.md`。
+- **验收**：50 个测试文件 / 247 个用例、覆盖率及 release 门禁通过。B2 已从 TODO 移除，动态有界控制 B3 待完成；无新 Tag。
+
+---
+
 ## 未发布 — B1 工作流指标（2026-12-06）
 
 - **可复算指标**：只读 CLI / RPC / 离线查询阶段耗时、真实端到端交付、上报 Token / 成本、复用 / 失效 / 返工 / 取消及资源峰值；缺失数据为 unknown，采样与统计口径见 `docs/METRICS.md`。

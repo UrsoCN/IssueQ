@@ -11,7 +11,6 @@
 
 ## 推测测量与优化（原 Phase 6，贯穿上述里程碑）
 
-- [ ] **B2 — 四组对照实验**：在 `benchmarks/` 实现 Baseline / Speculative Eager / Selective / Deferred，重复测量链、扇出和混合变更场景；核对结果内容与成功率，区分调度微基准和实际 Worker 收益。
 - [ ] **B3 — 预算与过时推测控制**：基于已测得的准备成本和失效概率动态调配 Budget，取消过时推测并复用现有 pin / Worktree / Ref GC；有确定性规则、预算边界和收益回归。
 
 ---
