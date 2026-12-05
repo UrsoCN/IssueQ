@@ -1,6 +1,6 @@
 # IssueQ 近期实施计划（TODO）
 
-> 架构与接口约定见 `DESIGN.md`，已完成记录见 `RELEASE_NOTE.md`（Milestone 0–2 / Tags `0.1`–`0.3`；P1 / P2 Review 与运维补强 / Tag `0.4`）。
+> 架构与接口约定见 `DESIGN.md`，已完成记录见 `RELEASE_NOTE.md`（Milestone 0–2 / Tags `0.1`–`0.3`；P1 / P2 Review 与运维补强 / Tag `0.4`；Milestone 3 / 未发布）。
 > 策略：优先以 **Core + Supervisor Daemon + CLI (`--json`) + Skills** 跑通最小闭环，严格保持交互层薄封装，为后续 MCP / dsh-plugin 留出平滑扩展面。
 
 ---
@@ -8,11 +8,6 @@
 ## 实施顺序与验收
 
 以 0.4 为基线，先完成自动工程闭环，再实现安全交付与认知产物优化。以下只保留未完成任务；完成后移入 `RELEASE_NOTE.md`。每项先固化行为回归，里程碑通过全量测试、覆盖率与 release 门禁后提交。
-
-## Milestone 3 — 自动 QA / Repair（原 Phase 4）
-
-- [ ] **M3.3 — 下游结果版本有效性**：记录执行依赖版本；上游提交或依赖边变化后，未集成的执行中 / 已完成下游结果保守失效，阻止旧 QA 和旧结果交付，提供明确重做路径。
-- [ ] **M3.5 — 闭环验收**：有依赖任务自动 Coding → QA → Repair → Re-QA；覆盖持续缺陷、INCONCLUSIVE、配额竞争、取消、旧结果晚到、反复重启和真实进程故障窗口。
 
 ## Milestone 4 — 安全集成与交付（原 Phase 5）
 

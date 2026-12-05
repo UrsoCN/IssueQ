@@ -231,6 +231,12 @@ const fanoutCache = new WeakMap<IssueQDatabase, { revision: string; counts: Map<
 export class DependencyChecker {
   private batch?: Map<string, Array<TaskDependencyRow & { upstream_status: TaskStatus }>>;
   private availableArtifacts?: Set<string>;
+  private readonly hasResultValidityColumn: boolean;
+  private invalidResults = new Set<string>();
+
+  private refreshResultValidity(): void {
+    this.invalidResults = this.hasResultValidityColumn ? new Set((this.db.prepare("SELECT id FROM tasks WHERE result_valid = 0").all() as Array<{ id: string }>).map(row => row.id)) : new Set();
+  }
 
   private loadCurrentArtifacts(): Set<string> {
     const rows = this.db.prepare(`SELECT DISTINCT a.task_id, a.kind FROM artifacts a
@@ -240,11 +246,12 @@ export class DependencyChecker {
         (a.snapshot_id = p.base_snapshot_id AND p.validated_snapshot_id IS NOT NULL)
         OR (s.kind = 'task_result' AND s.git_commit = t.head_commit)
       )`).all() as Array<{ task_id: string; kind: string }>;
-    return new Set(rows.map(row => JSON.stringify([row.task_id, row.kind])));
+    return new Set(rows.filter(row => !this.invalidResults.has(row.task_id)).map(row => JSON.stringify([row.task_id, row.kind])));
   }
 
   /** One consistent status snapshot for one synchronous scheduling pass. */
   prepareBatch(): this {
+    this.refreshResultValidity();
     this.batch = new Map();
     const rows = this.db.prepare(`SELECT d.*, t.status AS upstream_status FROM task_dependencies d
       JOIN tasks t ON t.id = d.depends_on_task_id ORDER BY d.created_at ASC`).all() as Array<TaskDependencyRow & { upstream_status: TaskStatus }>;
@@ -259,7 +266,10 @@ export class DependencyChecker {
   constructor(
     private readonly db: IssueQDatabase,
     private readonly options: DependencyCheckerOptions = {},
-  ) {}
+  ) {
+    this.hasResultValidityColumn = (db.prepare("PRAGMA table_info(tasks)").all() as Array<{ name: string }>).some(column => column.name === "result_valid");
+    this.refreshResultValidity();
+  }
 
   listAllEdges(): TaskDependencyRecord[] {
     const rows = this.db
@@ -321,6 +331,7 @@ export class DependencyChecker {
     taskId: string,
     stage: DependencyStage = "action",
   ): TaskDependencyCheckOutput {
+    if (!this.batch) this.refreshResultValidity();
     const rows = this.batch?.get(JSON.stringify([taskId, stage])) ?? (this.batch ? [] : this.db
       .prepare(
         `SELECT d.task_id, d.depends_on_task_id, d.dep_stage, d.required_artifact_type, d.created_at,
@@ -341,7 +352,10 @@ export class DependencyChecker {
 
     for (const row of rows) {
       dependencies.push(rowToDependency(row));
-      if (!isStatusSatisfyingStage(row.upstream_status, stage, this.options)) {
+      if (this.invalidResults.has(row.depends_on_task_id)) {
+        blockingTaskIds.push(row.depends_on_task_id);
+        blockingReasons.push({ taskId: row.depends_on_task_id, reason: "upstream_result_stale", requiredArtifactType: row.required_artifact_type });
+      } else if (!isStatusSatisfyingStage(row.upstream_status, stage, this.options)) {
         blockingTaskIds.push(row.depends_on_task_id);
         blockingReasons.push({ taskId: row.depends_on_task_id, reason: "upstream_status", requiredArtifactType: row.required_artifact_type });
       } else if (row.required_artifact_type && !availableArtifacts.has(JSON.stringify([row.depends_on_task_id, row.required_artifact_type]))) {

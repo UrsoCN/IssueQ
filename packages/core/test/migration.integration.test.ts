@@ -30,7 +30,7 @@ describe("released state upgrade", () => {
         expect(service.listArtifacts({ taskId: "A" })[0]).toMatchObject({ id: "ART", contentHash: null });
         expect(service.listReadSets("A")[0]).toMatchObject({ resourceUri: "src/a.ts", resourceHash: "hash" });
         expect(service.getTaskPreparation("A")?.validatedSnapshotId).toBeNull();
-        expect(service.db.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get()).toEqual({ count: 11 });
+        expect(service.db.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get()).toEqual({ count: 12 });
         expect(service.readEvents({ cursor: "consumer", advanceCursor: false, limit: 20 }).events).toHaveLength(0);
         expect(service.db.pragma("foreign_key_check")).toEqual([]);
       } finally { service.close(); }

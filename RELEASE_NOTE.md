@@ -1,14 +1,14 @@
 # Release Notes
 
-## 未发布 — Milestone 3 开发检查点（2026-12-06）
+本文档归档已完成的里程碑；未完成工作仅保留在 `TODO.md`。版本与 Tag 规则见 `README.md` 与 `AGENTS.md`。
 
-已完成 M3.1 / M3.2 / M3.4：默认关闭的自动 QA→Repair→Re-QA 循环，持久化独立预算与退避；任务 pause / resume / reset、取消与重启恢复、旧 QA 清理和容量可见性；完整 QA 缺陷归档、绑定目标提交的 Repair 输入及 Repair Skill。自动 QA 无有效结构化报告时记 INCONCLUSIVE；保留手动 QA 的退出码回退兼容性。
+## 未发布 — Milestone 3 自动 QA / Repair 与结果版本保护（2026-12-06）
 
-追加 migration 011。39 个测试文件 / 186 个用例、build / typecheck / lint / 覆盖率与 OpenCode / DeepSeek Harness 真实 smoke 通过。M3.3 下游结果版本保护、M3.5 整体闭环验收尚未完成；未创建新发布 Tag。
+- **自动工程循环**：默认关闭的 QA→Repair→Re-QA，共享准入和容量配额；持久化独立预算、退避及 pause / resume / reset。完整 QA 缺陷传给提交绑定的 Repair 输入与 Skill；非法自动 QA 报告记 INCONCLUSIVE，手动 QA 保留退出码回退。
+- **结果版本保护**：记录 Action 依赖提交和依赖边；上游变更时传递失效未集成结果，撤销旧 QA / Completion，禁止晚到结果推进。显式 `task redo` 在 Worker 停止后清空旧 head / Prep 并重算；升级时未知依赖输入保守失效。
+- **验收**：追加 migration 011–012；42 个测试文件 / 198 个用例、build / typecheck / lint / 覆盖率与 OpenCode / DeepSeek Harness 真实 smoke 通过，覆盖依赖链实际消费、预算边界、原子回滚、取消、重复恢复、真实 SIGKILL 与一万层输入闭包。
 
----
-
-本文档记录 IssueQ 各里程碑（Milestone）的阶段性发布摘要。版本与 Tag 规则见 `README.md` 与 `AGENTS.md`。
+M3.1–M3.5 已完成，未创建发布 Tag；安全集成与交付仍属于 Milestone 4。
 
 ---
 

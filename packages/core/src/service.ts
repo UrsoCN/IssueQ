@@ -26,6 +26,10 @@ import {
   TaskAutomationInputSchema,
   type TaskAutomationInput,
   type TaskAutomationStatus,
+  ExecutionInputSchema,
+  type ExecutionInput,
+  TaskRedoInputSchema,
+  type TaskRedoInput,
   type AgentRole,
   type AgentRunRecord,
   type AgentRunStatus,
@@ -75,8 +79,12 @@ import {
 } from "./state-machine.js";
 import { SnapshotValidator } from "./validator.js";
 import { automaticTaskEligible, automationBudgetBlocker, workflowRetryAt } from "./automation.js";
+import { captureExecutionInput } from "./execution-input.js";
 
 interface TaskRow {
+  result_valid?: number;
+  result_run_id?: string | null;
+  result_invalid_reason?: string | null;
   automation_paused: number;
   repair_attempts: number;
   qa_infra_retries: number;
@@ -98,6 +106,8 @@ interface TaskRow {
 }
 
 interface AgentRunRow {
+  input_valid?: number;
+  input_versions_json?: string | null;
   automatic: number;
   result_json: string | null;
   id: string;
@@ -136,6 +146,7 @@ interface QARunRow {
 }
 
 interface CompletionBufferRow {
+  result_valid?: number;
   id: string;
   task_id: string;
   run_id: string;
@@ -148,6 +159,7 @@ interface CompletionBufferRow {
 
 function rowToTask(row: TaskRow): TaskRecord {
   return {
+    result: { valid: row.result_valid !== 0, runId: row.result_run_id ?? null, reason: row.result_invalid_reason ?? null },
     automation: { paused: row.automation_paused === 1, repairAttempts: row.repair_attempts ?? 0,
       qaInfraRetries: row.qa_infra_retries ?? 0, nextAttemptAt: row.next_attempt_at ?? null, blockedReason: row.automation_blocked_reason ?? null },
     currentQaRunId: row.current_qa_run_id,
@@ -168,6 +180,8 @@ function rowToTask(row: TaskRow): TaskRecord {
 
 function rowToAgentRun(row: AgentRunRow): AgentRunRecord {
   return {
+    inputValid: row.input_valid !== 0,
+    inputVersions: row.input_versions_json ? ExecutionInputSchema.parse(JSON.parse(row.input_versions_json)) : null,
     automatic: row.automatic === 1,
     error: (row.result_json ? JSON.parse(row.result_json) as { error?: AgentRunRecord["error"] } : {}).error ?? null,
     id: row.id,
@@ -210,6 +224,7 @@ function rowToQARun(row: QARunRow): QARunRecord {
 
 function rowToCompletionBuffer(row: CompletionBufferRow): CompletionBufferEntry {
   return {
+    resultValid: row.result_valid !== 0,
     id: row.id,
     taskId: row.task_id,
     runId: row.run_id,
@@ -336,6 +351,101 @@ export class IssueQService {
       .all(...statuses) as TaskRow[]).map(rowToTask);
   }
 
+  getExecutionInput(taskId: string, rootCommit: string | null): ExecutionInput {
+    return captureExecutionInput(this.db, taskId, rootCommit);
+  }
+
+  isRunInputCurrent(runId: string): boolean {
+    const run = this.getRun(runId);
+    if (run.inputValid === false) return false;
+    if (!run.inputVersions) return this.listTaskDependencies({ taskId: run.taskId, depStage: "action" }).length === 0;
+    const current = this.getExecutionInput(run.taskId, run.inputVersions.rootCommit);
+    return current.inputKey === run.inputVersions.inputKey && current.dependencies.every(dep => dep.resultValid);
+  }
+
+  assertTaskResultCurrent(taskId: string): void {
+    const task = this.getTask(taskId);
+    if (task.result?.valid === false || (task.result?.runId ? !this.isRunInputCurrent(task.result.runId) :
+      task.headCommit && this.listTaskDependencies({ taskId, depStage: "action" }).length > 0)) {
+      throw new IssueQError("DEPENDENCY_UNSATISFIED", "Task result is stale or lacks execution provenance; use task redo", { taskId, reason: task.result?.reason });
+    }
+  }
+
+  private invalidateTaskResult(taskId: string, reason: string): void {
+    const task = this.getTask(taskId);
+    if (["DONE", "CANCELLED", "SPECULATIVE_DISCARDED"].includes(task.status) || task.result?.valid === false) return;
+    const active = this.db.prepare("SELECT 1 FROM agent_runs WHERE task_id = ? AND role IN ('coding', 'repair') AND status IN ('CREATED', 'STARTING', 'RUNNING') AND input_versions_json IS NOT NULL LIMIT 1").get(taskId);
+    if (!task.headCommit && !active) return;
+    this.db.prepare("UPDATE tasks SET result_valid = 0, result_invalid_reason = ? WHERE id = ?").run(reason, taskId);
+    this.db.prepare("UPDATE agent_runs SET input_valid = 0 WHERE task_id = ? AND role IN ('coding', 'repair')").run(taskId);
+    this.db.prepare("UPDATE completion_buffer SET result_valid = 0, qa_status = 'STALE' WHERE task_id = ?").run(taskId);
+    this.db.prepare("UPDATE artifacts SET status = 'INVALID' WHERE task_id = ? AND status != 'DISCARDED'").run(taskId);
+    this.markTaskQARunsStale(taskId);
+    this.transitionTask(taskId, "BLOCKED", { reason });
+    this.events.append({ type: "TASK_RESULT_INVALIDATED", entityType: "task", entityId: taskId, payload: { reason, headCommit: task.headCommit, runId: task.result?.runId ?? null } });
+  }
+
+  private invalidateDownstreamResults(taskId: string, includeSelf: boolean, reason: string): void {
+    const reverse = new Map<string, string[]>();
+    for (const edge of this.listTaskDependencies({ depStage: "action" })) {
+      if (!reverse.has(edge.dependsOnTaskId)) reverse.set(edge.dependsOnTaskId, []);
+      reverse.get(edge.dependsOnTaskId)!.push(edge.taskId);
+    }
+    const visited = new Set<string>();
+    const pending = includeSelf ? [taskId] : [...(reverse.get(taskId) ?? [])];
+    for (let index = 0; index < pending.length; index++) {
+      const id = pending[index]!;
+      if (visited.has(id)) continue;
+      visited.add(id);
+      this.invalidateTaskResult(id, reason);
+      pending.push(...(reverse.get(id) ?? []));
+    }
+  }
+
+  reconcileResultValidity(): void {
+    this.db.transaction(() => {
+      const rows = this.db.prepare(`SELECT * FROM tasks WHERE result_valid = 1 AND status NOT IN ('DONE', 'CANCELLED', 'SPECULATIVE_DISCARDED') AND
+        (head_commit IS NOT NULL OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id = tasks.id AND r.role IN ('coding', 'repair') AND r.status IN ('CREATED', 'STARTING', 'RUNNING') AND r.input_versions_json IS NOT NULL))`).all() as TaskRow[];
+      const activeRuns = this.listActiveRuns();
+      for (const row of rows) {
+        const task = rowToTask(row);
+        const active = activeRuns.filter(run => run.taskId === task.id && ["coding", "repair"].includes(run.role));
+        const unknown = task.headCommit && !task.result?.runId && this.listTaskDependencies({ taskId: task.id, depStage: "action" }).length > 0;
+        if (unknown || (task.result?.runId && !this.isRunInputCurrent(task.result.runId)) || active.some(run => !this.isRunInputCurrent(run.id))) {
+          this.invalidateDownstreamResults(task.id, true, unknown ? "execution_provenance_missing" : "execution_input_changed");
+        }
+      }
+    })();
+  }
+
+  redoTask(rawInput: TaskRedoInput): TaskRecord {
+    const { taskId } = TaskRedoInputSchema.parse(rawInput);
+    return this.db.transaction(() => {
+      const task = this.getTask(taskId);
+      if (["DONE", "CANCELLED", "SPECULATIVE_DISCARDED"].includes(task.status) || task.result?.valid !== false) throw new IssueQError("INVALID_STATE_TRANSITION", "Only a stale unintegrated result can be redone", { taskId });
+      if (this.listActiveRuns().some(run => run.taskId === taskId)) throw new IssueQError("INVALID_STATE_TRANSITION", "Stop active workers before task redo", { taskId });
+      this.invalidateDownstreamResults(taskId, false, "upstream_result_redone");
+      this.markTaskQARunsStale(taskId);
+      this.db.prepare("DELETE FROM read_sets WHERE task_id = ?").run(taskId);
+      this.db.prepare("DELETE FROM task_preparations WHERE task_id = ?").run(taskId);
+      this.db.prepare("UPDATE artifacts SET status = 'DISCARDED' WHERE task_id = ?").run(taskId);
+      this.db.prepare(`UPDATE tasks SET head_commit = NULL, assigned_worktree = NULL, result_valid = 1, result_run_id = NULL, result_invalid_reason = NULL,
+        retry_count = 0, repair_attempts = 0, qa_infra_retries = 0, next_attempt_at = NULL, automation_blocked_reason = NULL WHERE id = ?`).run(taskId);
+      this.transitionTask(taskId, "READY", { reason: "result_redo_requested" });
+      this.events.append({ type: "TASK_RESULT_REDO_REQUESTED", entityType: "task", entityId: taskId, payload: { previousCommit: task.headCommit } });
+      return this.getTask(taskId);
+    })();
+  }
+
+  private taskHeadChanged(taskId: string, resultRunId?: string): void {
+    const task = this.getTask(taskId);
+    this.markTaskQARunsStale(taskId);
+    this.db.prepare("UPDATE tasks SET qa_infra_retries = 0, next_attempt_at = NULL, result_valid = 1, result_invalid_reason = NULL, result_run_id = ? WHERE id = ?").run(resultRunId ?? null, taskId);
+    if (this.listActiveRuns().some(run => run.taskId === taskId && ["coding", "repair"].includes(run.role) && run.id !== resultRunId)) this.invalidateTaskResult(taskId, "task_head_changed_while_executing");
+    if (task.headCommit && !resultRunId && this.listTaskDependencies({ taskId, depStage: "action" }).length > 0) this.invalidateTaskResult(taskId, "execution_provenance_missing");
+    this.invalidateDownstreamResults(taskId, false, "upstream_commit_changed");
+  }
+
   pauseTaskAutomation(taskId: string, reason = "user_cancelled"): TaskRecord {
     return this.db.transaction(() => {
       const task = this.getTask(taskId);
@@ -357,7 +467,7 @@ export class IssueQService {
       if (operation === "reset") {
         if (this.db.prepare("SELECT 1 FROM agent_runs WHERE task_id = ? AND status IN ('CREATED', 'STARTING', 'RUNNING') LIMIT 1").get(taskId)) throw new IssueQError("INVALID_STATE_TRANSITION", "Cannot reset automation while a worker is active", { taskId });
         this.db.prepare("UPDATE tasks SET repair_attempts = 0, qa_infra_retries = 0, retry_count = 0, next_attempt_at = NULL, automation_blocked_reason = NULL WHERE id = ?").run(taskId);
-        if (task.status === "BLOCKED" && task.automation?.blockedReason && task.headCommit) {
+        if (task.status === "BLOCKED" && task.automation?.blockedReason && task.headCommit && task.result?.valid !== false) {
           const qa = task.currentQaRunId ? this.getQARun(task.currentQaRunId) : null;
           const status = qa?.targetCommit === task.headCommit && qa.reportedVerdict === "FAILED" ? "QA_FAILED" : "QA_PENDING";
           this.transitionTask(taskId, status, { reason: "automation_budget_reset" });
@@ -510,6 +620,8 @@ export class IssueQService {
 
     const tx = this.db.transaction(() => {
       const current = this.getTask(input.taskId);
+      if (input.headCommit !== undefined && input.headCommit !== current.headCommit && (["DONE", "CANCELLED", "SPECULATIVE_DISCARDED"].includes(current.status) || current.result?.valid === false)) throw new IssueQError("DEPENDENCY_UNSATISFIED", "Cannot replace a terminal or stale result; use task redo", { taskId: current.id });
+      if (input.status && ["QA_PENDING", "QA_PASSED", "QA_FAILED", "REPAIRING", "INTEGRATING", "DONE"].includes(input.status)) this.assertTaskResultCurrent(current.id);
       const nextStatus = input.status ?? current.status;
       if (input.status && input.status !== current.status) {
         assertTaskTransition(current.status, input.status);
@@ -545,6 +657,8 @@ export class IssueQService {
           current.id,
         );
 
+      if (input.headCommit !== undefined && input.headCommit !== current.headCommit) this.taskHeadChanged(current.id);
+
       if (nextStatus !== current.status) {
         this.events.append({
           type: "TASK_STATE_CHANGED",
@@ -576,15 +690,18 @@ export class IssueQService {
       incrementRetry?: boolean;
       reason?: string;
       extraPayload?: Record<string, unknown>;
+      resultRunId?: string;
     } = {},
   ): TaskRecord {
     const tx = this.db.transaction(() => {
       const current = this.getTask(taskId);
-      assertTaskTransition(current.status, to);
-      if (options.headCommit !== undefined && options.headCommit !== current.headCommit) {
-        this.markTaskQARunsStale(taskId);
-        this.db.prepare("UPDATE tasks SET qa_infra_retries = 0, next_attempt_at = NULL WHERE id = ?").run(taskId);
+      if (options.headCommit !== undefined && options.headCommit !== current.headCommit && ["DONE", "CANCELLED", "SPECULATIVE_DISCARDED"].includes(current.status)) throw new IssueQError("DEPENDENCY_UNSATISFIED", "Terminal result commits are immutable", { taskId });
+      if (options.resultRunId) {
+        const source = this.getRun(options.resultRunId);
+        if (source.taskId !== taskId || source.status !== "COMPLETED" || source.outputCommit !== options.headCommit || !this.isRunInputCurrent(source.id)) throw new IssueQError("DEPENDENCY_UNSATISFIED", "Result publication requires the current completed execution", { taskId });
       }
+      if (["QA_PENDING", "QA_PASSED", "QA_FAILED", "REPAIRING", "INTEGRATING", "DONE"].includes(to) && !options.resultRunId) this.assertTaskResultCurrent(taskId);
+      assertTaskTransition(current.status, to);
 
       const now = new Date().toISOString();
       const nextRetry = options.incrementRetry
@@ -611,6 +728,8 @@ export class IssueQService {
           now,
           current.id,
         );
+
+      if (options.headCommit !== undefined && options.headCommit !== current.headCommit) this.taskHeadChanged(taskId, options.resultRunId);
 
       if (to !== current.status || options.incrementRetry || options.reason) {
         this.events.append({
@@ -711,6 +830,8 @@ export class IssueQService {
         },
       });
 
+      if (input.depStage === "action") this.invalidateDownstreamResults(input.taskId, true, "dependency_edges_changed");
+
       return {
         taskId: input.taskId,
         dependsOnTaskId: input.dependsOnTaskId,
@@ -734,6 +855,8 @@ export class IssueQService {
     const tx = this.db.transaction(() => {
       this.getTask(input.taskId);
 
+      const affectsAction = (!input.depStage || input.depStage === "action") && this.listTaskDependencies({ taskId: input.taskId, depStage: "action" }).some(edge => edge.dependsOnTaskId === input.dependsOnTaskId);
+
       const result = input.depStage
         ? this.db
             .prepare(
@@ -749,6 +872,7 @@ export class IssueQService {
             .run(input.taskId, input.dependsOnTaskId);
 
       if (result.changes > 0) {
+        if (affectsAction) this.invalidateDownstreamResults(input.taskId, true, "dependency_edges_changed");
         this.events.append({
           type: "TASK_DEPENDENCY_REMOVED",
           entityType: "task",
@@ -817,6 +941,7 @@ export class IssueQService {
   }): AgentRunRecord {
     const tx = this.db.transaction(() => {
       const task = this.getTask(params.taskId);
+      if (["coding", "repair"].includes(params.role)) this.assertTaskResultCurrent(task.id);
       if (params.automatic && (params.role !== (task.status === "QA_PENDING" ? "qa" : task.status === "QA_FAILED" ? "repair" : null)
         || !automaticTaskEligible(task, this.loadConfig().workflow, Date.now()))) {
         throw new IssueQError("INVALID_STATE_TRANSITION", "Automatic task is paused, delayed or has exhausted its budget", { taskId: task.id });
@@ -916,7 +1041,16 @@ export class IssueQService {
         AND base_commit = ? AND status IN ('CREATED', 'STARTING', 'RUNNING')`).get(run.id, run.taskId, baseCommit)) {
         throw new IssueQError("INVALID_STATE_TRANSITION", "QA is already running for this target commit", { runId, baseCommit });
       }
-      this.db.prepare("UPDATE agent_runs SET base_commit = ?, base_snapshot_id = ? WHERE id = ?").run(baseCommit, baseSnapshotId ?? null, runId);
+      let inputVersions: ExecutionInput | null = null;
+      if (run.role === "coding" || run.role === "repair") {
+        this.assertTaskResultCurrent(run.taskId);
+        const task = this.getTask(run.taskId);
+        const snapshot = baseSnapshotId ? this.getSnapshot(baseSnapshotId) : null;
+        const rootCommit = typeof snapshot?.manifest.metadata?.["rootCommit"] === "string" ? snapshot.manifest.metadata["rootCommit"] : baseCommit;
+        inputVersions = run.role === "repair" && task.result?.runId ? this.getRun(task.result.runId).inputVersions ?? this.getExecutionInput(run.taskId, rootCommit) : this.getExecutionInput(run.taskId, rootCommit);
+        if (snapshot?.kind === "dependency_input" && snapshot.manifest.metadata?.["inputKey"] !== inputVersions.inputKey) throw new IssueQError("DEPENDENCY_UNSATISFIED", "Input graph or commits changed before binding", { runId });
+      }
+      this.db.prepare("UPDATE agent_runs SET base_commit = ?, base_snapshot_id = ?, input_versions_json = ? WHERE id = ?").run(baseCommit, baseSnapshotId ?? null, inputVersions ? JSON.stringify(inputVersions) : null, runId);
       this.events.append({ type: "RUN_INPUT_BOUND", entityType: "agent_run", entityId: runId, payload: { baseCommit, baseSnapshotId: baseSnapshotId ?? null } });
       return this.getRun(runId);
     })();
@@ -1065,6 +1199,7 @@ export class IssueQService {
   }): QARunRecord {
     const tx = this.db.transaction(() => {
       const task = this.getTask(params.taskId);
+      if ((params.phase ?? "task_qa") === "task_qa" && params.targetCommit === task.headCommit) this.assertTaskResultCurrent(task.id);
       const id = makeId("QA");
       const now = new Date().toISOString();
       const phase = params.phase ?? "task_qa";
@@ -1232,7 +1367,7 @@ export class IssueQService {
     return this.db.transaction(() => {
       const qa = this.getQARun(qaRunId);
       const task = this.getTask(qa.taskId);
-      const current = qa.phase === "task_qa" && task.headCommit === qa.targetCommit && task.currentQaRunId === qa.id;
+      const current = qa.phase === "task_qa" && task.headCommit === qa.targetCommit && task.currentQaRunId === qa.id && task.result?.valid !== false;
       const stale = qa.status === "STALE" || (qa.phase === "task_qa" && task.headCommit !== null && !current);
       if (qa.reportedVerdict) {
         // A legacy terminal QA can predate its Task / Completion projection. Replay the
@@ -1412,7 +1547,7 @@ export class IssueQService {
     const rows = this.db.prepare("SELECT * FROM tasks WHERE status NOT IN ('DONE', 'CANCELLED', 'SPECULATIVE_DISCARDED') ORDER BY id").all() as TaskRow[];
     return rows.map(row => {
       const task = rowToTask(row);
-      return { taskId: task.id, status: task.status, ...task.automation! };
+      return { taskId: task.id, status: task.status, result: task.result, ...task.automation! };
     });
   }
 
@@ -1506,20 +1641,27 @@ export class IssueQService {
       if (!isTerminalAgentRunStatus(current.status)) this.transitionRun(runId, outcome.status, {
         exitCode: outcome.exitCode, outputCommit: outcome.outputCommit, summary: outcome.summary, resultJson: outcome.resultJson,
       });
+      else if (current.status === "COMPLETED" && outcome.status === "COMPLETED" && !current.outputCommit && outcome.outputCommit) this.transitionRun(runId, "COMPLETED", { outputCommit: outcome.outputCommit });
       const task = this.getTask(current.taskId);
       // Late legacy repairs cannot advance or replace the current attempt's Task / preparation.
       const newer = this.db.prepare(`SELECT 1 FROM agent_runs WHERE task_id = ? AND role IN ('coding', 'repair', 'prep')
         AND rowid > (SELECT rowid FROM agent_runs WHERE id = ?) LIMIT 1`).get(task.id, runId);
       const successful = outcome.status === "COMPLETED";
       if ((current.role === "coding" || current.role === "repair") && successful && outcome.outputCommit) {
+        const resultValid = this.isRunInputCurrent(runId);
         if (outcome.snapshot && !this.db.prepare("SELECT 1 FROM snapshots WHERE json_extract(manifest_json, '$.metadata.runId') = ? AND kind = 'task_result'").get(runId)) {
-          this.createSnapshot({ ...outcome.snapshot, kind: "task_result", metadata: { ...outcome.snapshot.metadata, taskId: task.id, runId } });
+          this.createSnapshot({ ...outcome.snapshot, kind: "task_result", metadata: { ...outcome.snapshot.metadata, taskId: task.id, runId, resultValid, executionInput: current.inputVersions } });
         }
         if (!this.db.prepare("SELECT 1 FROM completion_buffer WHERE run_id = ?").get(runId)) {
           this.recordCompletion({ taskId: task.id, runId, baseCommit: current.baseCommit, outputCommit: outcome.outputCommit });
         }
-        if (!newer && ((current.role === "coding" && task.status === "EXECUTING") || (current.role === "repair" && task.status === "REPAIRING"))) {
-          this.transitionTask(task.id, "QA_PENDING", { headCommit: outcome.outputCommit, reason: "commit_created", extraPayload: { runId } });
+        if (!resultValid) {
+          this.db.prepare("UPDATE agent_runs SET input_valid = 0 WHERE id = ?").run(runId);
+          this.db.prepare("UPDATE completion_buffer SET result_valid = 0, qa_status = 'STALE' WHERE run_id = ?").run(runId);
+          if (!newer) this.invalidateDownstreamResults(task.id, true, "execution_input_changed");
+        }
+        if (resultValid && !newer && ((current.role === "coding" && task.status === "EXECUTING") || (current.role === "repair" && task.status === "REPAIRING"))) {
+          this.transitionTask(task.id, "QA_PENDING", { headCommit: outcome.outputCommit, resultRunId: runId, reason: "commit_created", extraPayload: { runId } });
         }
       } else if (current.role === "prep" && successful && outcome.preparation && !newer &&
           (task.status === "PREPARING" || task.status === "REPREPARING")) {

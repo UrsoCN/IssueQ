@@ -46,4 +46,16 @@ pnpm issueq status --json
 
 `pause` 只暂停新调度，不中断当前 Worker；`run cancel` 会同时暂停该任务的自动化。`resume` 保留预算与退避，耗尽预算时须显式 `reset`。`reset` 要求无活跃 Worker，清空重试与阻塞并恢复自动化，但不解除其他原因的 `BLOCKED`。终态 Task 不支持重启。状态的 `automation` 列表给出暂停、计数、下一次尝试和预算阻塞；容量原因见 `scoreboard.backpressureReasons` 与 `storage`。容量不足只等待，不消耗循环预算。
 
-Repair 的 `ISSUEQ_REPAIR_INPUT_PATH` 包含持久化完整缺陷及验收标准；详见 `skills/issueq-repair/SKILL.md`。自动化尚不包含集成交付；上游变更导致下游结果失效的保护仍按 TODO 的 M3.3 推进。
+Repair 的 `ISSUEQ_REPAIR_INPUT_PATH` 包含持久化完整缺陷及验收标准；详见 `skills/issueq-repair/SKILL.md`。自动化尚不包含集成交付，安全交付按 TODO 的 Milestone 4 推进。
+
+## 执行结果版本与显式重做
+
+Coding 记录 action 依赖闭包中的提交和完整依赖边；Repair 继承被修复结果的执行输入。上游提交、依赖边或运行中的自身 head 改变时，未集成下游结果保守失效，Task 转 `BLOCKED`，旧 QA / Completion 记为 STALE，晚到 Worker 结果只归档而不推进 Task。Supervisor 停止失效执行，重启后重新核对版本。
+
+`task get` / `status.automation[].result` 显示 `valid`、`reason` 和结果所属 `runId`，`run status` 提供 `inputVersions` / `inputValid`，Completion 提供 `resultValid`。失效结果禁止 QA、Repair 和交付状态迁移，automation reset 不能绕过此阻塞。
+
+```bash
+pnpm issueq task redo <taskId> --json
+```
+
+`redo` 要求任务未终结且无活跃 Worker；清空当前 head、旧 Preparation / Read Set 和重试预算，从 `READY` 使用当前依赖重新执行。旧提交、Run 与 Completion 保留为历史，Task 的暂停选择保留；暂停任务还需显式 resume。升级前缺少可信输入版本的依赖任务产出会保守阻塞，可按相同路径重做。仓库目标 Ref 的后续移动由集成候选重新验证，不被当作隔离 Task 的新产出。

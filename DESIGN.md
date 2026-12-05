@@ -275,7 +275,9 @@ Scheduler 以事件驱动 + 定时 Tick（例如每 1s）运行，完全确定�
 
 - **QA 版本门禁（Review R4）**：每个 QARun 有持久化 attempt 和 reportedVerdict，Task 记录当前有效 QA。只有 targetCommit = 当前 headCommit 且 attempt 有效时，结果才更新 Task 和当前 Completion；旧提交、Repair 前 QA 或过期 attempt 记为 STALE，保留历史 verdict。更新 head 时撤销旧 QA；报告缺失或损坏按退出码回退，有效结构化报告优先于退出码，超时 / 取消 / runtime error 记 INCONCLUSIVE。
 
-- **可选自动 QA / Repair（M3.1 / M3.2 / M3.4）**：默认关闭，由 Scheduler 共用原子准入、角色槽位和真实 Worktree 配额派发；Task 持久化暂停、Repair 轮数、QA 基础设施重试与指数退避。Repair 在认领时原子消费预算，成功提交也不清空循环次数；自动 QA 缺失 / 非法报告必须 INCONCLUSIVE，不凭退出码通过。完整 QA 缺陷随终结意图和 QA 投影持久化，并通过 `ISSUEQ_REPAIR_INPUT_PATH` 绑定 Repair 的任务 / 目标提交。用户取消暂停后续自动调度，daemon 停止不暂停，STALE 自动 QA 取消不影响新版本预算；显式 reset 要求无活跃 Worker且不绕过其他阻塞。上游版本变化的下游结果保护另见 TODO M3.3。
+- **可选自动 QA / Repair（Milestone 3）**：默认关闭，由 Scheduler 共用原子准入、角色槽位和真实 Worktree 配额派发；Task 持久化暂停、Repair 轮数、QA 基础设施重试与指数退避。Repair 在认领时原子消费预算，成功提交也不清空循环次数；自动 QA 缺失 / 非法报告必须 INCONCLUSIVE，不凭退出码通过。完整 QA 缺陷随终结意图和 QA 投影持久化，并通过 `ISSUEQ_REPAIR_INPUT_PATH` 绑定 Repair 的任务 / 目标提交。用户取消暂停后续自动调度，daemon 停止不暂停，STALE 自动 QA 取消不影响新版本预算；显式 reset 要求无活跃 Worker且不绕过其他阻塞。
+
+- **下游执行结果有效性（M3.3）**：Run 在输入绑定时记录仓库根基线、action 依赖闭包提交及依赖边，Repair 继承当前结果的输入。上游 head 或 action 边变化与后代结果失效在同一事务落态：未集成 Task 转 BLOCKED，Run.inputValid / Completion.resultValid 为 false，撤销旧 QA 与 Artifact；晚到完成只保留历史，不发布当前 Task head。Supervisor 停止陈旧执行并在重启时核对输入，缺少可信历史输入的依赖产出保守失效。只有 `task redo` 在无活跃 Worker 时清空旧 head / Prep / Read Set 并恢复 READY，automation reset 不绕过版本阻塞；DONE 结果不回滚。根 Ref 后续移动由 Milestone 4 集成候选处理，不重新归属为隔离 Task 的输出。
 
 - **Git Ref 锚定与 Worktree GC**：
   - Worker 在 detached HEAD Worktree 中产出的 Commit 若在 Worktree 清理后无引用指向，会被 `git gc` 回收。

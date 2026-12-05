@@ -49,6 +49,7 @@ import {
   TaskPrepareInputSchema,
   TaskUpdateInputSchema,
   TaskAutomationInputSchema,
+  TaskRedoInputSchema,
   RepairInputManifestSchema,
   TaskValidateInputSchema,
   toIssueQError,
@@ -207,6 +208,8 @@ export class SupervisorDaemon {
         config.scheduler.speculativeBudget,
       needsWorktree: this.schedulerCreateWorktree,
       validateReadyPreparations: async () => {
+        this.service.reconcileResultValidity();
+        await this.reconcileInvalidResultWorkers();
         await this.reconcileStaleQaWorkers();
         return this.validateReadyPreparations();
       },
@@ -236,6 +239,7 @@ export class SupervisorDaemon {
 
     try {
       await this.recoverOrphanRuns();
+      this.service.reconcileResultValidity();
       await this.ensureInitialSnapshot();
       await this.validateReadyPreparations();
 
@@ -369,6 +373,9 @@ export class SupervisorDaemon {
 
   private async checkExpiredLeases(): Promise<void> {
     if (this.stopping) return;
+    this.service.reconcileResultValidity();
+    await this.reconcileInvalidResultWorkers();
+    await this.reconcileStaleQaWorkers();
     for (const outcome of this.service.listPendingRunFinalizations()) {
       if (!this.finalizations.has(outcome.runId)) await this.replayRunFinalization(outcome);
     }
@@ -394,22 +401,7 @@ export class SupervisorDaemon {
   }
 
   private dependencyInput(taskId: string, rootCommit: string) {
-    const edges = this.service.listTaskDependencies({ depStage: "action" });
-    const visited = new Set<string>();
-    const dependencies: Array<{ taskId: string; commit: string }> = [];
-    const visit = (id: string): void => {
-      if (visited.has(id)) return;
-      visited.add(id);
-      for (const edge of edges.filter((edge) => edge.taskId === id)
-        .sort((a, b) => a.dependsOnTaskId.localeCompare(b.dependsOnTaskId))) visit(edge.dependsOnTaskId);
-      if (id !== taskId) {
-        const commit = this.service.getTask(id).headCommit;
-        if (commit) dependencies.push({ taskId: id, commit });
-      }
-    };
-    visit(taskId);
-    const inputKey = crypto.createHash("sha256").update(JSON.stringify({ rootCommit, dependencies })).digest("hex");
-    return { rootCommit, dependencies, inputKey };
+    return this.service.getExecutionInput(taskId, rootCommit);
   }
 
   private async resolveTaskInputSnapshot(taskId: string): Promise<SnapshotRecord | null> {
@@ -431,7 +423,7 @@ export class SupervisorDaemon {
     }
     const snapshot = this.service.createSnapshot({
       kind: "dependency_input", gitCommit: commit, files,
-      metadata: { taskId, ...input },
+      metadata: { ...input },
     });
     await anchorCommitRef(repoRoot, `refs/issueq/inputs/${snapshot.id}`, commit);
     return snapshot;
@@ -721,6 +713,12 @@ export class SupervisorDaemon {
         this.schedulerLoop.notify();
         return updated;
       }
+      case "task.redo": {
+        const updated = this.service.redoTask(TaskRedoInputSchema.parse(params));
+        await this.syncTaskCommitRef(updated.id);
+        this.schedulerLoop.notify();
+        return updated;
+      }
       case "task.dep.add": {
         const dep = this.service.addTaskDependency(
           TaskDepAddInputSchema.parse(params),
@@ -998,6 +996,7 @@ export class SupervisorDaemon {
   }
 
   private async assertActionInput(runId: string, snapshot: SnapshotRecord | null): Promise<void> {
+    if (!this.service.isRunInputCurrent(runId)) throw new IssueQError("DEPENDENCY_UNSATISFIED", "Run input was superseded before activation", { runId });
     if (snapshot?.kind === "dependency_input") {
       const rootCommit = snapshot.manifest.metadata?.["rootCommit"] as string;
       const head = await getHeadCommit(this.service.paths.repoRoot);
@@ -1535,6 +1534,14 @@ export class SupervisorDaemon {
     return this.service.getRun(runId);
   }
 
+  private async reconcileInvalidResultWorkers(): Promise<void> {
+    for (const entry of this.activeRuns.values()) {
+      if (["coding", "repair"].includes(entry.role) && !this.service.isRunInputCurrent(entry.runId)) {
+        await this.interruptRun(entry.runId, "CANCELLED", "Execution dependency input was superseded", "input_superseded");
+      }
+    }
+  }
+
   private async reconcileStaleQaWorkers(): Promise<void> {
     for (const entry of this.activeRuns.values()) {
       if (entry.role !== "qa" || !entry.qaRunId || !this.service.getRun(entry.runId).automatic) continue;
@@ -1550,6 +1557,7 @@ export class SupervisorDaemon {
     if (!this.service.getRun(runId).automatic) return;
     const qa = this.service.getQARun(qaRunId);
     const task = this.service.getTask(qa.taskId);
+    this.service.assertTaskResultCurrent(task.id);
     if (task.headCommit !== qa.targetCommit || task.currentQaRunId !== qa.id || qa.status === "STALE") {
       throw new IssueQError("INVALID_STATE_TRANSITION", "Automatic QA input changed before execution", { runId, qaRunId });
     }

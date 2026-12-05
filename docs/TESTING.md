@@ -101,4 +101,6 @@ node scripts/agent-smoke.mjs --platform deepseek-harness
 
 ### 自动 QA / Repair 首批回归
 
-`automation.unit` / `automation.integration` 验证独立预算、退避、原子认领回滚、重放及暂停 / 重置约束。`automatic-workflow.integration` 验证完整循环、持续缺陷、非法报告、取消与多次恢复、旧 QA 取消、保留工作区容量和 Repair 实际消费持久化缺陷。CLI E2E 验证在线 / 离线状态与控制；`qa-crash.e2e` 在真实 SIGKILL 后验证 stdout 的缺陷与详细证据完整恢复。下游结果版本变化的完整闭环验收仍待 M3.3 / M3.5。
+`automation.unit` / `automation.integration` 验证独立预算、退避、原子认领回滚、重放及暂停 / 重置约束。`automatic-workflow.integration` 验证完整循环、持续缺陷、非法报告、取消与多次恢复、旧 QA 取消、保留工作区容量和 Repair 实际消费持久化缺陷，以及依赖下游实际消费修复后的输入。CLI E2E 验证在线 / 离线状态、控制与 redo；`qa-crash.e2e` 在真实 SIGKILL 后验证 stdout 的完整缺陷恢复；`automatic-workflow-crash.e2e` 验证实际 QA 进程被杀后，只消费一次基础设施预算并恢复调度。
+
+`core` / `runtime` 的 `result-validity.integration` 覆盖上游发布与传递失效原子回滚、晚到 QA / 执行结果、依赖边变化、陈旧 Worker 停止、显式重做与旧 Prep 丢弃、升级时未知输入保守失效、终态 Run 输入恢复和一万层依赖闭包。42 个测试文件 / 198 个用例通过，完整 Milestone 3 仍不代表已实现安全集成交付。

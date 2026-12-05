@@ -20,3 +20,4 @@ You are executing a single assigned task inside an isolated Git Worktree managed
 ## Boundaries
 - Never merge into `main` or modify other tasks' worktrees.
 - Never bypass failing checks; report blockers clearly in your summary output.
+- If the task result or Run input is marked invalid, stop and report the superseded input; do not reset budgets or restore status to force publication. The caller owns explicit `task redo` after workers have stopped.

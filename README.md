@@ -24,7 +24,7 @@ IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU
 - **实施顺序（详见 `TODO.md`）**：
   - Milestone 3：自动 QA/Repair 与下游结果版本保护；Milestone 4：安全集成与交付；Milestone 5：Artifact DAG 与局部重算，测量先于动态推测优化。
 
-开发分支已增加可选自动 QA/Repair、任务级暂停 / 恢复 / 预算重置、持久化缺陷与 Repair 输入；默认不启用。配置与控制语义见 `docs/CONFIGURATION.md`，Repair 指南见 `skills/issueq-repair/SKILL.md`。完整 Milestone 3 尚未发布。
+开发分支已完成 Milestone 3：可选自动 QA/Repair、任务级暂停 / 恢复 / 预算重置、持久化缺陷与 Repair 输入，以及上游变更后的下游结果失效与 `task redo`；默认不启用自动循环。配置与控制语义见 `docs/CONFIGURATION.md`，Repair 指南见 `skills/issueq-repair/SKILL.md`。该里程碑尚未创建发布 Tag，安全集成交付仍待 Milestone 4。
 
 ---
 

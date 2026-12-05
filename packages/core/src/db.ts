@@ -284,6 +284,18 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE qa_runs ADD COLUMN report_json TEXT;
     `,
   },
+  {
+    version: 12,
+    name: "012_execution_result_validity",
+    sql: `
+      ALTER TABLE tasks ADD COLUMN result_valid INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE tasks ADD COLUMN result_run_id TEXT REFERENCES agent_runs(id);
+      ALTER TABLE tasks ADD COLUMN result_invalid_reason TEXT;
+      ALTER TABLE agent_runs ADD COLUMN input_versions_json TEXT;
+      ALTER TABLE agent_runs ADD COLUMN input_valid INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE completion_buffer ADD COLUMN result_valid INTEGER NOT NULL DEFAULT 1;
+    `,
+  },
 ];
 
 export type IssueQDatabase = Database.Database;

@@ -21,6 +21,7 @@ import {
   RunWaitInputSchema,
   TaskStatusSchema,
   TaskAutomationInputSchema,
+  TaskRedoInputSchema,
   type AgentRunRecord,
   type ArtifactRecord,
   type DaemonStatusOutput,
@@ -505,6 +506,16 @@ export function createProgram(): Command {
         },
       ),
     );
+
+  task.command("redo")
+    .argument("<taskId>", "Task ID")
+    .description("Discard a stale unintegrated result and recompute from current dependencies")
+    .action(runAction(async (taskId: string) => {
+      const globals = getGlobalOpts();
+      const repoRoot = await detectWorkspaceRoot(globals.cwd);
+      const client = await ensureDaemonRunning(repoRoot);
+      printSuccess(await client.call<TaskRecord>("task.redo", TaskRedoInputSchema.parse({ taskId })), globals);
+    }));
 
   task.command("automation")
     .argument("<taskId>", "Task ID")

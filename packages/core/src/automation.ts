@@ -7,7 +7,7 @@ export function automationBudgetBlocker(task: TaskRecord, config: WorkflowConfig
 }
 
 export function automaticTaskEligible(task: TaskRecord, config: WorkflowConfig, nowMs: number): boolean {
-  if (!task.headCommit || task.automation?.paused || automationBudgetBlocker(task, config)) return false;
+  if (!task.headCommit || task.result?.valid === false || task.automation?.paused || automationBudgetBlocker(task, config)) return false;
   if (task.automation?.nextAttemptAt && Date.parse(task.automation.nextAttemptAt) > nowMs) return false;
   return (task.status === "QA_PENDING" && config.autoQa) || (task.status === "QA_FAILED" && config.autoRepair);
 }

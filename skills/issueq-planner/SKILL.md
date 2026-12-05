@@ -35,3 +35,4 @@ issueq status --json
 - Do not modify source code during planning.
 - Always inspect existing tasks first (`issueq task list --json`) to avoid duplicates.
 - Verify the task graph is acyclic; only declare real data/contract dependencies so independent tasks can execute out of order.
+- Declare action edges before execution. Changing them can invalidate unintegrated descendants; inspect `status` and use explicit `task redo` only when authorized to restart stale work, after active workers have stopped. An automation budget reset does not clear result invalidation.

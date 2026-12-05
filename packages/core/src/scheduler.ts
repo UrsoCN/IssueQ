@@ -137,7 +137,7 @@ export class IssueQueue {
     }
 
     const candidates = service.listSchedulingTasks(["ACTION_READY", "READY", "REPREPARING", ...(speculativePrepEnabled ? ["BACKLOG" as const] : []),
-      ...(config.workflow.autoQa ? ["QA_PENDING" as const] : []), ...(config.workflow.autoRepair ? ["QA_FAILED" as const] : [])]);
+      ...(config.workflow.autoQa ? ["QA_PENDING" as const] : []), ...(config.workflow.autoRepair ? ["QA_FAILED" as const] : [])]).filter(task => task.result?.valid !== false);
     const actionCandidates = candidates.filter((task) => task.status === "ACTION_READY" || task.status === "READY");
     const reprepareCandidates = candidates.filter((task) => task.status === "REPREPARING");
     const backlogCandidates = speculativePrepEnabled

@@ -62,6 +62,26 @@ async function stopTestDaemon(repo: string): Promise<void> {
 }
 
 describe("@issueq/cli cross-process E2E", () => {
+  it("exposes invalid results and explicit task redo through the built CLI", async () => {
+    const repo = await makeTempGitRepo();
+    const run = (args: string[]) => runCliJson([...args, "--cwd", repo, "--json"]);
+    await run(["init"]);
+    for (const id of ["A", "B"]) await run(["task", "create", "--id", id, "--title", id]);
+    await run(["task", "dep", "add", "B", "--on", "A"]);
+    const work = async (taskId: string) => {
+      const response = await runCliJson<AgentRunRecord>(["run", "spawn", "--task", taskId, "--adapter", "shell", "--instructions",
+        `echo result > ${taskId.toLowerCase()}.txt; git add ${taskId.toLowerCase()}.txt; git commit -m result`, "--cwd", repo, "--json"]);
+      if (!response.body.ok) throw new Error("Worker launch failed");
+      await run(["run", "wait", response.body.data.id, "--timeout", "5000"]);
+    };
+    await work("A"); await work("B");
+    await run(["task", "dep", "remove", "B", "--on", "A", "--stage", "action"]);
+    expect((await run(["task", "get", "B"])).body).toMatchObject({ ok: true, data: { status: "BLOCKED", result: { valid: false, reason: "dependency_edges_changed" } } });
+    expect((await run(["task", "redo", "B"])).body).toMatchObject({ ok: true, data: { status: "READY", headCommit: null, result: { valid: true, runId: null } } });
+    await work("B");
+    expect((await run(["task", "get", "B"])).body).toMatchObject({ ok: true, data: { status: "QA_PENDING", result: { valid: true } } });
+  });
+
   it("persists Task automation controls and exposes them in online and offline status", async () => {
     const repo = await makeTempGitRepo();
     const run = (args: string[]) => runCliJson([...args, "--cwd", repo, "--json"]);

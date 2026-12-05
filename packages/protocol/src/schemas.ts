@@ -50,13 +50,27 @@ export const TaskAutomationStateSchema = z.object({
 });
 export type TaskAutomationState = z.infer<typeof TaskAutomationStateSchema>;
 
+export const TaskResultStateSchema = z.object({ valid: z.boolean(), runId: z.string().nullable(), reason: z.string().nullable() });
+export type TaskResultState = z.infer<typeof TaskResultStateSchema>;
+
+export const ExecutionInputSchema = z.object({
+  taskId: z.string(),
+  rootCommit: z.string().nullable(),
+  dependencies: z.array(z.object({ taskId: z.string(), commit: z.string(), resultValid: z.boolean() })),
+  actionEdges: z.array(z.object({ taskId: z.string(), dependsOnTaskId: z.string(), requiredArtifactType: z.string().nullable() })),
+  inputKey: z.string(),
+});
+export type ExecutionInput = z.infer<typeof ExecutionInputSchema>;
+
 export const TaskAutomationStatusSchema = TaskAutomationStateSchema.extend({
   taskId: z.string(),
   status: TaskStatusSchema,
+  result: TaskResultStateSchema.optional(),
 });
 export type TaskAutomationStatus = z.infer<typeof TaskAutomationStatusSchema>;
 
 export const TaskRecordSchema = z.object({
+  result: TaskResultStateSchema.optional(),
   automation: TaskAutomationStateSchema.optional(),
   currentQaRunId: z.string().nullable().optional(),
   id: z.string(),
@@ -115,6 +129,9 @@ export const TaskAutomationInputSchema = z.object({
 });
 export type TaskAutomationInput = z.infer<typeof TaskAutomationInputSchema>;
 
+export const TaskRedoInputSchema = z.object({ taskId: z.string().min(1) });
+export type TaskRedoInput = z.infer<typeof TaskRedoInputSchema>;
+
 // --- Task Dependencies (DAG) ---
 
 export const TaskDependencyRecordSchema = z.object({
@@ -158,7 +175,7 @@ export const TaskDependencyCheckOutputSchema = z.object({
   stage: DependencyStageSchema,
   satisfied: z.boolean(),
   blockingTaskIds: z.array(z.string()),
-  blockingReasons: z.array(z.object({ taskId: z.string(), reason: z.enum(["upstream_status", "required_artifact_unavailable"]), requiredArtifactType: z.string().nullable() })),
+  blockingReasons: z.array(z.object({ taskId: z.string(), reason: z.enum(["upstream_status", "upstream_result_stale", "required_artifact_unavailable"]), requiredArtifactType: z.string().nullable() })),
   dependencies: z.array(TaskDependencyRecordSchema),
 });
 export type TaskDependencyCheckOutput = z.infer<
@@ -170,6 +187,8 @@ export type TaskDependencyCheckOutput = z.infer<
 export const RunErrorSchema = z.object({ code: ErrorCodeSchema, message: z.string(), details: z.record(z.unknown()).optional() });
 
 export const AgentRunRecordSchema = z.object({
+  inputVersions: ExecutionInputSchema.nullable().optional(),
+  inputValid: z.boolean().optional(),
   automatic: z.boolean().optional(),
   error: RunErrorSchema.nullable().optional(),
   id: z.string(),
@@ -476,6 +495,7 @@ export const CompletionQaStatusSchema = z.enum([
 export type CompletionQaStatus = z.infer<typeof CompletionQaStatusSchema>;
 
 export const CompletionBufferEntrySchema = z.object({
+  resultValid: z.boolean().optional(),
   id: z.string(),
   taskId: z.string(),
   runId: z.string(),

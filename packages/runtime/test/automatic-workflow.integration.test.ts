@@ -9,7 +9,7 @@ import { createTestGitRepo, createTestScope, waitFor } from "../../../test/helpe
 
 const scope = createTestScope();
 
-async function setup(options: { alwaysFail?: boolean; inconclusive?: boolean; invalidReport?: boolean; backoffMs?: number; maxWorktrees?: number } = {}) {
+async function setup(options: { alwaysFail?: boolean; inconclusive?: boolean; invalidReport?: boolean; backoffMs?: number; maxWorktrees?: number; requireQaForDependencies?: boolean } = {}) {
   const repo = await createTestGitRepo(scope, "issueq-auto-workflow-");
   const { service } = scope.initWorkspace(repo);
   const config = service.loadConfig();
@@ -42,7 +42,7 @@ async function setup(options: { alwaysFail?: boolean; inconclusive?: boolean; in
   const registry = new AdapterRegistry();
   registry.register(adapter);
   const supervisor = new SupervisorDaemon({ repoRoot: repo, adapters: registry,
-    scheduler: { enabled: false, tickIntervalMs: 50, defaultAdapter: "mock" },
+    scheduler: { enabled: false, tickIntervalMs: 50, defaultAdapter: "mock", requireQaForDependencies: options.requireQaForDependencies },
   });
   scope.defer(() => supervisor.stop());
   await supervisor.start();
@@ -59,6 +59,28 @@ async function nextWorker(adapter: ControlledAdapter, role: "qa" | "repair") {
 }
 
 describe("automatic QA / Repair workflow", () => {
+  it("runs a dependency-gated automatic workflow and makes the downstream consume the repaired upstream", async () => {
+    const { adapter, client } = await setup({ requireQaForDependencies: true });
+    await client.call("task.create", { id: "DOWN", title: "Downstream", initialStatus: "BACKLOG" });
+    await client.call("task.dep.add", { taskId: "DOWN", dependsOnTaskId: "AUTO" });
+    await client.call("task.update", { taskId: "DOWN", status: "READY" });
+    await adapter.complete("AUTO");
+    await nextWorker(adapter, "qa"); await adapter.complete("AUTO", "qa");
+    await nextWorker(adapter, "repair");
+    expect(adapter.requests.some(req => req.taskId === "DOWN")).toBe(false);
+    await adapter.complete("AUTO", "repair");
+    await nextWorker(adapter, "qa");
+    expect(adapter.requests.some(req => req.taskId === "DOWN")).toBe(false);
+    await adapter.complete("AUTO", "qa");
+    const downstream = (await waitFor(() => adapter.requests, requests => requests.some(req => req.taskId === "DOWN" && req.role === "coding"))).find(req => req.taskId === "DOWN")!;
+    expect(fs.readFileSync(path.join(downstream.workspace, "result.txt"), "utf8")).toBe("revision 2\n");
+    await adapter.complete("DOWN");
+    await nextWorker(adapter, "qa"); await adapter.complete("DOWN", "qa");
+    const done = await waitFor(() => client.call<TaskRecord>("task.get", { taskId: "DOWN" }), task => task.status === "QA_PASSED");
+    expect(done).toMatchObject({ result: { valid: true }, automation: { repairAttempts: 0, qaInfraRetries: 0 } });
+    expect(await client.call<TaskRecord>("task.get", { taskId: "AUTO" })).toMatchObject({ automation: { repairAttempts: 1 } });
+  });
+
   it("runs Coding -> failed QA -> Repair -> passing QA with current commits and durable defects", async () => {
     const { adapter, client, starts, repo } = await setup();
     await adapter.complete("AUTO");
