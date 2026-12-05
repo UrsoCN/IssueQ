@@ -2,6 +2,16 @@
 
 本文档归档已完成的里程碑；未完成工作仅保留在 `TODO.md`。版本与 Tag 规则见 `README.md` 与 `AGENTS.md`。
 
+## 未发布 — B1 工作流指标（2026-12-06）
+
+- **可复算指标**：只读 CLI / RPC / 离线查询阶段耗时、真实端到端交付、上报 Token / 成本、复用 / 失效 / 返工 / 取消及资源峰值；缺失数据为 unknown，采样与统计口径见 `docs/METRICS.md`。
+- **独立用量证据**：每 Run / 字段幂等保存首次可信上报，取消胜出、Git 捕获失败和 stdout 崩溃恢复不丢失已上报用量，也不改写终态决定。
+- **运行时回归**：资源采样采用 immediate 事务避免竞争升级；被拒绝的 Supervisor 不得停止已选 owner 的 Worker。49 个测试文件 / 245 个用例与 release 门禁通过。
+
+B1 已完成；四组 Worker 对照与有界推测策略 B2–B3 仍在 `TODO.md`，未创建新 Tag。
+
+---
+
 ## 未发布 — Milestone 5 Artifact DAG 与局部重准备（2026-12-06）
 
 - **不可变产物图**：稳定逻辑键、版本 heads、精确 Artifact 输入边与 inline Read Set 归属；文件 / 目录成员 / 契约哈希及跨版本环检测，旧全量清单兼容。

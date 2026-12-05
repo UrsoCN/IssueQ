@@ -7,6 +7,7 @@ import {
   IssueQError,
   QAReportSchema,
   PreparedManifestSchema,
+  TokenUsageSchema,
   type AgentRole,
   type ActionInputManifest,
   type RepairInputManifest,
@@ -34,6 +35,7 @@ export interface AgentRequest {
 }
 
 export interface AgentRunResult {
+  costUsd?: number;
   exitCode: number;
   timedOut?: boolean;
   summary: string;
@@ -385,6 +387,7 @@ export class CiAdapter implements AgentAdapter {
 }
 
 interface ParsedCliOutput {
+  costUsd?: number;
   qaReport?: QAReport;
   summary?: string;
   verdict?: QAVerdict;
@@ -457,11 +460,10 @@ export function parseStructuredCliOutput(stdout: string): ParsedCliOutput | null
   }
   const usage = obj["tokenUsage"];
   if (usage && typeof usage === "object" && !Array.isArray(usage)) {
-    const u = usage as Record<string, unknown>;
-    if (typeof u["input"] === "number" && typeof u["output"] === "number") {
-      result.tokenUsage = { input: u["input"], output: u["output"] };
-    }
+    const parsed = TokenUsageSchema.safeParse(usage);
+    if (parsed.success) result.tokenUsage = parsed.data;
   }
+  if (typeof obj["costUsd"] === "number" && Number.isFinite(obj["costUsd"]) && obj["costUsd"] >= 0) result.costUsd = obj["costUsd"];
 
   return result;
 }
@@ -634,6 +636,7 @@ export class CliAgentAdapter implements AgentAdapter {
             : {}),
           ...(parsed?.artifacts ? { artifacts: parsed.artifacts } : {}),
           ...(parsed?.tokenUsage ? { tokenUsage: parsed.tokenUsage } : {}),
+          ...(parsed?.costUsd !== undefined ? { costUsd: parsed.costUsd } : {}),
           rawLogPath: req.logPath,
         });
       });

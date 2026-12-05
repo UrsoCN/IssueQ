@@ -35,6 +35,7 @@ import {
   JsonRpcRequestSchema,
   PreparationReportSchema,
   ReprepareInputManifestSchema,
+  WorkflowMetricsInputSchema,
   QAReportSchema,
   QaGetInputSchema,
   QaListInputSchema,
@@ -232,7 +233,7 @@ export class SupervisorDaemon {
         await this.reconcileStaleQaWorkers();
         return this.validateReadyPreparations();
       },
-      refreshResources: () => refreshWorktreeAccounting(this.service, this.scoreboard),
+      refreshResources: () => refreshWorktreeAccounting(this.service, this.scoreboard, true),
       dispatch: (item, reservationToken, speculative) =>
         this.dispatchScheduledItem(item, reservationToken, speculative),
     });
@@ -258,6 +259,7 @@ export class SupervisorDaemon {
 
     try {
       await this.recoverOrphanRuns();
+      refreshWorktreeAccounting(this.service, this.scoreboard, true);
       this.service.reconcileResultValidity();
       await this.ensureInitialSnapshot();
       await this.validateReadyPreparations();
@@ -331,6 +333,8 @@ export class SupervisorDaemon {
     this.stopping = true;
 
     this.schedulerLoop.stop();
+    // A rejected / never-started instance does not own shared Run or filesystem state.
+    if (!this.lockAcquired) { this.service.close(); return; }
 
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
@@ -571,7 +575,7 @@ export class SupervisorDaemon {
         await this.completeRun(entry, { exitCode: outcome.exitCode ?? (outcome.status === "COMPLETED" ? 0 : 1),
           timedOut: outcome.status === "TIMEOUT", summary: recovered?.summary ?? outcome.summary,
           outputCommit: outcome.outputCommit ?? run.outputCommit ?? recovered?.outputCommit,
-          artifacts: recovered?.artifacts, tokenUsage: recovered?.tokenUsage, rawLogPath: run.logPath ?? "" });
+          artifacts: recovered?.artifacts, tokenUsage: recovered?.tokenUsage, costUsd: recovered?.costUsd, rawLogPath: run.logPath ?? "" });
       } catch (error) {
         const failure = toIssueQError(error);
         this.service.stageRunFinalization({ ...outcome, status: "FAILED", capturePending: false, summary: failure.message, reason: "capture_recovery_failed",
@@ -688,7 +692,7 @@ export class SupervisorDaemon {
   }
 
   private dispatch(method: string, params: unknown): Promise<unknown> {
-    const readonly = ["daemon.status", "workflow.status", "config.show", "config.validate", "run.status", "task.get", "task.list", "qa.get", "qa.list", "snapshot.get", "snapshot.list", "artifact.list", "scheduler.status", "integration.get", "integration.list"].includes(method);
+    const readonly = ["daemon.status", "workflow.status", "workflow.metrics", "config.show", "config.validate", "run.status", "task.get", "task.list", "qa.get", "qa.list", "snapshot.get", "snapshot.list", "artifact.list", "scheduler.status", "integration.get", "integration.list"].includes(method);
     if (!readonly && this.maintenanceRunning) return Promise.reject(new IssueQError("RESOURCE_LIMIT", "Maintenance or delivery is applying; retry after mutation barrier"));
     const promise = this.dispatchMethod(method, params);
     if (!readonly) {
@@ -706,14 +710,15 @@ export class SupervisorDaemon {
     let release!: () => void;
     this.mutationBarrier = new Promise<void>(resolve => { release = resolve; });
     try { await Promise.allSettled(existing); return await operation(); }
-    finally { this.mutationBarrier = null; this.maintenanceRunning = false; release(); refreshWorktreeAccounting(this.service, this.scoreboard); }
+    finally { this.mutationBarrier = null; this.maintenanceRunning = false; release(); refreshWorktreeAccounting(this.service, this.scoreboard, true); }
   }
 
   private async dispatchMethod(method: string, params: unknown): Promise<unknown> {
-    if (this.maintenanceRunning && !["daemon.status", "workflow.status", "config.show", "config.validate", "run.status", "task.get", "task.list", "qa.get", "qa.list", "snapshot.get", "snapshot.list", "artifact.list", "scheduler.status", "integration.get", "integration.list"].includes(method)) {
+    if (this.maintenanceRunning && !["daemon.status", "workflow.status", "workflow.metrics", "config.show", "config.validate", "run.status", "task.get", "task.list", "qa.get", "qa.list", "snapshot.get", "snapshot.list", "artifact.list", "scheduler.status", "integration.get", "integration.list"].includes(method)) {
       throw new IssueQError("RESOURCE_LIMIT", "GC is applying; retry after maintenance");
     }
     switch (method) {
+      case "workflow.metrics": return this.service.metrics.query(WorkflowMetricsInputSchema.parse(params ?? {}));
       case "gc": {
         const { apply } = GcInputSchema.parse(params ?? {});
         if (!apply) return collectGarbage(this.service);
@@ -1231,6 +1236,7 @@ export class SupervisorDaemon {
         timeoutMs: input.timeoutMs,
       };
       this.activeRuns.set(run.id, entry);
+      refreshWorktreeAccounting(this.service, this.scoreboard, true);
       if (options.reservationToken) {
         this.scoreboard.rekey(options.reservationToken, run.id, createdWorktree);
       }
@@ -1442,6 +1448,7 @@ export class SupervisorDaemon {
         timeoutMs: input.timeoutMs,
       };
       this.activeRuns.set(run.id, entry);
+      refreshWorktreeAccounting(this.service, this.scoreboard, true);
       if (options.reservationToken) {
         this.scoreboard.rekey(options.reservationToken, run.id, createdWorktree);
       }
@@ -1488,6 +1495,7 @@ export class SupervisorDaemon {
         const entry: ActiveRunEntry = { runId: build.runId, taskId: record.taskId, role: "integrator", handle, workspace: build.worktreePath,
           createdWorktree: true, baseSnapshotId: candidate.snapshotId, startedAtMs: Date.now(), timeoutMs: record.timeoutMs };
         this.activeRuns.set(build.runId, entry);
+        refreshWorktreeAccounting(this.service, this.scoreboard, true);
         this.attachCompletionHandler(entry);
         return this.service.getRun(build.runId);
       } catch (error) {
@@ -1541,7 +1549,7 @@ export class SupervisorDaemon {
     let outcome = this.service.stageRunFinalization({
       runId: entry.runId, status, exitCode: res.exitCode, summary: res.summary,
       capturePending: true, requireQaForDependencies: this.requireQaForDependencies,
-      resultJson: { ...(res.artifacts ? { artifacts: res.artifacts } : {}), ...(res.tokenUsage ? { tokenUsage: res.tokenUsage } : {}) },
+      resultJson: { ...(res.artifacts ? { artifacts: res.artifacts } : {}), ...(res.tokenUsage ? { tokenUsage: res.tokenUsage } : {}), ...(res.costUsd !== undefined ? { costUsd: res.costUsd } : {}) },
     });
     // A ready decision (including a cancellation) always wins over replayed capture.
     if (!outcome.capturePending) { this.service.applyRunFinalization(entry.runId); return; }
@@ -1625,7 +1633,7 @@ export class SupervisorDaemon {
       this.releaseRunSnapshotBestEffort(runId);
       this.activeRuns.delete(runId);
       this.scoreboard.release(runId);
-      refreshWorktreeAccounting(this.service, this.scoreboard);
+      refreshWorktreeAccounting(this.service, this.scoreboard, true);
       this.schedulerLoop.notify();
       void this.integrationCoordinator.drain();
     }).finally(() => { this.finalizations.delete(runId); });
@@ -1806,6 +1814,7 @@ export class SupervisorDaemon {
         timeoutMs: input.timeoutMs,
       };
       this.activeRuns.set(run.id, entry);
+      refreshWorktreeAccounting(this.service, this.scoreboard, true);
       this.scoreboard.rekey(run.id, run.id, createdWorktree);
       this.attachCompletionHandler(entry);
 

@@ -27,6 +27,7 @@ import {
   type TaskAutomationInput,
   type TaskAutomationStatus,
   ExecutionInputSchema,
+  TokenUsageSchema,
   PreparedManifestSchema,
   type ExecutionInput,
   TaskRedoInputSchema,
@@ -83,6 +84,7 @@ import { automaticTaskEligible, automationBudgetBlocker, workflowRetryAt } from 
 import { captureExecutionInput } from "./execution-input.js";
 import { IntegrationStore } from "./integration.js";
 import { ArtifactGraphStore } from "./artifact-graph.js";
+import { WorkflowMetrics } from "./metrics.js";
 
 interface TaskRow {
   result_valid?: number;
@@ -255,6 +257,7 @@ export class IssueQService {
   readonly snapshots: SnapshotManager;
   readonly integrations: IntegrationStore;
   readonly artifactGraph: ArtifactGraphStore;
+  readonly metrics: WorkflowMetrics;
 
   private constructor(paths: IssueQPaths, db: IssueQDatabase) {
     this.paths = paths;
@@ -263,6 +266,7 @@ export class IssueQService {
     this.snapshots = new SnapshotManager(db, this.events);
     this.integrations = new IntegrationStore(this);
     this.artifactGraph = new ArtifactGraphStore(this);
+    this.metrics = new WorkflowMetrics(this);
   }
 
   static initWorkspace(
@@ -1631,6 +1635,13 @@ export class IssueQService {
     const outcome = RunFinalizationSchema.parse(input);
     return this.db.transaction(() => {
       this.getRun(outcome.runId);
+      // Usage is evidence independent of which completion/cancellation decision won.
+      const usage = TokenUsageSchema.safeParse(outcome.resultJson?.["tokenUsage"]);
+      if (usage.success) this.events.append({ type: "RUN_USAGE_REPORTED", entityType: "agent_run", entityId: outcome.runId,
+        idempotencyKey: `run-usage-tokens:${outcome.runId}`, payload: { tokenUsage: usage.data } });
+      const costUsd = outcome.resultJson?.["costUsd"];
+      if (typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0) this.events.append({ type: "RUN_USAGE_REPORTED", entityType: "agent_run", entityId: outcome.runId,
+        idempotencyKey: `run-usage-cost:${outcome.runId}`, payload: { costUsd } });
       const existing = this.db.prepare("SELECT outcome_json, applied_at FROM run_finalizations WHERE run_id = ?").get(outcome.runId) as { outcome_json: string; applied_at: string | null } | undefined;
       if (existing) {
         const previous = RunFinalizationSchema.parse(JSON.parse(existing.outcome_json));

@@ -24,7 +24,7 @@ IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU
 - **实施顺序（详见 `TODO.md`）**：
   - Milestone 3：自动 QA/Repair 与下游结果版本保护；Milestone 4：安全集成与交付；Milestone 5：Artifact DAG 与局部重算，测量先于动态推测优化。
 
-开发分支已完成 Milestone 3–5：默认关闭的自动 QA/Repair、持久化缺陷 / 预算及结果版本保护；独立 Integration 队列、隔离候选 CI、精确人工审批与 receipt-backed CAS 交付；不可变 Artifact DAG、选择性失效和实际局部重准备 / Action 版本交付。48 个测试文件 / 237 个用例及覆盖率门禁通过，未创建新发布 Tag。配置见 `docs/CONFIGURATION.md`，交付 / 升级与未 checkout 本地目标限制见 `docs/INTEGRATION.md`，产物输入见 `docs/ARTIFACTS.md`。
+开发分支已完成 Milestone 3–5：默认关闭的自动 QA/Repair、持久化缺陷 / 预算及结果版本保护；独立 Integration 队列、隔离候选 CI、精确人工审批与 receipt-backed CAS 交付；不可变 Artifact DAG、选择性失效和实际局部重准备 / Action 版本交付。B1 增加 `issueq metrics --json`，区分真实交付、已上报用量与采样峰值。49 个测试文件 / 245 个用例及覆盖率门禁通过，未创建新发布 Tag。配置见 `docs/CONFIGURATION.md`，交付限制见 `docs/INTEGRATION.md`，产物输入见 `docs/ARTIFACTS.md`，测量口径见 `docs/METRICS.md`。
 
 ---
 

@@ -601,6 +601,25 @@ export const WorkflowStatusOutputSchema = z.object({
 });
 export type WorkflowStatusOutput = z.infer<typeof WorkflowStatusOutputSchema>;
 
+// Measurements are reconstructed from durable events/results; missing usage is unknown, not zero.
+export const TokenUsageSchema = z.object({ input: z.number().int().nonnegative(), output: z.number().int().nonnegative() });
+export const ResourceUsageSampleSchema = z.object({ worktrees: z.number().int().nonnegative(), artifactBytes: z.number().int().nonnegative().optional() }).strict();
+export type ResourceUsageSample = z.infer<typeof ResourceUsageSampleSchema>;
+export const WorkflowMetricsInputSchema = z.object({ taskId: z.string().min(1).optional() }).strict();
+export type WorkflowMetricsInput = z.infer<typeof WorkflowMetricsInputSchema>;
+export const WorkflowMetricsOutputSchema = z.object({
+  version: z.literal(1), asOf: z.string(), taskId: z.string().nullable(),
+  totals: z.object({ runs: z.number(), completed: z.number(), failed: z.number(), cancelled: z.number(), timedOut: z.number(),
+    inputTokens: z.number().nullable(), outputTokens: z.number().nullable(), usageReportedRuns: z.number(), usageMissingRuns: z.number(),
+    reportedCostUsd: z.number().nullable(), costReportedRuns: z.number(), costMissingRuns: z.number(),
+    artifactsCreated: z.number(), artifactsReused: z.number(), artifactsInvalidated: z.number(), repreparations: z.number(), resultInvalidations: z.number() }),
+  peaks: z.object({ trackedRuns: z.number(), sampledWorktrees: z.number().nullable(), sampledArtifactBytes: z.number().nullable(), resourceSamples: z.number(), resourceScope: z.literal("repository") }),
+  tasks: z.array(z.object({ taskId: z.string(), status: TaskStatusSchema, stateMs: z.record(z.string(), z.number()), deliveredMs: z.number().nullable(), timingIncomplete: z.boolean() })),
+  runs: z.array(z.object({ id: z.string(), taskId: z.string(), role: AgentRoleSchema, status: AgentRunStatusSchema, queueMs: z.number().nullable(), executionMs: z.number().nullable(), tokenUsage: TokenUsageSchema.nullable(), costUsd: z.number().nullable() })),
+  integrations: z.array(z.object({ id: z.string(), taskId: z.string(), status: z.string(), stageMs: z.record(z.string(), z.number()), deliveredMs: z.number().nullable() })),
+});
+export type WorkflowMetricsOutput = z.infer<typeof WorkflowMetricsOutputSchema>;
+
 // --- RCU Snapshots, Artifacts & Read Sets (Phase 2) ---
 
 export const SnapshotManifestSchema = z.object({

@@ -87,6 +87,9 @@ describe("isolated integration candidate pipeline", () => {
     expect(await resolveRef(f.repo, targetRef)).toBe(delivered.candidate!.commit);
     expect(await resolveRef(f.repo, delivered.delivery!.receiptRef)).toBe(delivered.candidate!.commit);
     expect(f.service.getTask("A").status).toBe("DONE");
+    const measured = f.service.metrics.query({ taskId: "A" });
+    expect(measured.tasks[0]!.deliveredMs).not.toBeNull();
+    expect(measured.integrations.find(item => item.id === checked.id)).toMatchObject({ status: "DELIVERED", deliveredMs: expect.any(Number), stageMs: { ci: expect.any(Number), approval_wait: expect.any(Number) } });
     expect(await getHeadCommit(f.repo)).toBe(root); expect(fs.existsSync(path.join(f.repo, "a.txt"))).toBe(false);
     expect((await f.approve(delivered)).approval!.id).toBe(delivered.approval!.id);
   });

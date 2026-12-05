@@ -25,6 +25,7 @@ import {
   TaskStatusSchema,
   TaskAutomationInputSchema,
   TaskRedoInputSchema,
+  WorkflowMetricsInputSchema,
   type AgentRunRecord,
   type IntegrationRecord,
   type ArtifactRecord,
@@ -141,6 +142,17 @@ export function createProgram(): Command {
       } finally { service.close(); }
     }));
   }
+
+  program.command("metrics").description("Query durable workflow timing, reported usage, reuse and observed resource peaks")
+    .option("--task <id>", "Filter task/run measurements (resource samples remain repository-wide)")
+    .action(runAction(async (options: { task?: string }) => {
+      const globals = getGlobalOpts(); const repoRoot = await detectWorkspaceRoot(globals.cwd);
+      const input = WorkflowMetricsInputSchema.parse({ taskId: options.task });
+      const client = await getRunningDaemonClient(repoRoot);
+      if (client) { printSuccess(await client.call("workflow.metrics", input), globals); return; }
+      const service = IssueQService.open(repoRoot, { readonly: true });
+      try { printSuccess(service.metrics.query(input), globals); } finally { service.close(); }
+    }));
 
   // --- issueq status ---
   program.command("gc").description("Preview expired managed worktrees and refs; --apply deletes eligible resources")

@@ -11,9 +11,11 @@ function worktreePaths(service: IssueQService): string[] {
 }
 
 /** Count directories not already represented by active reservations, including failed cleanup. */
-export function refreshWorktreeAccounting(service: IssueQService, scoreboard: ResourceScoreboard): void {
+export function refreshWorktreeAccounting(service: IssueQService, scoreboard: ResourceScoreboard, recordSample = false): void {
+  const paths = worktreePaths(service);
   const activePaths = new Set(service.listActiveRuns().map(run => run.worktreePath));
-  scoreboard.setRetainedWorktreeCount(worktreePaths(service).filter(target => !activePaths.has(target)).length);
+  scoreboard.setRetainedWorktreeCount(paths.filter(target => !activePaths.has(target)).length);
+  if (recordSample) service.metrics.sampleResources({ worktrees: paths.length });
 }
 
 async function diskBytes(root: string): Promise<number> {

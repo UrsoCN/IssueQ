@@ -25,6 +25,16 @@ async function fixture(limits: Record<string, unknown> = {}) {
 }
 
 describe("Shared worker admission", () => {
+  it("does not let a rejected daemon's shutdown cancel the elected owner's workers", async () => {
+    const { service, spawn, controlled } = await fixture(); service.createTask({ id: "A", title: "A" });
+    const run = await spawn("A");
+    const rejected = new SupervisorDaemon({ repoRoot: service.paths.repoRoot, scheduler: { enabled: false } });
+    scope.defer(() => rejected.stop());
+    await expect(rejected.start()).rejects.toMatchObject({ code: "ALREADY_EXISTS" });
+    await rejected.stop();
+    expect(service.getRun(run.id).status).toBe("RUNNING");
+    expect(service.getTask("A").status).toBe("EXECUTING"); expect(controlled.requests).toHaveLength(1);
+  });
   it("atomically claims a task across simultaneous RPCs and scheduler dispatch", async () => {
     const { service, controlled, client, spawn } = await fixture();
     service.createTask({ id: "A", title: "A" });

@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { getHeadCommit, resolveRef, runGit } from "@issueq/git";
 import type { AgentRunRecord, ArtifactRecord, DaemonStatusOutput, EventReadOutput, QARunRecord, QaSubmitOutput, ResponseEnvelope, SchedulerStateOutput, SnapshotRecord, TaskDependencyCheckOutput, TaskDependencyRecord, TaskRecord, TaskValidationOutput, WorkflowInitOutput, WorkflowStatusOutput } from "@issueq/protocol";
 import { isProcessAlive } from "@issueq/runtime";
+import type { WorkflowMetricsOutput } from "@issueq/protocol";
 
 const execFileAsync = promisify(execFile);
 const CLI_BIN = path.resolve(import.meta.dirname, "..", "dist", "bin.js");
@@ -62,6 +63,28 @@ async function stopTestDaemon(repo: string): Promise<void> {
 }
 
 describe("@issueq/cli cross-process E2E", () => {
+  it("reports persistent measured usage and resources consistently through online and offline metrics", async () => {
+    const repo = await makeTempGitRepo();
+    await runCliJson(["init", "--cwd", repo, "--json"]);
+    const empty = await runCliJson<WorkflowMetricsOutput>(["metrics", "--cwd", repo, "--json"]);
+    expect(empty.body.ok && empty.body.data.totals.runs).toBe(0);
+    const configPath = path.join(repo, ".issueq", "config.json");
+    const config = JSON.parse(fs.readFileSync(configPath, "utf8")) as Record<string, unknown>;
+    config["cliAdapters"] = [{ name: "telemetry", command: process.execPath, args: ["-e", 'const fs=require("fs"),cp=require("child_process");fs.writeFileSync("measured.txt","ok");cp.execFileSync("git",["add","measured.txt"]);cp.execFileSync("git",["commit","-m","measured"]);console.log(JSON.stringify({tokenUsage:{input:12,output:7},costUsd:0.025}));'], outputFormat: "json" }];
+    fs.writeFileSync(configPath, JSON.stringify(config));
+    await runCliJson(["task", "create", "--id", "T", "--title", "T", "--cwd", repo, "--json"]);
+    const spawned = await runCliJson<AgentRunRecord>(["run", "spawn", "--task", "T", "--adapter", "telemetry", "--cwd", repo, "--json"]);
+    if (!spawned.body.ok) throw new Error("Run did not start");
+    await runCliJson(["run", "wait", spawned.body.data.id, "--cwd", repo, "--json"]);
+    const online = await runCliJson<WorkflowMetricsOutput>(["metrics", "--task", "T", "--cwd", repo, "--json"]);
+    if (!online.body.ok) throw new Error("Metrics failed");
+    expect(online.body.data.totals).toMatchObject({ completed: 1, inputTokens: 12, outputTokens: 7, reportedCostUsd: 0.025, usageMissingRuns: 0 });
+    expect(online.body.data.peaks.sampledWorktrees).toBeGreaterThanOrEqual(1);
+    await stopTestDaemon(repo);
+    const offline = await runCliJson<WorkflowMetricsOutput>(["metrics", "--task", "T", "--cwd", repo, "--json"]);
+    expect(offline.body.ok && offline.body.data.totals).toEqual(online.body.data.totals);
+    expect(offline.body.ok && offline.body.data.peaks).toEqual(online.body.data.peaks);
+  });
   it("persists integration requests and exposes source-bound online and offline status", async () => {
     const repo = await makeTempGitRepo();
     const run = (args: string[], expectFailure = false) => runCliJson([...args, "--cwd", repo, "--json"], { expectFailure });
