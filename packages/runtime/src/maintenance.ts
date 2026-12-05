@@ -52,7 +52,10 @@ export async function collectGarbage(service: IssueQService, apply = false): Pro
   const inventory = service.getMaintenanceInventory();
   const root = service.paths.worktreesDir;
   const rootIsSafe = !fs.existsSync(root) || !fs.lstatSync(root).isSymbolicLink();
-  const artifactPaths = inventory.artifacts.map(artifact => realOrResolved(path.resolve(service.paths.repoRoot, artifact.contentPath)));
+  const artifactPaths = inventory.artifacts.flatMap(artifact => {
+    const target = path.resolve(service.paths.repoRoot, artifact.contentPath);
+    return [target, realOrResolved(target)]; // Both the referenced symlink and its target must survive.
+  });
   const now = Date.now();
   for (const target of worktreePaths(service)) {
     const owners = inventory.runs.filter(run => run.worktreePath === target);
@@ -93,9 +96,12 @@ export async function collectGarbage(service: IssueQService, apply = false): Pro
   if (git) for (const item of [...result.candidates]) {
     if (item.kind !== "worktree" || !fs.existsSync(path.join(item.target, ".git"))) continue;
     const { stdout } = await runGit(item.target, ["status", "--porcelain"]);
-    if (stdout) {
+    const { stdout: head } = await runGit(item.target, ["rev-parse", "HEAD"]);
+    const owners = inventory.runs.filter(run => run.worktreePath === item.target);
+    const unrecorded = !owners.some(run => head === (run.outputCommit ?? run.baseCommit));
+    if (stdout || unrecorded) {
       result.candidates.splice(result.candidates.indexOf(item), 1);
-      result.protected.push({ ...item, reason: "uncommitted_changes" });
+      result.protected.push({ ...item, reason: stdout ? "uncommitted_changes" : "unrecorded_commit" });
     }
   }
   if (!apply) return result;

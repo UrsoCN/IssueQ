@@ -3,11 +3,12 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { runReleaseAgentSmoke } from "./agent-smoke-support.mjs";
+import { MAJOR_MINOR_TAG_RE, parseReleaseArgs, selectReleaseTag } from "./release-support.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
-const dryRun = process.argv.includes("--dry-run");
+let dryRun = false;
+let prepareTag;
 
-const MAJOR_MINOR_TAG_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const YYMMDD_RE = /^\d{6}$/;
 
 function fail(message) {
@@ -78,12 +79,14 @@ function resolveReleaseVersion() {
     fail(`Unexpected commit date format from git log: "${commitMeta}"`);
   }
 
+  const targetTag = selectReleaseTag(latestTag, runGit(["tag", "--list"]).split(/\r?\n/), prepareTag);
   return {
     latestTag,
+    targetTag,
     shortHash,
     commitDate,
     commitIso,
-    version: `${latestTag}.${commitDate}`,
+    version: `${targetTag}.${commitDate}`,
   };
 }
 
@@ -133,9 +136,10 @@ function syncPackageVersions(targetVersion) {
 }
 
 function main() {
+  ({ dryRun, prepareTag } = parseReleaseArgs(process.argv.slice(2)));
   const info = resolveReleaseVersion();
   log(
-    `Resolved version ${info.version} (tag=${info.latestTag}, commit=${info.shortHash}, date=${info.commitDate} / ${info.commitIso})`,
+    `Resolved version ${info.version} (target=${info.targetTag}, reachable=${info.latestTag}, commit=${info.shortHash}, date=${info.commitDate} / ${info.commitIso})`,
   );
   if (dryRun) {
     log("Dry-run mode enabled: package.json files will not be modified.");
@@ -171,6 +175,7 @@ function main() {
   log(
     `Release checks passed. ${updatedCount}/${changes.length} package.json file(s) ${dryRun ? "would be " : ""}synced to ${info.version}.`,
   );
+  if (prepareTag) log(`Prepared ${prepareTag}. Commit the verified release changes, then create the ${prepareTag} tag on that commit; no tag was created or moved.`);
 }
 
-main();
+try { main(); } catch (error) { fail(error.message); }

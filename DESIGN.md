@@ -127,6 +127,13 @@ flowchart TD
 - **Ref 与清理**：Run Ref 在事务前保护 Commit；Task Ref 在事务后从当前 Task head 同步并可在启动重试。已完成 Coding Worktree 按 retention 保留并计入磁盘配额；显式 GC 保护 pin、产物、当前提交和未提交修改（见 `docs/MAINTENANCE.md`）。数据库事务之外的临时工作区清理幂等重试并记录诊断。
 - **验证范围**：真实 SIGKILL 窗口目前在 Linux / Node 测试；macOS 采用同一 Unix 进程组 / IPC 路径，但本次未实测。Windows 不承诺等同的进程组清理保证；这些恢复用例验证进程崩溃，不是断电持久性测试。
 
+### 3.1.2 0.4 输入、调度与运维契约
+
+- Action 输入清单以 `ISSUEQ_ACTION_INPUT_PATH` 交给 Worker，包含被 SHA-256 校验并复制的 Prep 产物、assumptions、从实际执行 Snapshot 刷新的 deferred 内容。产物丢失或内容不符会阻止激活。
+- 仓库资源路径在 protocol 统一为 POSIX 相对路径，`.` 是根边界；旧 Read Set 别名读取时兼容。requiredArtifactType 必须匹配当前已验证 Preparation 或当前 Task head 结果快照中的 VALID Artifact。
+- 队列候选查询与展示 limit 分离；每轮批量刷新依赖状态，fanout 用拓扑 bitset 去重，并由依赖事件 / SQLite data_version 失效缓存。基准与内存边界见 `benchmarks/README.md`。
+- 配置 Schema 严格检查所有入口；daemon 冻结非配额设置，`config show` 同时返回文件与生效值。`RUNTIME_DIAGNOSTIC` 事件保留失败定位信息，status 展示阻塞原因和磁盘容量。GC、版本兼容与平台范围见运维、测试文档和 0.4 Release Notes。
+
 ### 3.2 拉/推事件衔接机制
 
 CLI 天然是拉模式，但为了同时兼容当前 CLI + Hooks 与未来的 MCP Notifications / 插件事件总线，引擎统一暴露**基于单调递增序号 `seq` 的事件流**：

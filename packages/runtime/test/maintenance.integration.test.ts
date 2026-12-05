@@ -21,6 +21,22 @@ async function fixture(defaultAdapter = "mock") {
 }
 
 describe("diagnostics and maintenance", () => {
+  it("protects artifact symlinks and commits made after captured completion", async () => {
+    const { service, client, adapter } = await fixture(); service.createTask({ id: "A", title: "A" });
+    const run = await client.call<AgentRunRecord>("run.spawn", { taskId: "A" });
+    const external = path.join(scope.tempDir("issueq-artifact-target-"), "plan.md"); fs.writeFileSync(external, "plan");
+    const link = path.join(run.worktreePath!, "plan-link"); fs.symlinkSync(external, link);
+    await runGit(run.worktreePath!, ["add", "plan-link"]); await runGit(run.worktreePath!, ["commit", "-m", "captured link"]);
+    await adapter.complete("A");
+    await waitFor(() => client.call<WorkflowStatusOutput>("workflow.status"), status => status.scoreboard.totalActiveRuns === 0);
+    service.registerArtifact({ taskId: "A", kind: "plan", contentPath: link });
+    expect((await client.call<GcOutput>("gc", {})).protected).toContainEqual(expect.objectContaining({ target: run.worktreePath, reason: "artifact_reference" }));
+    service.snapshots.updateTaskArtifactsStatus("A", "DISCARDED");
+    fs.writeFileSync(path.join(run.worktreePath!, "later.txt"), "user work");
+    await runGit(run.worktreePath!, ["add", "later.txt"]); await runGit(run.worktreePath!, ["commit", "-m", "later user work"]);
+    expect((await client.call<GcOutput>("gc", { apply: true })).protected).toContainEqual(expect.objectContaining({ target: run.worktreePath, reason: "unrecorded_commit" }));
+    expect(fs.existsSync(run.worktreePath!)).toBe(true);
+  });
   it("persists unknown adapter and Git dispatch failures in workflow status", async () => {
     const { service, client } = await fixture("missing");
     service.createTask({ id: "A", title: "A" });

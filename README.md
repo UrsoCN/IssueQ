@@ -8,9 +8,11 @@ IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU
 
 ---
 
-## 当前状态（Milestone 2 / Phase 2 已完成）
+## 当前状态（0.4 / P1 与 P2 Review 已完成）
 
 项目已完成 **Milestone 0（最小执行闭环，Tag `0.1`）**、**Milestone 1（乱序任务调度器，Tag `0.2`）** 与 **Milestone 2（两阶段推测准备与 RCU Snapshot，Tag `0.3`）**，详见 `RELEASE_NOTE.md`：
+
+**0.4** 完成 R1–R12 的正确性与运维补强：验证后的依赖输入和 Prep 产物交付、原子准入 / 终结与崩溃恢复、严格配置、完整队列扫描、产物依赖门禁、持久化诊断与受保护的 GC。全量 35 个测试文件 / 166 个用例通过；1 万节点链的本机 Tick 基准约 36ms，测量范围见 `benchmarks/README.md`。
 
 - **已完成（Milestone 0 ~ Milestone 2）**：
   - 统一契约层 `@issueq/protocol`（Zod Schema、领域枚举、统一 JSON 信封、错误码与退出码映射、JSON-RPC 2.0 帧、Task DAG / Scoreboard / Scheduler / Completion Buffer / Snapshot / Artifact / `PreparedManifest` 契约）
@@ -107,6 +109,7 @@ flowchart TB
 ### 环境要求
 
 - Node.js `>= 22`
+- 0.4 受验证平台为 Linux；macOS / Windows 的限制见 `docs/TESTING.md`
 - pnpm（workspace 配置已允许 `better-sqlite3` 与 `esbuild` 原生构建）
 
 ### 安装、编译与测试
@@ -200,6 +203,17 @@ pnpm issueq --cwd /path/to/repo daemon stop
 
 ### 机器可读输出契约
 
+配置与运维入口：
+
+```bash
+pnpm issueq --cwd /path/to/repo config validate --json
+pnpm issueq --cwd /path/to/repo config show --json
+pnpm issueq --cwd /path/to/repo gc --json
+pnpm issueq --cwd /path/to/repo gc --apply --json
+```
+
+`status` 同时提供诊断、依赖阻塞原因、活跃预留和磁盘占用。`maxWorktrees` 包含完成后保留的工作区；配置生效规则与 GC 的保护范围见 `docs/CONFIGURATION.md` 和 `docs/MAINTENANCE.md`。
+
 当传入 `--json`、设置 `ISSUEQ_OUTPUT=json` 或处于非 TTY 管道环境时，CLI 自动输出统一 JSON 信封：
 
 ```json
@@ -220,7 +234,10 @@ pnpm issueq --cwd /path/to/repo daemon stop
 ```bash
 pnpm release            # 依次执行 build / typecheck / lint / test，并同步所有 package.json 版本
 pnpm release --dry-run  # 仅运行全部检查并预览目标版本，不改写 package.json
+pnpm release --prepare 0.4  # 新版本：运行全部门禁，并按待创建的 Tag 同步版本
 ```
+
+新版本先执行 `--prepare MAJOR.MINOR`（可加 `--dry-run` 预览），提交检查通过的代码、文档和版本文件，再在该提交上创建对应的 annotated Tag。目标必须比当前可达版本新且尚不存在；脚本不会创建或移动 Tag。Tag 建立后，普通 `pnpm release` 再次按可达 Tag 推导版本。跨日期提交时重新同步日期部分。真实 Harness smoke 的配置与调用规则对 `--prepare` 同样适用。
 
 ---
 
@@ -231,4 +248,6 @@ pnpm release --dry-run  # 仅运行全部检查并预览目标版本，不改写
 - [TODO.md](./TODO.md) — 分阶段实施路线（Milestone 0 ~ 3 与生态封装）
 - [AGENTS.md](./AGENTS.md) — 面向 Coding Agent 的仓库开发约束与工程约定
 - [docs/TESTING.md](./docs/TESTING.md) — 测试分层、TDD 循环、测试类型检查、覆盖率与 CI
+- [docs/CONFIGURATION.md](./docs/CONFIGURATION.md) — 配置校验、热更新与重启范围
+- [docs/MAINTENANCE.md](./docs/MAINTENANCE.md) — 诊断、磁盘配额与 GC 保留策略
 - [docs/面向Coding_Agent的异步乱序多Agent执行引擎.md](./docs/面向Coding_Agent的异步乱序多Agent执行引擎.md) — 原始概念与理论构想

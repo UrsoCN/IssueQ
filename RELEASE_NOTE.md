@@ -4,6 +4,25 @@
 
 ---
 
+## 0.4 (2026-12-05) — Review 正确性、完整输入与可运维性
+
+**Release Tag**：`0.4`；根目录与 5 个包版本：`0.4.261205`。
+
+- 完成 P1 R1–R6 与复审修复：任务依赖输入一致性、统一原子准入、一次性终结与 pin、QA 版本门禁、失败关闭的 Prep、持久化结果重放；结构化 CLI QA 结果在 SIGKILL 后仍能恢复。
+- 完成 P2 R7–R12：Action 消费 SHA-256 复核的归档产物和刷新后的 deferred 内容；完整配置契约 / 生效查询；无 500 条截断的调度与 DAG 缓存；规范路径与有效产物依赖；持久化诊断、真实磁盘容量、受保护的 GC；升级、单例、进程组和 CLI 回归。
+- 本机万节点依赖链 Tick 从约 4.1 秒降至 36 毫秒（508 → 8 次 SQL），基准方法与限制见 `benchmarks/README.md`。
+- 发布门禁：35 个测试文件 / 166 个用例、build / typecheck / lint / 覆盖率通过；OpenCode 与 DeepSeek Harness 的真实 Coding → 独立 QA smoke 通过。新增 `release --prepare`，先验证 / 同步版本，再在发布提交上创建新 Tag。
+
+### 升级与行为变化
+
+1. 停止旧 daemon 后升级并重新构建；下次打开数据库自动执行 append-only migration 004–010。0.3 带数据升级与反复重开已有 fixture 回归。
+2. 旧 Prep Artifact 没有可信内容哈希时，Action 会拒绝启动，需要重新 Preparation；已有 `ACTION_READY` 任务可先转 `BLOCKED`、再转 `READY` 后执行 `task prepare`。非法或含越界路径的旧清单也需要重做。
+3. config.json 非法字段不再静默回退；通过 `config validate / show` 检查。配额热更新，其他配置重启生效。
+4. `maxWorktrees` 包含保留工作区；容量满后用 `gc` 查看清单，`gc --apply` 清理符合保留期的已知终态资源。pin、Artifact、当前任务提交、未提交修改、完成后新增提交和产物符号链接均受保护；日志与归档产物文件保留。
+5. 受验证平台为 Linux / Node >=22；macOS 尚未纳入发布门禁，Windows 不承诺同等进程组恢复。Phase 3–6 的 Artifact DAG、自动 QA/Repair、Integration Queue 和推测对照实验仍是后续里程碑。
+
+---
+
 ## Engineering Checkpoint (2026-12-05) — R12 升级、竞争与进程门禁
 
 - 固化 0.3 数据库升级、旧状态重开、两进程单例竞争和 config / gc CLI E2E；SQLite immediate 事务串行处理陈旧 Supervisor 锁回收。

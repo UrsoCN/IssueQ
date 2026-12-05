@@ -13,6 +13,8 @@ GC 由持有单例锁的 daemon 执行。CLI 必要时启动 daemon，因此即�
 
 配置 `retention.worktreeMs`（默认 24 小时）、`retention.refMs`（默认 7 天）分别指定终态工作区和内部 Ref 的最低保留期；0 表示立即符合年龄条件。配置重启后生效，GC 需显式调用。
 
+工作区完成后新增的未捕获提交也会阻止回收（`unrecorded_commit`）。Artifact 引用为符号链接时，同时保护链接本身和实际目标的路径。
+
 只清理已知终态 Run 拥有的 `.issueq/worktrees/` 子目录，以及已知的 `refs/issueq/runs/`、`refs/issueq/inputs/`。活跃 Run、未释放 pin、当前 Task / Completion 提交、Preparation / Read Set / 非 DISCARDED Artifact 引用，以及工作区中的未提交修改均受保护。未知目录、符号链接和 Task refs 不清理。Ref 删除使用旧值比较，避免删除已经更新的引用。Git 拒绝移除已注册工作区时保留它并记录诊断。
 
 GC 保留 Snapshot、Run、事件和 Artifact 元数据，也不删除归档产物文件或日志。删除的工作区目录不可直接撤销；已捕获的任务提交由保留的 Task / Completion Ref 保护。删除的过期内部 Ref 在后续 Git 对象回收后可能无法恢复。返回的 `removed` 与 `errors` 给出实际结果，重复执行是幂等的。

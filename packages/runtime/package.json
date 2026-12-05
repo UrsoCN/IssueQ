@@ -1,6 +1,6 @@
 {
   "name": "@issueq/runtime",
-  "version": "0.3.261205",
+  "version": "0.4.261205",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

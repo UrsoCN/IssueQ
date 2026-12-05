@@ -1,6 +1,6 @@
 # IssueQ 近期实施计划（TODO）
 
-> 架构与接口约定见 `DESIGN.md`，已完成里程碑记录见 `RELEASE_NOTE.md`（Milestone 0 / Tag `0.1`、Milestone 1 / Tag `0.2`、Milestone 2 / Tag `0.3` 已归档）。
+> 架构与接口约定见 `DESIGN.md`，已完成记录见 `RELEASE_NOTE.md`（Milestone 0–2 / Tags `0.1`–`0.3`；P1 / P2 Review 与运维补强 / Tag `0.4`）。
 > 策略：优先以 **Core + Supervisor Daemon + CLI (`--json`) + Skills** 跑通最小闭环，严格保持交互层薄封装，为后续 MCP / dsh-plugin 留出平滑扩展面。
 
 ---
@@ -73,7 +73,7 @@
 - [x] **R10.1 / R10.2**：协议入口统一仓库相对路径和根目录边界，读取时兼容旧 Read Set；requiredArtifactType 检查当前已验证 Prep 或当前任务结果的 VALID 产物，并返回 blockingReasons。路径 / 根边界 / 缺失、无效及旧版本产物回归通过。
 - [x] **R11.1 / R11.2**：EventStore 诊断与 status 阻塞原因；磁盘目录和活跃预留共同约束配额；GC dry-run / apply 按年龄清理终态工作区与 Ref，保护 pin / Artifact / 当前提交 / 未提交修改。4 个行为回归通过，详见 `docs/MAINTENANCE.md`。
 - [x] **R12.1 / R12.2**：0.3 SQL fixture 升级与反复重开、两进程单例竞争、3 个进程组清理回归和 config / gc CLI E2E；CI 覆盖所有 push / PR、全量与 release dry-run。Linux / Node >=22 为已验证范围，详见 `docs/TESTING.md`。
-- [ ] **0.4 发布准备**：更新设计、使用和发布文档；全量检查、启用的真实 Harness smoke、版本同步、发布提交与本地 `0.4` Tag。
+- [x] **0.4 发布准备**：设计、升级、配置与运维文档更新；35 文件 / 166 用例、覆盖率、build / typecheck / lint 与 OpenCode / DeepSeek Harness 真实 smoke 通过。`release --prepare 0.4` 同步 6 个包版本为 `0.4.261205`，发布提交与本地 annotated `0.4` Tag；未执行远程推送或发布。
 
 - [x] **R7：把 Preparation 产物真正交给 Action，并保证产物持久可读（已完成）**
   - [buildScheduledInstructions](packages/runtime/src/supervisor.ts#L778) 仅传任务说明，Coding 请求未携带准备清单、有效 Artifact、assumptions 或 deferred refresh 清单；[issueq-worker](skills/issueq-worker/SKILL.md) 也没有消费准备结果的步骤。Preparation 示例使用相对 `.issueq/artifacts/` 路径，而 Prep Worktree 完成后会删除，存在产物路径歧义。
