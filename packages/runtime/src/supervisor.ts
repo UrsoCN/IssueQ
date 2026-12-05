@@ -481,17 +481,13 @@ export class SupervisorDaemon {
     const activeTaskIds = new Set<string>(
       this.service.listActiveRuns().map((r) => r.taskId),
     );
-    const waiting = [
-      ...this.service.listTasks({ status: "WAITING_DEPENDENCY", limit: 500 }),
-      ...this.service.listTasks({ status: "PREPARED", limit: 500 }),
-    ];
+    const waiting = this.service.listSchedulingTasks(["WAITING_DEPENDENCY", "PREPARED"]);
+    const checker = this.service.getDependencyChecker({ requireQaForDependencies: this.requireQaForDependencies }).prepareBatch();
 
     let validated = 0;
     for (const task of waiting) {
       if (activeTaskIds.has(task.id)) continue;
-      const depCheck = this.service.checkTaskDependencies(task.id, "action", {
-        requireQaForDependencies: this.requireQaForDependencies,
-      });
+      const depCheck = checker.checkTask(task.id, "action");
       if (!depCheck.satisfied) continue;
       try {
         await this.validateTaskInput(task.id);

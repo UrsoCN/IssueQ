@@ -309,6 +309,13 @@ export class IssueQService {
       hotReloadFields: ["concurrency", "maxWorktrees", "scheduler.speculativeBudget"] };
   }
 
+  /** Scheduling must never share the bounded presentation list. */
+  listSchedulingTasks(statuses: readonly TaskStatus[]): TaskRecord[] {
+    if (!statuses.length) return [];
+    return (this.db.prepare(`SELECT * FROM tasks WHERE status IN (${statuses.map(() => "?").join(",")}) ORDER BY rowid`)
+      .all(...statuses) as TaskRow[]).map(rowToTask);
+  }
+
   // --- Tasks ---
 
   createTask(rawInput: TaskCreateInput): TaskRecord {

@@ -4,6 +4,13 @@
 
 ---
 
+## Engineering Checkpoint (2026-12-05) — R9 完整调度与 DAG 成本
+
+- 调度不再受展示 limit 限制；批量刷新依赖状态，使用拓扑 bitset 计算去重 fanout，并按依赖事件 / 外部数据库版本失效缓存。
+- 510 个阻塞任务与万节点链回归通过；本机 10k Tick 从约 4.1s 降至 36ms，SQL 从 508 次降至 8 次。方法与范围见 `benchmarks/README.md`。
+
+---
+
 ## Engineering Checkpoint (2026-12-05) — R8 配置契约
 
 - protocol 统一配置默认值与验证，拒绝非法 JSON、未知字段、非整数配额、无效 Adapter / 模板及错误租约关系；错误包含字段路径。

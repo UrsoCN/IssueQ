@@ -9,6 +9,23 @@ function makeTempDir(): string {
 }
 
 describe("@issueq/core PriorityCalculator & IssueQueue", () => {
+  it("schedules beyond 500 blocked candidates and invalidates cached dependency state", () => {
+    const { service } = scope.initWorkspace(makeTempDir());
+    service.createTask({ id: "upstream", title: "upstream", initialStatus: "BACKLOG" });
+    service.db.transaction(() => {
+      for (let i = 0; i < 510; i++) {
+        const id = `blocked-${i}`;
+        service.createTask({ id, title: id, priority: 100 });
+        service.addTaskDependency({ taskId: id, dependsOnTaskId: "upstream" });
+      }
+    })();
+    service.createTask({ id: "runnable", title: "runnable", priority: 1 });
+    expect(IssueQueue.build(service).map((item) => item.taskId)).toEqual(["runnable"]);
+    service.addTaskDependency({ taskId: "runnable", dependsOnTaskId: "upstream" });
+    expect(IssueQueue.build(service)).toHaveLength(0);
+    service.removeTaskDependency({ taskId: "runnable", dependsOnTaskId: "upstream" });
+    expect(IssueQueue.build(service).map((item) => item.taskId)).toEqual(["runnable"]);
+  });
   it("builds a prioritized IssueQueue excluding tasks with unmet action dependencies or active runs", () => {
     const dir = makeTempDir();
     const { service } = scope.initWorkspace(dir);

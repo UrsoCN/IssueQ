@@ -121,7 +121,7 @@ export class IssueQueue {
       requireQaForDependencies:
         options.requireQaForDependencies ??
         config.scheduler.requireQaForDependencies,
-    });
+    }).prepareBatch();
 
     const speculativePrepEnabled =
       options.speculativePrepEnabled ?? config.scheduler.speculativePrepEnabled;
@@ -135,16 +135,11 @@ export class IssueQueue {
       }
     }
 
-    const actionCandidates = [
-      ...service.listTasks({ status: "ACTION_READY", limit: 500 }),
-      ...service.listTasks({ status: "READY", limit: 500 }),
-    ];
-    const reprepareCandidates = service.listTasks({
-      status: "REPREPARING",
-      limit: 500,
-    });
+    const candidates = service.listSchedulingTasks(["ACTION_READY", "READY", "REPREPARING", ...(speculativePrepEnabled ? ["BACKLOG" as const] : [])]);
+    const actionCandidates = candidates.filter((task) => task.status === "ACTION_READY" || task.status === "READY");
+    const reprepareCandidates = candidates.filter((task) => task.status === "REPREPARING");
     const backlogCandidates = speculativePrepEnabled
-      ? service.listTasks({ status: "BACKLOG", limit: 500 })
+      ? candidates.filter((task) => task.status === "BACKLOG")
       : [];
 
     const fanoutMap = checker.getDownstreamFanoutCounts("action");

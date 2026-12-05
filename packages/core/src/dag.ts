@@ -156,12 +156,49 @@ export function computeDownstreamFanout(
     downstream.add(edge.taskId);
   }
 
+  // Reverse topological unions avoid revisiting every descendant for every ancestor.
+  // Cap the bitset allocation at 64 MiB; the traversal fallback also handles cycles.
+  const nodes = [...allNodes];
+  const words = Math.ceil(nodes.length / 32);
+  const index = new Map(nodes.map((node, i) => [node, i]));
+  const parents = new Map<string, Set<string>>();
+  const remaining = new Map(nodes.map((node) => [node, reverseAdj.get(node)?.size ?? 0]));
+  for (const [parent, children] of reverseAdj) for (const child of children) {
+    if (!parents.has(child)) parents.set(child, new Set());
+    parents.get(child)!.add(parent);
+  }
+  const order = nodes.filter((node) => remaining.get(node) === 0);
+  for (let i = 0; i < order.length; i++) for (const parent of parents.get(order[i]!) ?? []) {
+    remaining.set(parent, remaining.get(parent)! - 1);
+    if (remaining.get(parent) === 0) order.push(parent);
+  }
   const counts = new Map<string, number>();
+  if (order.length === nodes.length && nodes.length * words * 4 <= 64 * 1024 * 1024) {
+    const bits = new Uint32Array(nodes.length * words);
+    for (const node of order) {
+      const offset = index.get(node)! * words;
+      for (const child of reverseAdj.get(node) ?? []) {
+        const childIndex = index.get(child)!;
+        const childOffset = childIndex * words;
+        bits[offset + (childIndex >>> 5)]! |= 1 << (childIndex & 31);
+        for (let w = 0; w < words; w++) bits[offset + w]! |= bits[childOffset + w]!;
+      }
+      let count = 0;
+      for (let w = 0; w < words; w++) {
+        let value = bits[offset + w]!;
+        value -= (value >>> 1) & 0x55555555;
+        value = (value & 0x33333333) + ((value >>> 2) & 0x33333333);
+        count += (((value + (value >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+      }
+      counts.set(node, count);
+    }
+    return counts;
+  }
   for (const node of allNodes) {
     const visited = new Set<string>();
     const queue = [...(reverseAdj.get(node) ?? [])];
-    while (queue.length > 0) {
-      const current = queue.shift()!;
+    for (let i = 0; i < queue.length; i++) {
+      const current = queue[i]!;
       if (visited.has(current) || current === node) continue;
       visited.add(current);
       const nextSet = reverseAdj.get(current);
@@ -189,7 +226,23 @@ function rowToDependency(row: TaskDependencyRow): TaskDependencyRecord {
   };
 }
 
+const fanoutCache = new WeakMap<IssueQDatabase, { revision: string; counts: Map<string, Map<string, number>> }>();
+
 export class DependencyChecker {
+  private batch?: Map<string, Array<TaskDependencyRow & { upstream_status: TaskStatus }>>;
+
+  /** One consistent status snapshot for one synchronous scheduling pass. */
+  prepareBatch(): this {
+    this.batch = new Map();
+    const rows = this.db.prepare(`SELECT d.*, t.status AS upstream_status FROM task_dependencies d
+      JOIN tasks t ON t.id = d.depends_on_task_id ORDER BY d.created_at ASC`).all() as Array<TaskDependencyRow & { upstream_status: TaskStatus }>;
+    for (const row of rows) {
+      const key = JSON.stringify([row.task_id, row.dep_stage]);
+      if (!this.batch.has(key)) this.batch.set(key, []);
+      this.batch.get(key)!.push(row);
+    }
+    return this;
+  }
   constructor(
     private readonly db: IssueQDatabase,
     private readonly options: DependencyCheckerOptions = {},
@@ -255,7 +308,7 @@ export class DependencyChecker {
     taskId: string,
     stage: DependencyStage = "action",
   ): TaskDependencyCheckOutput {
-    const rows = this.db
+    const rows = this.batch?.get(JSON.stringify([taskId, stage])) ?? (this.batch ? [] : this.db
       .prepare(
         `SELECT d.task_id, d.depends_on_task_id, d.dep_stage, d.required_artifact_type, d.created_at,
                 t.status AS upstream_status
@@ -266,7 +319,7 @@ export class DependencyChecker {
       )
       .all(taskId, stage) as Array<
       TaskDependencyRow & { upstream_status: TaskStatus }
-    >;
+    >);
 
     const dependencies: TaskDependencyRecord[] = [];
     const blockingTaskIds: string[] = [];
@@ -292,7 +345,22 @@ export class DependencyChecker {
   }
 
   getDownstreamFanoutCounts(stage?: DependencyStage): Map<string, number> {
+    const revision = JSON.stringify([
+      this.db.pragma("data_version", { simple: true }),
+      this.db.prepare(`SELECT MAX(seq) AS seq FROM events WHERE type = 'TASK_DEPENDENCY_ADDED'`).get(),
+      this.db.prepare(`SELECT MAX(seq) AS seq FROM events WHERE type = 'TASK_DEPENDENCY_REMOVED'`).get(),
+    ]);
+    let cache = fanoutCache.get(this.db);
+    if (!cache || cache.revision !== revision) {
+      cache = { revision, counts: new Map() };
+      fanoutCache.set(this.db, cache);
+    }
+    const key = stage ?? "all";
+    const cached = cache.counts.get(key);
+    if (cached) return cached;
     const edges = this.listTaskDependencies(undefined, stage);
-    return computeDownstreamFanout(edges);
+    const counts = computeDownstreamFanout(edges);
+    cache.counts.set(key, counts);
+    return counts;
   }
 }

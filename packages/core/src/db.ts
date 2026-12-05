@@ -266,6 +266,11 @@ const MIGRATIONS: readonly Migration[] = [
     name: "009_artifact_content_hash",
     sql: `ALTER TABLE artifacts ADD COLUMN content_hash TEXT;`,
   },
+  {
+    version: 10,
+    name: "010_dependency_event_index",
+    sql: `CREATE INDEX idx_events_type_seq ON events(type, seq);`,
+  },
 ];
 
 export type IssueQDatabase = Database.Database;

@@ -69,7 +69,7 @@
 - [x] **复审修复**：持久化 CLI 结构化输出并恢复 QA verdict；在执行授权处重验 Action 输入；修复旧终态 QA 的 Task / Completion 投影。4 个新增回归覆盖真实崩溃、start / activate 竞争和旧状态重开；全量 26 文件 / 129 用例通过。
 - [x] **R7.1 / R7.2**：Action 输入清单通过请求对象与 `ISSUEQ_ACTION_INPUT_PATH` 交付；migration 009 保存 SHA-256，执行输入复制并复核产物，刷新 deferred 内容。Worker 指南与 3 个真实文件消费 / 缺失 / 篡改回归通过（全量 27 文件 / 132 用例）。
 - [x] **R8.1 / R8.2**：完整配置 Schema、字段错误与 `config validate / show`；配额热更新，其他配置启动时冻结并显示 restartRequired。9 个配置回归及全量 29 文件 / 141 用例通过，规则见 `docs/CONFIGURATION.md`。
-- [ ] **R9.1 / R9.2**：调度扫描与展示 limit 解耦；批量 DAG / fanout 计算和事件失效缓存；补 500+ 阻塞任务回归以及 1k / 10k 基准（Tick、SQL、事件循环延迟）。
+- [x] **R9.1 / R9.2**：调度扫描与展示 limit 解耦；批量依赖检查、拓扑 bitset fanout 和事件失效缓存；510 个阻塞任务回归通过。1k / 10k 基准见 `benchmarks/README.md`，10k Tick 约 36ms / 8 次 SQL。
 - [ ] **R10.1 / R10.2**：协议入口统一仓库相对路径和根目录边界，兼容旧 Read Set；兑现 requiredArtifactType 的当前版本 / 有效状态检查及阻塞原因。
 - [ ] **R11.1 / R11.2**：持久化派发 / 验证 / 清理诊断并在 status 展示；统计活跃预留、保留工作区和磁盘占用；提供受 pin / Artifact 保护的保留策略与 GC dry-run / apply。
 - [ ] **R12.1 / R12.2**：迁移升级、旧状态重开、单例启动竞争、进程组 leader 退出后的清理回归；CI 跑全量与 release dry-run，明确平台支持范围。
@@ -85,7 +85,7 @@
   - 建议：在 protocol 定义完整配置 Schema，检查有限非负整数、角色与 Adapter 合法性、租约与心跳关系；区分配置缺失与配置错误。明确哪些设置支持热更新，提供配置校验命令和当前有效配置查询。
   - 验收：无效并发值 / JSON / Adapter 模板返回具体字段错误；有效配置不会被静默替换，运行中修改配置的行为可预测。
 
-- [ ] **R9：消除队列截断导致的饥饿，并测量大 DAG 成本（静态审查）**
+- [x] **R9：消除队列截断导致的饥饿，并测量大 DAG 成本（已完成）**
   - [IssueQueue.build](packages/core/src/scheduler.ts#L138) 每种状态先取 500 条，再过滤活跃任务与未满足依赖；前 500 条长期阻塞时，后面的可运行任务无法进入队列。每次 Tick / status 还会重新查询依赖并计算传递 fanout。
   - 建议：用分页或面向可调度候选的查询保证完整性，区分展示 limit 与调度范围；增加 1k / 10k 任务 DAG 基准，再按测量结果缓存图结构与 fanout，利用事件失效缓存。
   - 验收：500 个高优先级阻塞任务之后的可运行任务仍能派发；记录 Tick 延迟、SQL 次数与事件循环延迟，周期扫描不影响租约心跳。
