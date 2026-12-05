@@ -10,7 +10,7 @@ Refer to `DESIGN.md` for the full architecture specification, `TODO.md` for curr
 
 ## Current Status (Milestone 2 / Phase 2 Complete)
 
-The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order task scheduler)**, and **Phase 2 (two-phase Preparation/Action & RCU Snapshot)** across 5 TypeScript workspace packages, 4 `SKILL.md` guides, and 12 Vitest suites (45 tests covering protocol, core, DAG, scoreboard, priority/queue, RCU snapshots, conservative Read Set validation, Git worktree/hashing, Supervisor runtime, out-of-order 5-task DAG E2E, two-phase speculative prep/validation E2E, and cross-process CLI E2E + crash recovery):
+The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order task scheduler)**, and **Phase 2 (two-phase Preparation/Action & RCU Snapshot)** across 5 TypeScript workspace packages, 4 `SKILL.md` guides, and 13 Vitest suites (57 tests covering protocol, core, DAG, scoreboard, priority/queue, RCU snapshots, conservative Read Set validation, Git worktree/hashing, Supervisor runtime, out-of-order 5-task DAG E2E, two-phase speculative prep/validation E2E, cross-process CLI E2E + crash recovery, and live-smoke configuration / release gating):
 
 - **Implemented (Milestone 0 — Tag `0.1`)**:
   - Zod protocol schemas, error/exit codes, QA report & CLI adapter config schemas (`@issueq/protocol`).
@@ -43,6 +43,8 @@ pnpm release              # Run build/typecheck/lint/test and sync package.json 
 pnpm clean                # Remove tsbuildinfo and build outputs
 pnpm issueq --help        # Run the built CLI binary (node packages/cli/dist/bin.js)
 ```
+
+`scripts/agent-smoke.mjs` supports opt-in OpenCode v2+ and DeepSeek Harness (`dsh headless`) live tests. Configure `DEEPSEEK_API_KEY` and `ISSUEQ_SMOKE_PLATFORM=none|opencode|deepseek-harness|all` in `.env` or the environment. Both `pnpm release` and `pnpm release --dry-run` run enabled smoke tests after local checks when credentials and supported apps are available; failures block version synchronization. `--dry-run` prevents version writes, not live API calls. Use `node scripts/agent-smoke.mjs --check` for configuration / version checks without API calls.
 
 > Note: Do **not** insert `--` between `pnpm issueq` and flags — pnpm passes `--` through to `node packages/cli/dist/bin.js`, causing Commander to reject it.
 

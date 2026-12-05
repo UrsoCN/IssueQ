@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { runReleaseAgentSmoke } from "./agent-smoke-support.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const dryRun = process.argv.includes("--dry-run");
@@ -145,7 +146,14 @@ function main() {
     runPnpmStep(step);
   }
 
-  // 2. Sync all workspace package.json versions
+  // 2. Opt-in live Agent gate, including --dry-run. Fail before changing versions.
+  try {
+    runReleaseAgentSmoke(repoRoot, { log });
+  } catch (error) {
+    fail(error.message);
+  }
+
+  // 3. Sync all workspace package.json versions
   log(`Synchronizing package.json versions to ${info.version}...`);
   const changes = syncPackageVersions(info.version);
   let updatedCount = 0;

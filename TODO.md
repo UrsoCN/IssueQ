@@ -5,6 +5,80 @@
 
 ---
 
+## 工程 Review 建议（2026-12-05）
+
+> 审查基线：`e130ee0`（Tag `0.3`）。`pnpm release --dry-run` 的 build / typecheck / lint / test 全部通过，12 个测试文件、45 项测试通过。
+> 以下区分「已复现」与「静态审查」；已复现项来自临时 Git 仓库中的 5 组场景检查，尚未加入正式测试套件。建议先完成 P1，再扩展 Milestone 3；每项修复均应补上对应的行为回归测试。
+> 真实 Agent 补充验证：2026-12-05 使用 `.env` 中的 DeepSeek 凭据，经 OpenCode `1.19.6` / `deepseek-v4-pro` 跑通 Coding → Commit / Ref 捕获 → 独立 QA → `QA_PASSED`，3 个功能测试通过，主工作区保持原状，耗时约 234 秒。可通过 [scripts/agent-smoke.mjs](scripts/agent-smoke.mjs) 显式复跑；该单任务 smoke test 不覆盖 R1~R6 的竞争与故障场景。
+> 多入口验证：2026-12-05 在 `ISSUEQ_SMOKE_PLATFORM=all` 下，通过 `pnpm release --dry-run` 成功验证 OpenCode `2.4.5` 与 DeepSeek Harness `0.2.2-rc.5` / `deepseek-flash`，各自完成 Coding → 独立 QA（分别约 14 / 17 秒）；13 个测试文件、57 项本地测试通过。真实 smoke 现按平台、凭据和应用可用性接入 release，配置与失败阻断行为已补回归测试。
+
+### P1 — 状态与执行正确性
+
+- [ ] **R1：绑定验证快照与 Action 的实际输入（已复现）**
+  - 现状：[validateTaskPreparation](packages/core/src/service.ts#L1392) 对最新 Snapshot 验证，但 [spawnRun](packages/runtime/src/supervisor.ts#L1054) 从主工作区 HEAD 创建 Coding Worktree。复现中 B 在 A 的新提交上准备并进入 `ACTION_READY`，执行时仍读到 A 修改前的文件。
+  - 建议：持久化 `validatedSnapshotId` 与对应输入提交，Action 从该提交创建 Worktree 并持有 Snapshot 引用；排队期间上游版本变化时重新验证。Phase 0/1 跳过 Preparation 的任务也应明确使用哪个依赖输入提交。
+  - 同时修正全局「最新」的语义：[getLatestSnapshot](packages/core/src/snapshot.ts#L196) 按插入顺序选择结果，而并行任务的提交可能互不包含。区分任务结果快照与依赖输入快照，按依赖闭包生成确定性输入；组合冲突应阻止执行并返回原因。
+  - 验收：下游真正读取并使用上游新接口；两个上游分别修改文件、逆序完成时，下游输入包含两者；验证后等待资源期间上游 Repair 不会造成旧计划执行。
+
+- [ ] **R2：统一启动准入，防止重复 Worker 与配额绕过（已复现）**
+  - 现状：[spawnRun](packages/runtime/src/supervisor.ts#L1013) 在异步 Git / Adapter 操作前读取 Task 状态，没有原子认领；同一 `ACTION_READY` 任务的两个并发 RPC 都能启动成功。直接 `run.spawn`、`task.prepare` 和 `qa.submit` 还使用 `enforceLimits: false`，复现中 coding 上限为 1，实际启动了 2 个 Worker。
+  - 建议：Scheduler 与手动 RPC 共用准入路径，先原子认领任务并预留角色 / Worktree / speculative 配额，再启动 Worker；核对 Adapter capabilities。添加适合角色阶段的数据库唯一约束与请求幂等键，启动失败时取消已创建进程并回滚认领和资源预留。
+  - 验收：同任务并发启动、Scheduler 与手动 RPC 竞争、客户端超时重试均只产生一个有效 Worker；全部入口遵守配额，失败路径无孤儿进程或残留预留。
+
+- [ ] **R3：让取消、超时、完成与恢复共用一次性终结流程（已复现）**
+  - 现状：[cancelRun](packages/runtime/src/supervisor.ts#L1579) 与 [handleRunCompletion](packages/runtime/src/supervisor.ts#L1456) 都释放 Prep Snapshot；同一快照的两个 Prep 中取消一个后，引用数从 2 降到 0，另一 Worker 仍为 `RUNNING`，旧快照已被标记 `gcEligible`。取消的 Task 仍停在 `PREPARING`，不能继续调度。
+  - 建议：以 runId 为所有者记录 Snapshot pin，幂等地终结一次；统一清理进程、Task / Run / QA 状态、Completion QA 状态、Worktree 与配额。明确用户取消 Prep 后 Task 的状态和可恢复方式；Graceful Stop 与重启也遵循相同规则。
+  - 验收：同快照多个读者中取消一个仅减 1；重复取消、完成与取消竞争、超时后晚到回调不会多释放；无活跃读者时才允许 GC，Task 不遗留在无 Worker 的执行态。
+
+- [ ] **R4：QA 结果必须匹配任务当前提交（已复现）**
+  - 现状：[submitQa](packages/runtime/src/supervisor.ts#L1599) 允许显式选择旧提交，[QA completion](packages/runtime/src/supervisor.ts#L1438) 仅检查 Task 为 `QA_PENDING`。对旧提交提交 `PASSED` 报告，能将 headCommit 已变化的任务推进到 `QA_PASSED`。
+  - 建议：保留历史提交 QA 的查询能力，但更新 Task 前必须同时检查 targetCommit、当前 headCommit 和 QA attempt；过期结果标记 `STALE`，不覆盖当前 verdict。明确结构化报告缺失 / 损坏、进程非零退出与报告 verdict 冲突时的处理策略。
+  - 验收：旧提交 QA、两个并发 QA 逆序返回、Repair 后旧 QA 晚到，都不会放行或否决当前提交；Completion Buffer 与 Task / QARun 保持一致。
+
+- [ ] **R5：Preparation 输入与输出失败时返回明确失败（已复现 + 静态审查）**
+  - 现状：[readStructuredPrepManifest](packages/runtime/src/supervisor.ts#L427) 将缺失、JSON 损坏和 Schema 错误都转换为空清单；复现中损坏 JSON 的 Prep 被验证为 `ACTION_READY`。另外 [prepareTask](packages/runtime/src/supervisor.ts#L900) 的 Worktree 创建失败会回退主工作区，[ensureInitialSnapshot](packages/runtime/src/supervisor.ts#L393) 的哈希捕获失败会回退空文件映射，实际读取内容可能与声明快照不一致。
+  - 建议：区分显式有效的空清单与没有有效报告，核对清单 snapshotId、产物可读性及读取哈希。在 Git 仓库中，快照捕获或隔离工作区创建失败应阻止 Prep，保留结构化错误；合成快照与非 Git 模式应有明确的支持范围。
+  - 验收：报告缺失 / 损坏、错误 snapshotId、无效提交、Worktree 创建失败均不会静默进入 Action，也不会在主工作区继续执行 Prep。
+
+- [ ] **R6：补齐跨实体事务与崩溃窗口恢复（静态审查）**
+  - 现状：[handleRunCompletion](packages/runtime/src/supervisor.ts#L1267) 先将 AgentRun 标记终态，再发布 Snapshot、写 Completion Buffer、推进 Task，分别提交事务；[recoverOrphanRuns](packages/runtime/src/supervisor.ts#L465) 只扫描非终态 Run。若在中间崩溃，可能留下 `Run=COMPLETED`、`Task=EXECUTING` 且没有 Completion 的状态，重启不会修复。
+  - 建议：Git 捕获 / Ref 锚定完成后，通过 Core 的单事务完成 Run / Task / Completion / Snapshot 元数据变更；外部进程启动与 Git 副作用使用持久化意图和可重试补偿。启动时核对跨实体不变量，而不只扫描活跃 Run。
+  - 验收：在进程创建、PID 落库、提交捕获、Run 终结、Completion 写入与 Task 推进之间注入故障，重启后无卡死任务、重复 Completion、泄漏 pin 或无法追踪的进程。
+
+### P2 — 完整工作流、可运维性与扩展能力
+
+- [ ] **R7：把 Preparation 产物真正交给 Action，并保证产物持久可读（静态审查）**
+  - [buildScheduledInstructions](packages/runtime/src/supervisor.ts#L778) 仅传任务说明，Coding 请求未携带准备清单、有效 Artifact、assumptions 或 deferred refresh 清单；[issueq-worker](skills/issueq-worker/SKILL.md) 也没有消费准备结果的步骤。Preparation 示例使用相对 `.issueq/artifacts/` 路径，而 Prep Worktree 完成后会删除，存在产物路径歧义。
+  - 建议：协议中增加明确的 Action 输入清单；Runtime 将产物归档到仓库状态目录，记录内容哈希并检查可读性，向 Worker 传入验证后的清单和必须刷新资源，更新 Worker Skill。
+  - 验收：Prep Worktree 删除后，Coding 仍能读取计划并按计划实施；deferred 文件从实际 Action 快照重新读取；替换或丢失的产物会被检测。
+
+- [ ] **R8：配置 Schema、错误反馈和生效范围统一（静态审查）**
+  - [loadConfig](packages/core/src/service.ts#L319) 手工合并 concurrency，对配置解析异常整体回退默认值；一个错误 CLI Adapter 配置会连带丢失用户的其他设置。Scheduler Tick 热更新配额，但 Adapter 和部分调度策略在构造时固定。
+  - 建议：在 protocol 定义完整配置 Schema，检查有限非负整数、角色与 Adapter 合法性、租约与心跳关系；区分配置缺失与配置错误。明确哪些设置支持热更新，提供配置校验命令和当前有效配置查询。
+  - 验收：无效并发值 / JSON / Adapter 模板返回具体字段错误；有效配置不会被静默替换，运行中修改配置的行为可预测。
+
+- [ ] **R9：消除队列截断导致的饥饿，并测量大 DAG 成本（静态审查）**
+  - [IssueQueue.build](packages/core/src/scheduler.ts#L138) 每种状态先取 500 条，再过滤活跃任务与未满足依赖；前 500 条长期阻塞时，后面的可运行任务无法进入队列。每次 Tick / status 还会重新查询依赖并计算传递 fanout。
+  - 建议：用分页或面向可调度候选的查询保证完整性，区分展示 limit 与调度范围；增加 1k / 10k 任务 DAG 基准，再按测量结果缓存图结构与 fanout，利用事件失效缓存。
+  - 验收：500 个高优先级阻塞任务之后的可运行任务仍能派发；记录 Tick 延迟、SQL 次数与事件循环延迟，周期扫描不影响租约心跳。
+
+- [ ] **R10：统一 Read Set 路径规范，并兑现产物依赖条件（静态审查）**
+  - [recordPreparedManifest](packages/core/src/snapshot.ts#L413) 在原始 resourceUri 上查哈希，[SnapshotValidator](packages/core/src/validator.ts#L115) 再规范路径，两端可能对 `./src/a.ts` 得到不同结果；根目录边界与 `..` 路径也缺少统一约定。[DependencyChecker](packages/core/src/dag.ts#L274) 只按上游 Task 状态判定，没有检查已持久化的 requiredArtifactType。
+  - 建议：在协议 / Core 入口统一仓库相对路径规则，持久化与比较使用同一形式；在 Phase 3 中让 requiredArtifactType 检查指定类型产物的存在、版本及有效状态，未支持前显式拒绝该条件。
+  - 验收：等价路径不会无故返工，根边界能检测变更；上游 Task 已准备完成但所需 Artifact 缺失或 INVALID 时，下游仍被阻塞并报告原因。
+
+- [ ] **R11：可观测的失败与真实资源占用（静态审查）**
+  - Scheduler dispatch、validation、Snapshot 发布与部分清理路径吞掉异常，用户难以区分正常等待和持续失败。Coding / Repair 的已完成 Worktree 会保留，但记分板在完成回调开头释放配额；当前 maxWorktrees 主要限制活跃预留，不能限制实际磁盘目录数量。
+  - 建议：记录带 taskId / runId / 阶段 / 错误码的结构化诊断，status 显示最近派发失败与阻塞原因；区分活跃槽位、完成后待回收工作区及磁盘占用。接入已有 cleanupExpired / Ref GC 时加入保留策略和受 pin / Artifact 引用保护的 dry-run 清单。
+  - 验收：未知 Adapter、Git 失败与清理失败可从状态 / 日志定位；大量连续完成任务后资源统计准确，清理不删除仍被使用的快照和产物。
+
+- [ ] **R12：将行为回归与故障测试加入持续检查（静态审查）**
+  - 现有 E2E 对状态顺序、并发计数与事件覆盖较好，但没有验证下游实际使用上游提交和准备产物。本次审查基线也未包含 `.github/` 工作流。
+  - 建议：配置 CI 执行 `pnpm release --dry-run`；把 R1~R5 的复现及 R6 的故障窗口固化为测试，并补迁移升级、旧状态目录重开、单例锁启动竞争、进程组 leader 先退出后的子进程清理测试。平台相关行为至少在 Linux / macOS 上明确验证或声明支持范围。
+  - 验收：CI 能检测本次已复现缺陷；真实 Shell / CLI Worker 场景验证输出内容、状态不变量与资源归还，测试失败也能清理临时仓库和进程。
+
+---
+
 ## Milestone 3（后续阶段规划概要）
 
 Milestone 0~2 均已验收落地，后续按以下顺序细化并推进：

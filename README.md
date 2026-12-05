@@ -120,6 +120,37 @@ pnpm test
 
 > 提示：Workspace 包通过 `./dist/index.js` 导出，修改源码后请先执行 `pnpm build` 再运行 `pnpm test` 或 `pnpm issueq`。
 
+### 可选：真实 Agent Smoke Test
+
+支持 **OpenCode v2+** 和 **DeepSeek Harness（`dsh headless`）**。在项目根目录的 `.env` 中保留 `DEEPSEEK_API_KEY`，增加平台选择参数（模板见 [.env.example](.env.example)）：
+
+```dotenv
+ISSUEQ_SMOKE_PLATFORM=all
+```
+
+| 参数值 | 测试入口 |
+| --- | --- |
+| `none` | 禁用真实测试，未设置时默认使用此值 |
+| `opencode` | OpenCode v2+ 的非交互运行入口 |
+| `deepseek-harness` | DeepSeek Harness 的 `dsh headless` 入口 |
+| `all` | 顺序测试全部已安装、受支持的入口 |
+
+可以单独运行 smoke 或只检查配置与应用版本：
+
+```bash
+pnpm build
+node scripts/agent-smoke.mjs
+node scripts/agent-smoke.mjs --check
+# 临时覆盖 .env 的平台选择
+node scripts/agent-smoke.mjs --platform deepseek-harness
+```
+
+每个入口通过 `CliAgentAdapter` 启动真实 Coding Worker，在临时 Git Worktree 中修复函数、运行 3 个测试并提交，再启动独立 QA Worker 生成结构化报告；同时检查提交 / Ref 捕获、Task / Completion 状态及主工作区隔离。OpenCode 使用私有服务与临时配置，Harness 使用临时 profile；结束或失败时清理临时目录，输出脱敏结果与模型使用量，凭据仅用于内存中的请求和子进程环境。
+
+`pnpm release` 和 `pnpm release --dry-run` 在 build / typecheck / lint / test 后检查此配置：启用且有 key、支持的应用时运行真实 smoke；禁用、缺 key 或应用不可用时输出明确的跳过原因。已启动的 smoke 失败会阻止版本同步。`--dry-run` 仅禁止写入版本号，仍会执行已启用的真实测试并产生 API 用量；`--check` 不请求模型。默认 `pnpm test` 只运行本地回归测试。
+
+模型从账户可用列表中选择，优先使用 Flash；可通过 `ISSUEQ_SMOKE_MODEL` 指定模型 ID，通过 `ISSUEQ_SMOKE_OPENCODE_COMMAND` / `ISSUEQ_SMOKE_DEEPSEEK_COMMAND` 指定可执行文件，原 `ISSUEQ_SMOKE_COMMAND` 仍作为 OpenCode 的兼容别名。设置支持 `.env` 和环境变量，环境变量优先。
+
 ### 最小预备 Demo 体验
 
 以下示例在任意临时或目标 Git 仓库中验证「初始化 → 创建任务 → 后台异步启动 Worker → 查询状态与事件流」闭环（将 `/path/to/repo` 替换为你的目标目录）：
