@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   AgentRoleSchema,
   AgentRunStatusSchema,
+  DependencyStageSchema,
   EventTypeSchema,
   QARunStatusSchema,
   TaskStatusSchema,
@@ -85,6 +86,55 @@ export const TaskUpdateInputSchema = z.object({
   assignedWorktree: z.string().nullable().optional(),
 });
 export type TaskUpdateInput = z.infer<typeof TaskUpdateInputSchema>;
+
+// --- Task Dependencies (DAG) ---
+
+export const TaskDependencyRecordSchema = z.object({
+  taskId: z.string(),
+  dependsOnTaskId: z.string(),
+  depStage: DependencyStageSchema,
+  requiredArtifactType: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type TaskDependencyRecord = z.infer<typeof TaskDependencyRecordSchema>;
+
+export const TaskDepAddInputSchema = z.object({
+  taskId: z.string().min(1),
+  dependsOnTaskId: z.string().min(1),
+  depStage: DependencyStageSchema.default("action"),
+  requiredArtifactType: z.string().min(1).nullable().optional(),
+});
+export type TaskDepAddInput = z.input<typeof TaskDepAddInputSchema>;
+
+export const TaskDepRemoveInputSchema = z.object({
+  taskId: z.string().min(1),
+  dependsOnTaskId: z.string().min(1),
+  depStage: DependencyStageSchema.optional(),
+});
+export type TaskDepRemoveInput = z.input<typeof TaskDepRemoveInputSchema>;
+
+export const TaskDepListInputSchema = z.object({
+  taskId: z.string().min(1).optional(),
+  depStage: DependencyStageSchema.optional(),
+});
+export type TaskDepListInput = z.input<typeof TaskDepListInputSchema>;
+
+export const TaskDepCheckInputSchema = z.object({
+  taskId: z.string().min(1),
+  depStage: DependencyStageSchema.default("action"),
+});
+export type TaskDepCheckInput = z.input<typeof TaskDepCheckInputSchema>;
+
+export const TaskDependencyCheckOutputSchema = z.object({
+  taskId: z.string(),
+  stage: DependencyStageSchema,
+  satisfied: z.boolean(),
+  blockingTaskIds: z.array(z.string()),
+  dependencies: z.array(TaskDependencyRecordSchema),
+});
+export type TaskDependencyCheckOutput = z.infer<
+  typeof TaskDependencyCheckOutputSchema
+>;
 
 // --- Agent Runs ---
 

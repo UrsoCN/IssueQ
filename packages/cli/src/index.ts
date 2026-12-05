@@ -8,6 +8,7 @@ import {
 import { getHeadCommit, isGitRepo } from "@issueq/git";
 import {
   AgentRoleSchema,
+  DependencyStageSchema,
   IssueQError,
   RunWaitInputSchema,
   TaskStatusSchema,
@@ -16,6 +17,8 @@ import {
   type EventReadOutput,
   type QARunRecord,
   type QaSubmitOutput,
+  type TaskDependencyCheckOutput,
+  type TaskDependencyRecord,
   type TaskRecord,
   type WorkflowInitOutput,
 } from "@issueq/protocol";
@@ -341,6 +344,157 @@ export function createProgram(): Command {
           printSuccess(updated, globals, (t) => `${t.id} [${t.status}] ${t.title}`);
         },
       ),
+    );
+
+  // --- issueq task dep ---
+  const taskDep = task.command("dep").description("Manage task DAG dependencies");
+
+  taskDep
+    .command("add")
+    .argument("<taskId>", "Downstream task ID")
+    .requiredOption("--on <depId>", "Upstream dependency task ID")
+    .option("--stage <stage>", "Dependency stage (prep|action|integration)", "action")
+    .option("--artifact <type>", "Optional required artifact type")
+    .description("Add a dependency edge (rejects cycles)")
+    .action(
+      runAction(
+        async (
+          taskId: string,
+          cmdOpts: { on: string; stage: string; artifact?: string },
+        ) => {
+          const globals = getGlobalOpts();
+          const repoRoot = await detectWorkspaceRoot(globals.cwd);
+          const payload = {
+            taskId,
+            dependsOnTaskId: cmdOpts.on,
+            depStage: DependencyStageSchema.parse(cmdOpts.stage),
+            ...(cmdOpts.artifact ? { requiredArtifactType: cmdOpts.artifact } : {}),
+          };
+
+          const client = await getRunningDaemonClient(repoRoot);
+          let created: TaskDependencyRecord;
+          if (client) {
+            created = await client.call<TaskDependencyRecord>("task.dep.add", payload);
+          } else {
+            const service = IssueQService.open(repoRoot);
+            try {
+              created = service.addTaskDependency(payload);
+            } finally {
+              service.close();
+            }
+          }
+          printSuccess(
+            created,
+            globals,
+            (d) => `${d.taskId} --[${d.depStage}]--> ${d.dependsOnTaskId}`,
+          );
+        },
+      ),
+    );
+
+  taskDep
+    .command("remove")
+    .argument("<taskId>", "Downstream task ID")
+    .requiredOption("--on <depId>", "Upstream dependency task ID")
+    .option("--stage <stage>", "Dependency stage (prep|action|integration)")
+    .description("Remove a dependency edge")
+    .action(
+      runAction(
+        async (
+          taskId: string,
+          cmdOpts: { on: string; stage?: string },
+        ) => {
+          const globals = getGlobalOpts();
+          const repoRoot = await detectWorkspaceRoot(globals.cwd);
+          const payload = {
+            taskId,
+            dependsOnTaskId: cmdOpts.on,
+            ...(cmdOpts.stage
+              ? { depStage: DependencyStageSchema.parse(cmdOpts.stage) }
+              : {}),
+          };
+
+          const client = await getRunningDaemonClient(repoRoot);
+          let result: {
+            taskId: string;
+            dependsOnTaskId: string;
+            depStage: string | null;
+            removed: number;
+          };
+          if (client) {
+            result = await client.call("task.dep.remove", payload);
+          } else {
+            const service = IssueQService.open(repoRoot);
+            try {
+              result = service.removeTaskDependency(payload);
+            } finally {
+              service.close();
+            }
+          }
+          printSuccess(
+            result,
+            globals,
+            (r) =>
+              `Removed ${r.removed} dependency edge(s) for ${r.taskId} -> ${r.dependsOnTaskId}`,
+          );
+        },
+      ),
+    );
+
+  taskDep
+    .command("list")
+    .argument("[taskId]", "Optional task ID filter")
+    .option("--stage <stage>", "Filter by stage (prep|action|integration)")
+    .description("List task dependencies")
+    .action(
+      runAction(async (taskId: string | undefined, cmdOpts: { stage?: string }) => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const service = IssueQService.open(repoRoot, { readonly: true });
+        try {
+          const deps = service.listTaskDependencies({
+            taskId,
+            depStage: cmdOpts.stage
+              ? DependencyStageSchema.parse(cmdOpts.stage)
+              : undefined,
+          });
+          printSuccess(deps, globals, (list: TaskDependencyRecord[]) =>
+            list.length === 0
+              ? "No dependencies found."
+              : list
+                  .map((d) => `${d.taskId} --[${d.depStage}]--> ${d.dependsOnTaskId}`)
+                  .join("\n"),
+          );
+        } finally {
+          service.close();
+        }
+      }),
+    );
+
+  taskDep
+    .command("check")
+    .argument("<taskId>", "Task ID")
+    .option("--stage <stage>", "Dependency stage (prep|action|integration)", "action")
+    .description("Check whether a task's dependencies are satisfied")
+    .action(
+      runAction(async (taskId: string, cmdOpts: { stage: string }) => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const service = IssueQService.open(repoRoot, { readonly: true });
+        try {
+          const check = service.checkTaskDependencies(
+            taskId,
+            DependencyStageSchema.parse(cmdOpts.stage),
+          );
+          printSuccess(check, globals, (c: TaskDependencyCheckOutput) =>
+            c.satisfied
+              ? `${c.taskId} [${c.stage}] SATISFIED (${c.dependencies.length} deps)`
+              : `${c.taskId} [${c.stage}] BLOCKED by: ${c.blockingTaskIds.join(", ")}`,
+          );
+        } finally {
+          service.close();
+        }
+      }),
     );
 
   // --- issueq run ---

@@ -26,6 +26,10 @@ import {
   RunSpawnInputSchema,
   RunStatusInputSchema,
   TaskCreateInputSchema,
+  TaskDepAddInputSchema,
+  TaskDepCheckInputSchema,
+  TaskDepListInputSchema,
+  TaskDepRemoveInputSchema,
   TaskGetInputSchema,
   TaskListInputSchema,
   TaskUpdateInputSchema,
@@ -453,6 +457,25 @@ export class SupervisorDaemon {
         return this.service.listTasks(TaskListInputSchema.parse(params ?? {}));
       case "task.update":
         return this.service.updateTask(TaskUpdateInputSchema.parse(params));
+      case "task.dep.add":
+        return this.service.addTaskDependency(
+          TaskDepAddInputSchema.parse(params),
+        );
+      case "task.dep.remove":
+        return this.service.removeTaskDependency(
+          TaskDepRemoveInputSchema.parse(params),
+        );
+      case "task.dep.list":
+        return this.service.listTaskDependencies(
+          TaskDepListInputSchema.parse(params ?? {}),
+        );
+      case "task.dep.check": {
+        const parsed = TaskDepCheckInputSchema.parse(params);
+        return this.service.checkTaskDependencies(
+          parsed.taskId,
+          parsed.depStage,
+        );
+      }
       case "run.spawn":
         return this.spawnRun(RunSpawnInputSchema.parse(params));
       case "run.status": {
@@ -494,6 +517,20 @@ export class SupervisorDaemon {
         `Cannot spawn coding run for task ${task.id} in state ${task.status} (expected READY or ACTION_READY)`,
         { taskId: task.id, status: task.status },
       );
+    }
+
+    if (input.role === "coding") {
+      const depCheck = this.service.checkTaskDependencies(task.id, "action");
+      if (!depCheck.satisfied) {
+        throw new IssueQError(
+          "DEPENDENCY_UNSATISFIED",
+          `Cannot spawn coding run for task ${task.id}: waiting on dependencies ${depCheck.blockingTaskIds.join(", ")}`,
+          {
+            taskId: task.id,
+            blockingTaskIds: depCheck.blockingTaskIds,
+          },
+        );
+      }
     }
 
     if (input.role === "repair" && task.status !== "QA_FAILED") {

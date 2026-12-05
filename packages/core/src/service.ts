@@ -6,23 +6,34 @@ import {
   IssueQError,
   QaListInputSchema,
   TaskCreateInputSchema,
+  TaskDepAddInputSchema,
+  TaskDepCheckInputSchema,
+  TaskDepListInputSchema,
+  TaskDepRemoveInputSchema,
   TaskListInputSchema,
   TaskUpdateInputSchema,
   type AgentRole,
   type AgentRunRecord,
   type AgentRunStatus,
   type CliAdapterTemplate,
+  type DependencyStage,
   type EventReadInput,
   type EventReadOutput,
   type QaListInput,
   type QARunRecord,
   type QARunStatus,
   type TaskCreateInput,
+  type TaskDepAddInput,
+  type TaskDepListInput,
+  type TaskDepRemoveInput,
+  type TaskDependencyCheckOutput,
+  type TaskDependencyRecord,
   type TaskListInput,
   type TaskRecord,
   type TaskStatus,
   type TaskUpdateInput,
 } from "@issueq/protocol";
+import { DependencyChecker, type DependencyCheckerOptions } from "./dag.js";
 import { openDatabase, type IssueQDatabase } from "./db.js";
 import { EventStore } from "./event-store.js";
 import { resolveIssueQPaths, type IssueQPaths } from "./paths.js";
@@ -479,6 +490,171 @@ export class IssueQService {
     });
 
     return tx();
+  }
+
+  // --- Task Dependencies (DAG) ---
+
+  getDependencyChecker(
+    options: DependencyCheckerOptions = {},
+  ): DependencyChecker {
+    return new DependencyChecker(this.db, options);
+  }
+
+  addTaskDependency(rawInput: TaskDepAddInput): TaskDependencyRecord {
+    const input = TaskDepAddInputSchema.parse(rawInput);
+
+    const tx = this.db.transaction(() => {
+      // Ensure both tasks exist
+      this.getTask(input.taskId);
+      this.getTask(input.dependsOnTaskId);
+
+      const checker = this.getDependencyChecker();
+      if (checker.detectCycle(input.taskId, input.dependsOnTaskId)) {
+        throw new IssueQError(
+          "CYCLIC_DEPENDENCY",
+          `Adding dependency ${input.taskId} -> ${input.dependsOnTaskId} would create a cycle`,
+          {
+            taskId: input.taskId,
+            dependsOnTaskId: input.dependsOnTaskId,
+            depStage: input.depStage,
+          },
+        );
+      }
+
+      const existing = this.db
+        .prepare(
+          `SELECT task_id FROM task_dependencies
+           WHERE task_id = ? AND depends_on_task_id = ? AND dep_stage = ?`,
+        )
+        .get(input.taskId, input.dependsOnTaskId, input.depStage) as
+        | { task_id: string }
+        | undefined;
+      if (existing) {
+        throw new IssueQError(
+          "ALREADY_EXISTS",
+          `Dependency already exists: ${input.taskId} -> ${input.dependsOnTaskId} (${input.depStage})`,
+          {
+            taskId: input.taskId,
+            dependsOnTaskId: input.dependsOnTaskId,
+            depStage: input.depStage,
+          },
+        );
+      }
+
+      const now = new Date().toISOString();
+      const artifactType = input.requiredArtifactType ?? null;
+      this.db
+        .prepare(
+          `INSERT INTO task_dependencies (
+             task_id, depends_on_task_id, dep_stage, required_artifact_type, created_at
+           ) VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.taskId,
+          input.dependsOnTaskId,
+          input.depStage,
+          artifactType,
+          now,
+        );
+
+      this.events.append({
+        type: "TASK_DEPENDENCY_ADDED",
+        entityType: "task",
+        entityId: input.taskId,
+        payload: {
+          taskId: input.taskId,
+          dependsOnTaskId: input.dependsOnTaskId,
+          depStage: input.depStage,
+          ...(artifactType ? { requiredArtifactType: artifactType } : {}),
+        },
+      });
+
+      return {
+        taskId: input.taskId,
+        dependsOnTaskId: input.dependsOnTaskId,
+        depStage: input.depStage,
+        requiredArtifactType: artifactType,
+        createdAt: now,
+      };
+    });
+
+    return tx();
+  }
+
+  removeTaskDependency(rawInput: TaskDepRemoveInput): {
+    taskId: string;
+    dependsOnTaskId: string;
+    depStage: DependencyStage | null;
+    removed: number;
+  } {
+    const input = TaskDepRemoveInputSchema.parse(rawInput);
+
+    const tx = this.db.transaction(() => {
+      this.getTask(input.taskId);
+
+      const result = input.depStage
+        ? this.db
+            .prepare(
+              `DELETE FROM task_dependencies
+               WHERE task_id = ? AND depends_on_task_id = ? AND dep_stage = ?`,
+            )
+            .run(input.taskId, input.dependsOnTaskId, input.depStage)
+        : this.db
+            .prepare(
+              `DELETE FROM task_dependencies
+               WHERE task_id = ? AND depends_on_task_id = ?`,
+            )
+            .run(input.taskId, input.dependsOnTaskId);
+
+      if (result.changes > 0) {
+        this.events.append({
+          type: "TASK_DEPENDENCY_REMOVED",
+          entityType: "task",
+          entityId: input.taskId,
+          payload: {
+            taskId: input.taskId,
+            dependsOnTaskId: input.dependsOnTaskId,
+            ...(input.depStage ? { depStage: input.depStage } : {}),
+            removed: result.changes,
+          },
+        });
+      }
+
+      return {
+        taskId: input.taskId,
+        dependsOnTaskId: input.dependsOnTaskId,
+        depStage: input.depStage ?? null,
+        removed: result.changes,
+      };
+    });
+
+    return tx();
+  }
+
+  listTaskDependencies(
+    rawInput: TaskDepListInput = {},
+  ): TaskDependencyRecord[] {
+    const input = TaskDepListInputSchema.parse(rawInput);
+    if (input.taskId) {
+      this.getTask(input.taskId);
+    }
+    return this.getDependencyChecker().listTaskDependencies(
+      input.taskId,
+      input.depStage,
+    );
+  }
+
+  checkTaskDependencies(
+    taskId: string,
+    stage: DependencyStage = "action",
+    options: DependencyCheckerOptions = {},
+  ): TaskDependencyCheckOutput {
+    const input = TaskDepCheckInputSchema.parse({ taskId, depStage: stage });
+    this.getTask(input.taskId);
+    return this.getDependencyChecker(options).checkTask(
+      input.taskId,
+      input.depStage,
+    );
   }
 
   // --- Agent Runs ---
