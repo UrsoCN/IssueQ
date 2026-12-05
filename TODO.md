@@ -72,7 +72,7 @@
 - [x] **R9.1 / R9.2**：调度扫描与展示 limit 解耦；批量依赖检查、拓扑 bitset fanout 和事件失效缓存；510 个阻塞任务回归通过。1k / 10k 基准见 `benchmarks/README.md`，10k Tick 约 36ms / 8 次 SQL。
 - [x] **R10.1 / R10.2**：协议入口统一仓库相对路径和根目录边界，读取时兼容旧 Read Set；requiredArtifactType 检查当前已验证 Prep 或当前任务结果的 VALID 产物，并返回 blockingReasons。路径 / 根边界 / 缺失、无效及旧版本产物回归通过。
 - [x] **R11.1 / R11.2**：EventStore 诊断与 status 阻塞原因；磁盘目录和活跃预留共同约束配额；GC dry-run / apply 按年龄清理终态工作区与 Ref，保护 pin / Artifact / 当前提交 / 未提交修改。4 个行为回归通过，详见 `docs/MAINTENANCE.md`。
-- [ ] **R12.1 / R12.2**：迁移升级、旧状态重开、单例启动竞争、进程组 leader 退出后的清理回归；CI 跑全量与 release dry-run，明确平台支持范围。
+- [x] **R12.1 / R12.2**：0.3 SQL fixture 升级与反复重开、两进程单例竞争、3 个进程组清理回归和 config / gc CLI E2E；CI 覆盖所有 push / PR、全量与 release dry-run。Linux / Node >=22 为已验证范围，详见 `docs/TESTING.md`。
 - [ ] **0.4 发布准备**：更新设计、使用和发布文档；全量检查、启用的真实 Harness smoke、版本同步、发布提交与本地 `0.4` Tag。
 
 - [x] **R7：把 Preparation 产物真正交给 Action，并保证产物持久可读（已完成）**
@@ -100,7 +100,7 @@
   - 建议：记录带 taskId / runId / 阶段 / 错误码的结构化诊断，status 显示最近派发失败与阻塞原因；区分活跃槽位、完成后待回收工作区及磁盘占用。接入已有 cleanupExpired / Ref GC 时加入保留策略和受 pin / Artifact 引用保护的 dry-run 清单。
   - 验收：未知 Adapter、Git 失败与清理失败可从状态 / 日志定位；大量连续完成任务后资源统计准确，清理不删除仍被使用的快照和产物。
 
-- [ ] **R12：将行为回归与故障测试加入持续检查（静态审查）**
+- [x] **R12：将行为回归与故障测试加入持续检查（已完成）**
   - 现有 E2E 对状态顺序、并发计数与事件覆盖较好，但没有验证下游实际使用上游提交和准备产物。本次审查基线也未包含 `.github/` 工作流。
   - 建议：配置 CI 执行 `pnpm release --dry-run`；把 R1~R5 的复现及 R6 的故障窗口固化为测试，并补迁移升级、旧状态目录重开、单例锁启动竞争、进程组 leader 先退出后的子进程清理测试。平台相关行为至少在 Linux / macOS 上明确验证或声明支持范围。
   - 验收：CI 能检测本次已复现缺陷；真实 Shell / CLI Worker 场景验证输出内容、状态不变量与资源归还，测试失败也能清理临时仓库和进程。

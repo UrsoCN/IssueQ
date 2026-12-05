@@ -13,7 +13,7 @@ import {
   type QAVerdict,
 } from "@issueq/protocol";
 import { spawnManagedWorker } from "./managed-worker.js";
-import { signalProcess } from "./process-utils.js";
+import { terminateProcessTree } from "./process-utils.js";
 
 export interface AgentRequest {
   runId: string;
@@ -252,28 +252,9 @@ export interface ProcessTerminationOptions {
   killGraceMs?: number;
 }
 
-function killChildWithEscalation(
-  child: ChildProcess,
-  killGraceMs: number,
-  isSettled: () => boolean,
-): NodeJS.Timeout | undefined {
-  const pid = child.pid;
-  if (pid) {
-    signalProcess(pid, "SIGTERM", true);
-  } else {
-    child.kill("SIGTERM");
-  }
-
-  const killTimer = setTimeout(() => {
-    if (isSettled()) return;
-    if (pid) {
-      signalProcess(pid, "SIGKILL", true);
-    } else {
-      child.kill("SIGKILL");
-    }
-  }, killGraceMs);
-  killTimer.unref();
-  return killTimer;
+async function killChildWithEscalation(child: ChildProcess, killGraceMs: number): Promise<void> {
+  if (child.pid) await terminateProcessTree(child.pid, { graceMs: killGraceMs });
+  else child.kill("SIGKILL");
 }
 
 export class ShellAdapter implements AgentAdapter {
@@ -311,7 +292,7 @@ export class ShellAdapter implements AgentAdapter {
 
     let settled = false;
     let timedOut = false;
-    let killTimer: NodeJS.Timeout | undefined;
+    let termination: Promise<void> | undefined;
 
     const done = new Promise<AgentRunResult>((resolve) => {
       const timeout = setTimeout(() => {
@@ -320,19 +301,18 @@ export class ShellAdapter implements AgentAdapter {
         logStream.write(
           `\n[shell-timeout] run=${req.runId} exceeded ${req.timeoutMs}ms, sending SIGTERM\n`,
         );
-        killTimer = killChildWithEscalation(
+        termination = killChildWithEscalation(
           child,
           this.killGraceMs,
-          () => settled,
         );
       }, req.timeoutMs);
       timeout.unref();
 
-      const finish = (result: AgentRunResult) => {
+      const finish = async (result: AgentRunResult) => {
         clearTimeout(timeout);
-        if (killTimer) clearTimeout(killTimer);
         if (settled) return;
         settled = true;
+        await (termination ?? killChildWithEscalation(child, this.killGraceMs));
         logStream.end();
         resolve(result);
       };
@@ -367,12 +347,11 @@ export class ShellAdapter implements AgentAdapter {
       activate,
       done,
       cancel: async () => {
-        if (settled) return;
+        if (settled) { await done; return; }
         logStream.write(`\n[shell-cancel] cancelling run=${req.runId}\n`);
-        const cancelKillTimer = killChildWithEscalation(
+        const cancellation = termination ??= killChildWithEscalation(
           child,
           this.killGraceMs,
-          () => settled,
         );
         await Promise.race([
           done,
@@ -381,7 +360,7 @@ export class ShellAdapter implements AgentAdapter {
             cap.unref();
           }),
         ]);
-        if (cancelKillTimer) clearTimeout(cancelKillTimer);
+        await cancellation;
       },
     };
   }
@@ -564,7 +543,7 @@ export class CliAgentAdapter implements AgentAdapter {
 
     let settled = false;
     let timedOut = false;
-    let killTimer: NodeJS.Timeout | undefined;
+    let termination: Promise<void> | undefined;
 
     const done = new Promise<AgentRunResult>((resolve) => {
       const timeout = setTimeout(() => {
@@ -573,19 +552,18 @@ export class CliAgentAdapter implements AgentAdapter {
         logStream.write(
           `\n[cli-timeout] adapter=${this.name} run=${req.runId} exceeded ${req.timeoutMs}ms, sending SIGTERM\n`,
         );
-        killTimer = killChildWithEscalation(
+        termination = killChildWithEscalation(
           child,
           this.killGraceMs,
-          () => settled,
         );
       }, req.timeoutMs);
       timeout.unref();
 
-      const finish = (result: AgentRunResult) => {
+      const finish = async (result: AgentRunResult) => {
         clearTimeout(timeout);
-        if (killTimer) clearTimeout(killTimer);
         if (settled) return;
         settled = true;
+        await (termination ?? killChildWithEscalation(child, this.killGraceMs));
         logStream.end();
         resolve(result);
       };
@@ -654,14 +632,13 @@ export class CliAgentAdapter implements AgentAdapter {
       activate,
       done,
       cancel: async () => {
-        if (settled) return;
+        if (settled) { await done; return; }
         logStream.write(
           `\n[cli-cancel] cancelling adapter=${this.name} run=${req.runId}\n`,
         );
-        const cancelKillTimer = killChildWithEscalation(
+        const cancellation = termination ??= killChildWithEscalation(
           child,
           this.killGraceMs,
-          () => settled,
         );
         await Promise.race([
           done,
@@ -670,7 +647,7 @@ export class CliAgentAdapter implements AgentAdapter {
             cap.unref();
           }),
         ]);
-        if (cancelKillTimer) clearTimeout(cancelKillTimer);
+        await cancellation;
       },
     };
   }

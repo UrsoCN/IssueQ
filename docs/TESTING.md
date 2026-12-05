@@ -61,7 +61,7 @@ pnpm test:ci        # build + 全部 typecheck + lint + 全部测试 + 覆盖率
 
 当前全局门槛为 statements / lines / branches 65%、functions 85%；状态机、scoreboard 和 validator 有独立且更高的门槛。门槛建立在现有基线上，新行为应补充对应分支测试，避免通过排除文件或降低门槛解决回归。
 
-GitHub Actions 在 push、PR 和手动触发时使用 Node 22、冻结锁文件安装，运行 `pnpm test:ci` 并上传覆盖率报告。CI 不注入真实 Harness 的凭据；真实联调通过下面的显式入口执行。
+GitHub Actions 在分支 / Tag push、PR 和手动触发时使用 Ubuntu Linux、Node 22、完整 Git 历史与 Tags、冻结锁文件安装，运行 `pnpm test:ci` 和 `ISSUEQ_SMOKE_PLATFORM=none pnpm release --dry-run`，并上传覆盖率报告。CI 不注入真实 Harness 的凭据；真实联调通过下面的显式入口执行。
 
 ## Smoke 回归与真实联调
 
@@ -88,3 +88,12 @@ node scripts/agent-smoke.mjs --platform deepseek-harness
 - `packages/runtime/test/recovery-effects.integration.test.ts`：重开旧终态不一致数据库、无输出旧 Run 与主工作区新提交隔离、暂停调度时恢复 Prep 验证、checkout 后异常补偿、PID 落库前禁止实际命令、PID 已落库但尚未 activate 的取消竞争。
 - `packages/runtime/test/crash-windows.e2e.test.ts`：真实子进程在 Worktree 创建、bootstrap 创建、PID 落库、Worker 退出、提交捕获、事务中 Run / Completion / Task 更新后主动 SIGKILL；两次重启验证无活跃孤儿、pin、重复 Completion / Snapshot。
 - 故障 E2E 在当前 Linux 环境实测；macOS 路径尚未实测，Windows 不承诺等同进程组行为。测试使用可回收的临时仓库和 bootstrap IPC 屏障，不需要模型凭据。
+
+### 0.4 运维和进程回归
+
+- `migration.integration.test.ts` 使用 Tag 0.3 的 SQL fixture，验证带数据升级至 migration 010、旧 Read Set 别名、事件 cursor 和反复重开。
+- `singleton.e2e.test.ts` 同时启动两个真实进程，验证无锁 / 陈旧锁均只有一个 owner；stale reaper 在 SQLite immediate 事务内串行检查锁，不能删除新 owner 的锁。
+- `process-group.integration.test.ts` 在 Linux 验证 leader 先退出、SIGTERM 忽略子进程以及 bootstrap 提前退出窗口，确认终结前已清理整个原进程组。主动脱离进程组的后台服务不属于受支持的 Worker 行为。
+- `maintenance.integration.test.ts` 验证诊断、保留目录容量、受 pin / Artifact / 未提交修改保护的 GC 和幂等清理。`action-input` / `action-artifacts` 用真实文件证明下游消费上游输入和 Prep 产物。
+
+0.4 的受验证运行平台是 **Linux / Node >=22**。macOS 尚未纳入发布门禁，Windows 不支持同等进程组恢复保证；不将未实测平台列为通过。

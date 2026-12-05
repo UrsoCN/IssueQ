@@ -219,12 +219,14 @@ export class SupervisorDaemon {
     this.stopping = false;
     this.startedAt = new Date().toISOString();
 
-    acquireSingletonLock(this.service.paths.lockPath, {
+    // Serialize stale-lock inspection/removal across launchers. Exclusive file creation
+    // alone cannot prevent a second stale reaper from unlinking the new owner's lock.
+    this.service.db.transaction(() => acquireSingletonLock(this.service.paths.lockPath, {
       pid: process.pid,
       instanceId: this.instanceId,
-      startedAt: this.startedAt,
+      startedAt: this.startedAt!,
       socketPath: this.socketPath,
-    });
+    })).immediate();
     this.lockAcquired = true;
 
     try {

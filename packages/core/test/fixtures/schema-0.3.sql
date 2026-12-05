@@ -1,0 +1,180 @@
+-- Released tag 0.3 migrations, preserved as an upgrade fixture.
+CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+
+      CREATE TABLE IF NOT EXISTS events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        type TEXT NOT NULL,
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        idempotency_key TEXT UNIQUE,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_events_entity
+        ON events(entity_type, entity_id);
+
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 50,
+        speculative_allowed INTEGER NOT NULL DEFAULT 1,
+        acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+        assigned_worktree TEXT,
+        head_commit TEXT,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_tasks_status
+        ON tasks(status, priority DESC);
+
+      CREATE TABLE IF NOT EXISTS task_dependencies (
+        task_id TEXT NOT NULL,
+        depends_on_task_id TEXT NOT NULL,
+        dep_stage TEXT NOT NULL DEFAULT 'action',
+        required_artifact_type TEXT,
+        condition_json TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (task_id, depends_on_task_id, dep_stage),
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+        FOREIGN KEY (depends_on_task_id) REFERENCES tasks(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS agent_runs (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        adapter TEXT NOT NULL,
+        status TEXT NOT NULL,
+        worktree_path TEXT,
+        base_commit TEXT,
+        output_commit TEXT,
+        pid INTEGER,
+        lease_expires_at TEXT,
+        heartbeat_at TEXT,
+        exit_code INTEGER,
+        log_path TEXT,
+        summary TEXT,
+        result_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_agent_runs_task
+        ON agent_runs(task_id, created_at DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_agent_runs_status
+        ON agent_runs(status);
+
+      CREATE TABLE IF NOT EXISTS qa_runs (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        agent_run_id TEXT,
+        target_commit TEXT NOT NULL,
+        phase TEXT NOT NULL DEFAULT 'task_qa',
+        status TEXT NOT NULL,
+        summary TEXT,
+        report_path TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+        FOREIGN KEY (agent_run_id) REFERENCES agent_runs(id) ON DELETE SET NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS event_cursors (
+        cursor_name TEXT PRIMARY KEY,
+        last_seq INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+    
+INSERT INTO schema_migrations VALUES (1, '001_phase0_init', '2026-12-05T00:00:00Z');
+
+
+      CREATE TABLE IF NOT EXISTS completion_buffer (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        run_id TEXT NOT NULL UNIQUE,
+        base_commit TEXT,
+        output_commit TEXT NOT NULL,
+        qa_status TEXT NOT NULL DEFAULT 'PENDING',
+        completed_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+        FOREIGN KEY (run_id) REFERENCES agent_runs(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_completion_buffer_completed_at
+        ON completion_buffer(completed_at ASC);
+
+      CREATE INDEX IF NOT EXISTS idx_completion_buffer_task
+        ON completion_buffer(task_id, completed_at DESC);
+    
+INSERT INTO schema_migrations VALUES (2, '002_milestone1_completion_buffer', '2026-12-05T00:00:00Z');
+
+
+      CREATE TABLE IF NOT EXISTS snapshots (
+        id TEXT PRIMARY KEY,
+        git_commit TEXT NOT NULL,
+        manifest_json TEXT NOT NULL,
+        ref_count INTEGER NOT NULL DEFAULT 0,
+        gc_eligible INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_snapshots_created_at
+        ON snapshots(created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS artifacts (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        snapshot_id TEXT,
+        content_path TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'VALID',
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+        FOREIGN KEY (snapshot_id) REFERENCES snapshots(id) ON DELETE SET NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_artifacts_task
+        ON artifacts(task_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS read_sets (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        artifact_id TEXT,
+        snapshot_id TEXT NOT NULL,
+        resource_uri TEXT NOT NULL,
+        resource_hash TEXT NOT NULL,
+        importance TEXT NOT NULL DEFAULT 'medium',
+        read_policy TEXT NOT NULL DEFAULT 'eager',
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+        FOREIGN KEY (artifact_id) REFERENCES artifacts(id) ON DELETE SET NULL,
+        FOREIGN KEY (snapshot_id) REFERENCES snapshots(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_read_sets_task
+        ON read_sets(task_id);
+
+      CREATE TABLE IF NOT EXISTS task_preparations (
+        task_id TEXT PRIMARY KEY,
+        base_snapshot_id TEXT NOT NULL,
+        manifest_json TEXT NOT NULL,
+        watched_boundaries_json TEXT NOT NULL DEFAULT '[]',
+        deferred_resources_json TEXT NOT NULL DEFAULT '[]',
+        assumptions_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+        FOREIGN KEY (base_snapshot_id) REFERENCES snapshots(id) ON DELETE CASCADE
+      );
+
+      ALTER TABLE agent_runs ADD COLUMN base_snapshot_id TEXT;
+    
+INSERT INTO schema_migrations VALUES (3, '003_milestone2_snapshots_artifacts_readsets', '2026-12-05T00:00:00Z');
+

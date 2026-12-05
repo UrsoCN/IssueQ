@@ -4,6 +4,14 @@
 
 ---
 
+## Engineering Checkpoint (2026-12-05) — R12 升级、竞争与进程门禁
+
+- 固化 0.3 数据库升级、旧状态重开、两进程单例竞争和 config / gc CLI E2E；SQLite immediate 事务串行处理陈旧 Supervisor 锁回收。
+- 修复 leader 已退出时清理提前返回、Shell / CLI 过早结算及 bootstrap 在 SIGKILL 升级前退出的孤儿窗口；3 个真实进程回归从失败变为通过。
+- CI 获取完整历史 / Tags，覆盖分支及 Tag push、PR、全量门禁与禁用真实 API 的 release dry-run。受验证平台为 Linux / Node >=22。
+
+---
+
 ## Engineering Checkpoint (2026-12-05) — R11 诊断与保留管理
 
 - 持久化调度、验证、启动、终结与清理诊断；status 展示阻塞原因和实际磁盘占用，maxWorktrees 纳入保留目录。

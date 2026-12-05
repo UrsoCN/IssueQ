@@ -64,6 +64,7 @@ process.once("message", (message) => {
     journal.phase = "exited"; journal.exitCode = 1; persist(); process.exit(1);
   });
   child.on("close", (code, signal) => {
+    if (stopping) return; // Keep the wrapper alive until group-wide SIGKILL escalation.
     journal.phase = "exited"; journal.exitCode = code ?? 128; journal.signal = signal;
     persist(); process.exit(journal.exitCode);
   });

@@ -124,7 +124,7 @@ flowchart TD
 - **Git checkout**：先将规范化的目标 Worktree 路径写入 CREATED Run，再调用 Git；即使 `worktree add` 后进程崩溃，恢复也知道补偿路径。
 - **Shell / CLI Worker**：Supervisor 启动独立进程组的 bootstrap，写 `logs/<runId>.pid.json` 并等待 IPC activate；PID 和 Task / QA 状态落库完成后才执行实际命令，激活前后重查认领以拦截取消 / 停止竞争。IPC 断开或 Supervisor instance 失效时自行终止进程组。Journal 只记录归属、PID、退出码及中断标志，不记录 instructions / argv / credentials。自定义进程 Adapter 应实现同等启动屏障或自行保证持久可追踪的启动。
 - **完成意图**：先持久化 capturePending 的 Worker 结果，再捕获提交并锚定 Run Ref；哈希、Prep 归档或 QA 报告准备好后形成完整决策。Core `applyRunFinalization` 在一个事务中更新 Run、Task、Completion、Snapshot、Prep / QA 及 pin，并记录 applied_at；失败整体回滚且保留意图，watchdog / startup 可重放，不得用错误覆盖已确定的结果。
-- **Ref 与清理**：Run Ref 在事务前保护 Commit；Task Ref 在事务后从当前 Task head 同步并可在启动重试。已完成 Coding Worktree 暂保留，完整保留期 / GC 属 R11。数据库事务之外的临时工作区清理幂等重试。
+- **Ref 与清理**：Run Ref 在事务前保护 Commit；Task Ref 在事务后从当前 Task head 同步并可在启动重试。已完成 Coding Worktree 按 retention 保留并计入磁盘配额；显式 GC 保护 pin、产物、当前提交和未提交修改（见 `docs/MAINTENANCE.md`）。数据库事务之外的临时工作区清理幂等重试并记录诊断。
 - **验证范围**：真实 SIGKILL 窗口目前在 Linux / Node 测试；macOS 采用同一 Unix 进程组 / IPC 路径，但本次未实测。Windows 不承诺等同的进程组清理保证；这些恢复用例验证进程崩溃，不是断电持久性测试。
 
 ### 3.2 拉/推事件衔接机制

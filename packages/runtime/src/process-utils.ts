@@ -51,31 +51,51 @@ export function signalProcess(
   }
 }
 
+function linuxGroupMembers(groupId: number): number[] {
+  const members: number[] = [];
+  for (const name of fs.readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const stat = fs.readFileSync(`/proc/${name}/stat`, "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      if (Number(fields[2]) === groupId && fields[0] !== "Z" && fields[0] !== "X") members.push(Number(name));
+    } catch { /* The process exited during enumeration. */ }
+  }
+  return members;
+}
+
+export function isProcessGroupAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (process.platform === "win32") return isProcessAlive(pid);
+  try { process.kill(-pid, 0); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
+  return process.platform !== "linux" || linuxGroupMembers(pid).length > 0;
+}
+
 export async function terminateProcessTree(
   pid: number,
   options: { graceMs?: number; preferProcessGroup?: boolean } = {},
 ): Promise<void> {
-  if (!isProcessAlive(pid)) {
-    return;
-  }
   const graceMs = options.graceMs ?? 1500;
   const preferGroup = options.preferProcessGroup ?? true;
+  const alive = () => isProcessAlive(pid) || (preferGroup && isProcessGroupAlive(pid));
+  if (!alive()) return;
 
   signalProcess(pid, "SIGTERM", preferGroup);
 
   const deadline = Date.now() + graceMs;
   while (Date.now() < deadline) {
-    if (!isProcessAlive(pid)) {
+    if (!alive()) {
       return;
     }
     await new Promise((r) => setTimeout(r, 40));
   }
 
-  if (isProcessAlive(pid)) {
+  if (alive()) {
     signalProcess(pid, "SIGKILL", preferGroup);
     const killDeadline = Date.now() + 500;
     while (Date.now() < killDeadline) {
-      if (!isProcessAlive(pid)) {
+      if (!alive()) {
         return;
       }
       await new Promise((r) => setTimeout(r, 25));
@@ -89,12 +109,17 @@ export function isIssueQWorkerProcess(
   workspace?: string | null,
 ): boolean {
   if (!isProcessAlive(pid)) {
+    // A journaled group can outlive its leader. Require an exact run identity before signaling it.
+    if (process.platform === "linux") return linuxGroupMembers(pid).some(member => {
+      try { return fs.readFileSync(`/proc/${member}/environ`, "utf8").split("\0").includes(`ISSUEQ_RUN_ID=${runId}`); }
+      catch { return false; }
+    });
     return false;
   }
   if (process.platform === "linux") {
     try {
       const environ = fs.readFileSync(`/proc/${pid}/environ`, "utf8");
-      if (environ.includes(`ISSUEQ_RUN_ID=${runId}`)) {
+      if (environ.split("\0").includes(`ISSUEQ_RUN_ID=${runId}`)) {
         return true;
       }
       if (environ.includes("ISSUEQ_RUN_ID=")) {

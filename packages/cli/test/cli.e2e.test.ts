@@ -62,6 +62,20 @@ async function stopTestDaemon(repo: string): Promise<void> {
 }
 
 describe("@issueq/cli cross-process E2E", () => {
+  it("exposes validated offline/online configuration and GC preview/apply through the CLI", async () => {
+    const repo = await makeTempGitRepo();
+    const run = (args: string[], expectFailure = false) => runCliJson([...args, "--cwd", repo, "--json"], { expectFailure });
+    await run(["init"]);
+    expect((await run(["config", "show"])).body).toMatchObject({ ok: true, data: { restartRequired: false, effective: { maxWorktrees: 8 } } });
+    expect((await run(["gc"])).body).toMatchObject({ ok: true, data: { apply: false, candidates: [], removed: [] } });
+    expect((await run(["gc", "--apply"])).body).toMatchObject({ ok: true, data: { apply: true, removed: [] } });
+    expect((await run(["status"])).body).toMatchObject({ ok: true, data: { storage: { actualWorktrees: 0 }, diagnostics: [] } });
+    const file = path.join(repo, ".issueq", "config.json"); const config = fs.readFileSync(file, "utf8");
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(config) as Record<string, unknown>, maxWorktrees: -1 }));
+    expect((await run(["config", "validate"], true)).body).toMatchObject({ ok: false, error: { code: "INVALID_INPUT" } });
+    fs.writeFileSync(file, config);
+    expect((await run(["config", "validate"])).body).toMatchObject({ ok: true, data: { valid: true } });
+  });
   it("runs init -> task create -> async run spawn -> client exit -> run wait -> commit capture -> QA PASSED/FAILED -> event read", async () => {
     const repo = await makeTempGitRepo();
     const baseCommit = await getHeadCommit(repo);
