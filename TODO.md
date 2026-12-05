@@ -71,7 +71,7 @@
 - [x] **R8.1 / R8.2**：完整配置 Schema、字段错误与 `config validate / show`；配额热更新，其他配置启动时冻结并显示 restartRequired。9 个配置回归及全量 29 文件 / 141 用例通过，规则见 `docs/CONFIGURATION.md`。
 - [x] **R9.1 / R9.2**：调度扫描与展示 limit 解耦；批量依赖检查、拓扑 bitset fanout 和事件失效缓存；510 个阻塞任务回归通过。1k / 10k 基准见 `benchmarks/README.md`，10k Tick 约 36ms / 8 次 SQL。
 - [x] **R10.1 / R10.2**：协议入口统一仓库相对路径和根目录边界，读取时兼容旧 Read Set；requiredArtifactType 检查当前已验证 Prep 或当前任务结果的 VALID 产物，并返回 blockingReasons。路径 / 根边界 / 缺失、无效及旧版本产物回归通过。
-- [ ] **R11.1 / R11.2**：持久化派发 / 验证 / 清理诊断并在 status 展示；统计活跃预留、保留工作区和磁盘占用；提供受 pin / Artifact 保护的保留策略与 GC dry-run / apply。
+- [x] **R11.1 / R11.2**：EventStore 诊断与 status 阻塞原因；磁盘目录和活跃预留共同约束配额；GC dry-run / apply 按年龄清理终态工作区与 Ref，保护 pin / Artifact / 当前提交 / 未提交修改。4 个行为回归通过，详见 `docs/MAINTENANCE.md`。
 - [ ] **R12.1 / R12.2**：迁移升级、旧状态重开、单例启动竞争、进程组 leader 退出后的清理回归；CI 跑全量与 release dry-run，明确平台支持范围。
 - [ ] **0.4 发布准备**：更新设计、使用和发布文档；全量检查、启用的真实 Harness smoke、版本同步、发布提交与本地 `0.4` Tag。
 
@@ -95,7 +95,7 @@
   - 建议：在协议 / Core 入口统一仓库相对路径规则，持久化与比较使用同一形式；在 Phase 3 中让 requiredArtifactType 检查指定类型产物的存在、版本及有效状态，未支持前显式拒绝该条件。
   - 验收：等价路径不会无故返工，根边界能检测变更；上游 Task 已准备完成但所需 Artifact 缺失或 INVALID 时，下游仍被阻塞并报告原因。
 
-- [ ] **R11：可观测的失败与真实资源占用（静态审查）**
+- [x] **R11：可观测的失败与真实资源占用（已完成）**
   - Scheduler dispatch、validation、Snapshot 发布与部分清理路径吞掉异常，用户难以区分正常等待和持续失败。Coding / Repair 的已完成 Worktree 会保留，但记分板在完成回调开头释放配额；当前 maxWorktrees 主要限制活跃预留，不能限制实际磁盘目录数量。
   - 建议：记录带 taskId / runId / 阶段 / 错误码的结构化诊断，status 显示最近派发失败与阻塞原因；区分活跃槽位、完成后待回收工作区及磁盘占用。接入已有 cleanupExpired / Ref GC 时加入保留策略和受 pin / Artifact 引用保护的 dry-run 清单。
   - 验收：未知 Adapter、Git 失败与清理失败可从状态 / 日志定位；大量连续完成任务后资源统计准确，清理不删除仍被使用的快照和产物。

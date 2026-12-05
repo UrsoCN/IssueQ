@@ -49,6 +49,7 @@ export class ResourceScoreboard {
   private speculativeBudget: number;
   private readonly reservations = new Map<string, SlotReservation>();
   private externalWorktrees = 0;
+  private retainedWorktrees = 0;
 
   constructor(limits: ScoreboardLimits) {
     this.roleLimits = {
@@ -81,6 +82,8 @@ export class ResourceScoreboard {
     this.externalWorktrees = Math.max(0, count);
   }
 
+  setRetainedWorktreeCount(count: number): void { this.retainedWorktrees = Math.max(0, count); }
+
   getRoleLimit(role: AgentRole): number {
     return Math.max(0, this.roleLimits[role] ?? 1);
   }
@@ -98,7 +101,7 @@ export class ResourceScoreboard {
     for (const entry of this.reservations.values()) {
       if (entry.usesWorktree) tracked += 1;
     }
-    return Math.max(tracked, this.externalWorktrees);
+    return Math.max(tracked, this.externalWorktrees) + this.retainedWorktrees;
   }
 
   availableSlots(role: AgentRole): number {
@@ -254,7 +257,8 @@ export class ResourceScoreboard {
     return {
       roles,
       worktrees: {
-        active: activeWorktrees,
+        active: activeWorktrees - this.retainedWorktrees,
+        retained: this.retainedWorktrees,
         limit: this.maxWorktrees,
         available: availableWorktrees,
       },

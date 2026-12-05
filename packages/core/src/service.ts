@@ -2,6 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import {
   IssueQConfigSchema,
+  DiagnosticRecordSchema,
+  toIssueQError,
+  type DiagnosticRecord,
   type IssueQConfig,
   type ConfigStatus,
   CompletionListInputSchema,
@@ -317,6 +320,43 @@ export class IssueQService {
   }
 
   // --- Tasks ---
+
+  recordDiagnostic(context: { taskId?: string; runId?: string; stage: string }, error: unknown): void {
+    const failure = toIssueQError(error);
+    const payload = { taskId: context.taskId ?? null, runId: context.runId ?? null, stage: context.stage, code: failure.code, message: failure.message };
+    const recent = this.listDiagnostics(1)[0];
+    // Repeated scheduler failures stay visible without appending the same event each tick.
+    if (recent && Date.now() - Date.parse(recent.createdAt) < 60_000 && Object.entries(payload).every(([key, value]) => recent[key as keyof DiagnosticRecord] === value)) return;
+    this.db.transaction(() => this.events.append({ type: "RUNTIME_DIAGNOSTIC", entityType: "runtime", entityId: context.runId ?? context.taskId ?? "supervisor", payload }))();
+  }
+
+  listDiagnostics(limit = 20): DiagnosticRecord[] {
+    const rows = this.db.prepare("SELECT seq, created_at, payload_json FROM events WHERE type = 'RUNTIME_DIAGNOSTIC' ORDER BY seq DESC LIMIT ?")
+      .all(limit) as Array<{ seq: number; created_at: string; payload_json: string }>;
+    return rows.map(row => DiagnosticRecordSchema.parse({ ...JSON.parse(row.payload_json) as Record<string, unknown>, seq: row.seq, createdAt: row.created_at }));
+  }
+
+  getDependencyBlockers(options: DependencyCheckerOptions = {}): TaskDependencyCheckOutput[] {
+    const checker = this.getDependencyChecker(options).prepareBatch();
+    return this.listSchedulingTasks(["BACKLOG", "READY", "REPREPARING", "PREPARED", "WAITING_DEPENDENCY", "ACTION_READY"])
+      .map(task => checker.checkTask(task.id, task.status === "BACKLOG" || task.status === "REPREPARING" ? "prep" : "action"))
+      .filter(check => !check.satisfied).slice(0, 50);
+  }
+
+  /** Unbounded inventory for maintenance; presentation limits must not hide references. */
+  getMaintenanceInventory() {
+    const runs = (this.db.prepare("SELECT * FROM agent_runs").all() as AgentRunRow[]).map(rowToAgentRun);
+    const artifacts = this.db.prepare("SELECT content_path AS contentPath FROM artifacts WHERE status != 'DISCARDED'").all() as Array<{ contentPath: string }>;
+    const snapshots = this.db.prepare("SELECT id, git_commit AS gitCommit, gc_eligible AS gcEligible, created_at AS createdAt FROM snapshots").all() as Array<{ id: string; gitCommit: string; gcEligible: number; createdAt: string }>;
+    const protectedSnapshots = new Set((this.db.prepare(`SELECT id FROM snapshots WHERE ref_count > 0 OR gc_eligible = 0
+      UNION SELECT base_snapshot_id FROM task_preparations UNION SELECT validated_snapshot_id FROM task_preparations
+      UNION SELECT snapshot_id FROM read_sets UNION SELECT snapshot_id FROM artifacts WHERE status != 'DISCARDED'
+      UNION SELECT snapshot_id FROM snapshot_pins WHERE released_at IS NULL`).all() as Array<{ id: string | null }>).map(row => row.id));
+    const protectedCommits = new Set((this.db.prepare(`SELECT head_commit AS value FROM tasks WHERE head_commit IS NOT NULL
+      UNION SELECT output_commit FROM completion_buffer`).all() as Array<{ value: string }>).map(row => row.value));
+    const pinnedRuns = new Set((this.db.prepare("SELECT run_id FROM snapshot_pins WHERE released_at IS NULL").all() as Array<{ run_id: string }>).map(row => row.run_id));
+    return { runs, artifacts, snapshots, protectedSnapshots, protectedCommits, pinnedRuns };
+  }
 
   createTask(rawInput: TaskCreateInput): TaskRecord {
     const input = TaskCreateInputSchema.parse(rawInput);

@@ -292,6 +292,7 @@ export const IssueQConfigSchema = z.object({
   leaseMs: z.number().finite().int().min(500).default(30_000),
   heartbeatIntervalMs: z.number().finite().int().min(100).default(5_000),
   scheduler: SchedulerConfigSchema.default({}), cliAdapters: z.array(CliAdapterTemplateSchema.strict()).default([]),
+  retention: z.object({ worktreeMs: quota.default(86_400_000), refMs: quota.default(604_800_000) }).strict().default({}),
 }).strict().superRefine((config, ctx) => {
   if (config.heartbeatIntervalMs >= config.leaseMs) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["heartbeatIntervalMs"], message: "must be less than leaseMs" });
   const names = new Set(["mock", "shell"]);
@@ -350,6 +351,7 @@ export type RoleSlotSnapshot = z.infer<typeof RoleSlotSnapshotSchema>;
 
 export const WorktreeSlotSnapshotSchema = z.object({
   active: z.number().int().nonnegative(),
+  retained: z.number().int().nonnegative().optional(),
   limit: z.number().int().nonnegative(),
   available: z.number().int().nonnegative(),
 });
@@ -435,7 +437,22 @@ export const CompletionListInputSchema = z.object({
 });
 export type CompletionListInput = z.input<typeof CompletionListInputSchema>;
 
+export const DiagnosticRecordSchema = z.object({
+  seq: z.number(), createdAt: z.string(), taskId: z.string().nullable(), runId: z.string().nullable(),
+  stage: z.string(), code: ErrorCodeSchema, message: z.string(),
+});
+export type DiagnosticRecord = z.infer<typeof DiagnosticRecordSchema>;
+export const StorageStatusSchema = z.object({ actualWorktrees: quota, retainedWorktrees: quota, worktreeBytes: quota, artifactBytes: quota });
+export type StorageStatus = z.infer<typeof StorageStatusSchema>;
+export const GcInputSchema = z.object({ apply: z.boolean().default(false) }).strict();
+export const GcItemSchema = z.object({ kind: z.enum(["worktree", "ref"]), target: z.string(), reason: z.string() });
+export const GcOutputSchema = z.object({ apply: z.boolean(), candidates: z.array(GcItemSchema), protected: z.array(GcItemSchema), removed: z.array(z.string()), errors: z.array(z.object({ target: z.string(), message: z.string() })) });
+export type GcOutput = z.infer<typeof GcOutputSchema>;
+
 export const WorkflowStatusOutputSchema = z.object({
+  diagnostics: z.array(DiagnosticRecordSchema),
+  dependencyBlockers: z.array(TaskDependencyCheckOutputSchema),
+  storage: StorageStatusSchema,
   daemon: DaemonStatusOutputSchema,
   scheduler: SchedulerStateOutputSchema,
   scoreboard: ResourceScoreboardSnapshotSchema,

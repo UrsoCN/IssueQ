@@ -1,0 +1,18 @@
+# 诊断、容量与保留
+
+`issueq status --json` 返回最近 20 条持久化 `diagnostics`（taskId、runId、stage、code、message），最多 50 项 `dependencyBlockers`，以及 `storage` 中的磁盘工作区数、保留数、工作区 / 产物字节数。诊断使用 EventStore，重启后仍可查看；同一连续错误在一分钟内合并显示。
+
+Scoreboard 的 `worktrees.active` 表示活跃预留，`retained` 表示没有活跃 Run 的磁盘目录。`maxWorktrees` 限制两者之和；降低配额不会终止已有 Run。完成的 Coding / Repair 工作区仍保留，容量耗尽时需执行 GC 或增加配额。目录大小以文件逻辑字节数计算，不跟随符号链接，不等于文件系统实际分配块数。
+
+```bash
+pnpm issueq gc --json          # 展示 candidates / protected，不删除资源
+pnpm issueq gc --apply --json  # 按当前状态重新生成计划并清理
+```
+
+GC 由持有单例锁的 daemon 执行。CLI 必要时启动 daemon，因此即使 dry-run 也可能触发常规启动恢复；GC 自身只在 `--apply` 时删除资源。应用期间暂停新的准入和 RPC 写入，等待已开始的启动 / 终结流程完成。
+
+配置 `retention.worktreeMs`（默认 24 小时）、`retention.refMs`（默认 7 天）分别指定终态工作区和内部 Ref 的最低保留期；0 表示立即符合年龄条件。配置重启后生效，GC 需显式调用。
+
+只清理已知终态 Run 拥有的 `.issueq/worktrees/` 子目录，以及已知的 `refs/issueq/runs/`、`refs/issueq/inputs/`。活跃 Run、未释放 pin、当前 Task / Completion 提交、Preparation / Read Set / 非 DISCARDED Artifact 引用，以及工作区中的未提交修改均受保护。未知目录、符号链接和 Task refs 不清理。Ref 删除使用旧值比较，避免删除已经更新的引用。Git 拒绝移除已注册工作区时保留它并记录诊断。
+
+GC 保留 Snapshot、Run、事件和 Artifact 元数据，也不删除归档产物文件或日志。删除的工作区目录不可直接撤销；已捕获的任务提交由保留的 Task / Completion Ref 保护。删除的过期内部 Ref 在后续 Git 对象回收后可能无法恢复。返回的 `removed` 与 `errors` 给出实际结果，重复执行是幂等的。

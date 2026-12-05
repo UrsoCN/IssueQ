@@ -12,7 +12,7 @@ pnpm issueq config show --json
 | 字段 | 生效时机 |
 | --- | --- |
 | `concurrency`、`maxWorktrees`、`scheduler.speculativeBudget` | 下次准入 / Scheduler Tick |
-| Adapter、调度策略、Tick 间隔、租约、心跳、重试次数 | 重启 daemon |
+| Adapter、调度策略、Tick 间隔、租约、心跳、重试次数、retention | 重启 daemon |
 
 配额必须为有限非负整数，0 表示暂停新增占用；降低配额不取消已运行的 Worker。心跳间隔必须小于租约时间。CLI Adapter 名称不能重复或占用 `mock` / `shell`；`defaultAdapter` 必须已定义。
 

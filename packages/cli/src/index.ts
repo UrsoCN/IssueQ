@@ -36,7 +36,7 @@ import {
   type WorkflowInitOutput,
   type WorkflowStatusOutput,
 } from "@issueq/protocol";
-import { DaemonClient, SupervisorDaemon } from "@issueq/runtime";
+import { DaemonClient, SupervisorDaemon, getStorageStatus, refreshWorktreeAccounting } from "@issueq/runtime";
 import {
   detectWorkspaceRoot,
   ensureDaemonRunning,
@@ -137,6 +137,15 @@ export function createProgram(): Command {
   }
 
   // --- issueq status ---
+  program.command("gc").description("Preview expired managed worktrees and refs; --apply deletes eligible resources")
+    .option("--apply", "Apply the retention plan", false)
+    .action(runAction(async (options: { apply: boolean }) => {
+      const globals = getGlobalOpts();
+      const repoRoot = await detectWorkspaceRoot(globals.cwd);
+      const client = await ensureDaemonRunning(repoRoot);
+      printSuccess(await client.call("gc", { apply: options.apply }), globals);
+    }));
+
   program
     .command("status")
     .description(
@@ -169,7 +178,11 @@ export function createProgram(): Command {
               maxWorktrees: cfg.maxWorktrees,
             });
             scoreboard.syncFromActiveRuns(activeRuns, service.paths.repoRoot);
+            refreshWorktreeAccounting(service, scoreboard);
             status = {
+              diagnostics: service.listDiagnostics(),
+              dependencyBlockers: service.getDependencyBlockers({ requireQaForDependencies: cfg.scheduler.requireQaForDependencies }),
+              storage: await getStorageStatus(service),
               daemon: {
                 running: false,
                 pid: null,
@@ -210,6 +223,9 @@ export function createProgram(): Command {
             .map(([k, v]) => `${k}=${v}`)
             .join(" ");
           lines.push(`Tasks: ${countSummary || "(none)"}`);
+          lines.push(`Disk: worktrees=${s.storage.actualWorktrees} retained=${s.storage.retainedWorktrees} bytes=${s.storage.worktreeBytes} artifacts=${s.storage.artifactBytes} bytes`);
+          for (const diagnostic of s.diagnostics) lines.push(`Diagnostic ${diagnostic.createdAt} ${diagnostic.stage} ${diagnostic.taskId ?? "-"}/${diagnostic.runId ?? "-"} ${diagnostic.code}: ${diagnostic.message}`);
+          for (const blocked of s.dependencyBlockers) lines.push(`Blocked ${blocked.taskId}: ${blocked.blockingReasons.map(reason => `${reason.taskId}:${reason.reason}${reason.requiredArtifactType ? `(${reason.requiredArtifactType})` : ""}`).join(", ")}`);
 
           lines.push(`\nIssue Queue (${s.queue.length}):`);
           if (s.queue.length === 0) {

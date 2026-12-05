@@ -22,6 +22,7 @@ import {
 } from "@issueq/git";
 import {
   ArtifactListInputSchema,
+  GcInputSchema,
   ArtifactRegisterInputSchema,
   CompletionListInputSchema,
   EventReadInputSchema,
@@ -84,6 +85,7 @@ import {
 } from "./process-utils.js";
 import { SchedulerLoop } from "./scheduler-loop.js";
 import { prepareActionInput, verifyActionArtifacts } from "./action-input.js";
+import { collectGarbage, getStorageStatus, refreshWorktreeAccounting } from "./maintenance.js";
 
 export interface SupervisorSchedulerOptions {
   enabled?: boolean;
@@ -146,6 +148,7 @@ export class SupervisorDaemon {
   private watchdogTimer: NodeJS.Timeout | null = null;
   private lockAcquired = false;
   private stopping = false;
+  private maintenanceRunning = false;
 
   constructor(options: SupervisorOptions) {
     this.service = IssueQService.open(options.repoRoot);
@@ -202,6 +205,7 @@ export class SupervisorDaemon {
         config.scheduler.speculativeBudget,
       needsWorktree: this.schedulerCreateWorktree,
       validateReadyPreparations: () => this.validateReadyPreparations(),
+      refreshResources: () => refreshWorktreeAccounting(this.service, this.scoreboard),
       dispatch: (item, reservationToken, speculative) =>
         this.dispatchScheduledItem(item, reservationToken, speculative),
     });
@@ -349,6 +353,7 @@ export class SupervisorDaemon {
     this.watchdogTimer = setInterval(() => {
       if (this.stopping) return;
       void this.checkExpiredLeases().catch((error: unknown) => {
+        this.service.recordDiagnostic({ stage: "watchdog" }, error);
         fs.appendFileSync(path.join(this.service.paths.logsDir, "supervisor-errors.log"), `${toIssueQError(error).message}\n`);
       });
     }, this.leaseCheckIntervalMs);
@@ -491,8 +496,8 @@ export class SupervisorDaemon {
       try {
         await this.validateTaskInput(task.id);
         validated += 1;
-      } catch {
-        // Skip tasks without a preparation manifest or transitioned concurrently
+      } catch (error) {
+        this.service.recordDiagnostic({ stage: "validation", taskId: task.id }, error);
       }
     }
     return validated;
@@ -591,9 +596,15 @@ export class SupervisorDaemon {
     const manager = new WorktreeManager(this.service.paths.repoRoot, this.service.paths.worktreesDir);
     try {
       await manager.remove(target, { force: true });
-    } catch {
-      // Partial checkout may have left only a directory or stale Git registration.
-      try { fs.rmSync(target, { force: true, recursive: true }); await manager.prune(); } catch { /* Retry on startup. */ }
+    } catch (error) {
+      const owner = this.service.getMaintenanceInventory().runs.find(run => run.worktreePath === target);
+      this.service.recordDiagnostic({ stage: "cleanup", taskId: owner?.taskId, runId: owner?.id }, error);
+      // Only compensate an unregistered partial checkout. A failed Git removal may mean a locked worktree.
+      try {
+        if (!(await manager.list()).some(wt => path.resolve(wt.path) === target) && (!fs.existsSync(target) || !fs.lstatSync(target).isSymbolicLink())) {
+          fs.rmSync(target, { force: true, recursive: true }); await manager.prune();
+        }
+      } catch (cleanupError) { this.service.recordDiagnostic({ stage: "cleanup", taskId: owner?.taskId, runId: owner?.id }, cleanupError); }
     }
   }
 
@@ -648,7 +659,19 @@ export class SupervisorDaemon {
   }
 
   private async dispatch(method: string, params: unknown): Promise<unknown> {
+    if (this.maintenanceRunning && !["daemon.status", "workflow.status", "config.show", "config.validate", "run.status", "task.get", "task.list", "qa.get", "qa.list", "snapshot.get", "snapshot.list", "artifact.list", "scheduler.status"].includes(method)) {
+      throw new IssueQError("RESOURCE_LIMIT", "GC is applying; retry after maintenance");
+    }
     switch (method) {
+      case "gc": {
+        const { apply } = GcInputSchema.parse(params ?? {});
+        if (!apply) return collectGarbage(this.service);
+        this.maintenanceRunning = true;
+        try {
+          await Promise.allSettled([...this.launchPromises.values(), ...this.finalizations.values()]);
+          return await collectGarbage(this.service, true);
+        } finally { this.maintenanceRunning = false; refreshWorktreeAccounting(this.service, this.scoreboard); }
+      }
       case "config.validate":
         this.service.readConfig();
         return { valid: true };
@@ -753,8 +776,8 @@ export class SupervisorDaemon {
               this.service.paths.repoRoot,
               parsed.gitCommit,
             );
-          } catch {
-            // Keep caller-supplied files map if commit is synthetic
+          } catch (error) {
+            this.service.recordDiagnostic({ stage: "snapshot_capture" }, error);
           }
         }
         return this.service.createSnapshot({
@@ -779,6 +802,7 @@ export class SupervisorDaemon {
           ArtifactListInputSchema.parse(params ?? {}),
         );
       case "workflow.status": {
+        refreshWorktreeAccounting(this.service, this.scoreboard);
         const daemon: DaemonStatusOutput = {
           running: true,
           pid: process.pid,
@@ -787,6 +811,9 @@ export class SupervisorDaemon {
           activeRuns: this.activeRuns.size,
         };
         const status: WorkflowStatusOutput = {
+          diagnostics: this.service.listDiagnostics(),
+          dependencyBlockers: this.service.getDependencyBlockers({ requireQaForDependencies: this.requireQaForDependencies }),
+          storage: await getStorageStatus(this.service),
           daemon,
           scheduler: this.schedulerLoop.getState(),
           scoreboard: this.scoreboard.getSnapshot(),
@@ -878,6 +905,8 @@ export class SupervisorDaemon {
     options: { reservationToken?: string; speculative?: boolean } = {},
   ): Promise<AgentRunRecord> {
     if (this.stopping) throw new IssueQError("DAEMON_UNAVAILABLE", "Supervisor is stopping");
+    if (this.maintenanceRunning) throw new IssueQError("RESOURCE_LIMIT", "GC is applying; retry after maintenance");
+    refreshWorktreeAccounting(this.service, this.scoreboard);
     const requestHash = crypto.createHash("sha256").update(JSON.stringify(input)).digest("hex");
     if (request.idempotencyKey) {
       const existing = this.service.getRunByRequestKey(request.idempotencyKey);
@@ -914,6 +943,7 @@ export class SupervisorDaemon {
       throw error;
     }
     const promise = start(run.id).catch((error: unknown) => {
+      this.service.recordDiagnostic({ stage: "startup", taskId: run.taskId, runId: run.id }, error);
       const current = this.service.getRun(run.id);
       if (!isTerminalAgentRunStatus(current.status)) {
         const failure = toIssueQError(error);
@@ -1327,6 +1357,7 @@ export class SupervisorDaemon {
       .catch(async (err) => {
         await this.handleRunError(entry, err);
       }).catch((error: unknown) => {
+        this.service.recordDiagnostic({ stage: "finalization", taskId: entry.taskId, runId: entry.runId }, error);
         fs.appendFileSync(this.service.paths.logsDir + "/supervisor-errors.log", `${toIssueQError(error).message}\n`);
       });
   }
@@ -1406,6 +1437,7 @@ export class SupervisorDaemon {
   }
 
   private handleRunError(entry: ActiveRunEntry, error: unknown): Promise<void> {
+    this.service.recordDiagnostic({ stage: "worker", taskId: entry.taskId, runId: entry.runId }, error);
     const failure = toIssueQError(error);
     return this.finalizeRun(entry.runId, () => {
       this.service.finishInterruptedRun(entry.runId, "FAILED", failure.message, "worker_runtime_error",
@@ -1428,6 +1460,7 @@ export class SupervisorDaemon {
       this.releaseRunSnapshotBestEffort(runId);
       this.activeRuns.delete(runId);
       this.scoreboard.release(runId);
+      refreshWorktreeAccounting(this.service, this.scoreboard);
       this.schedulerLoop.notify();
     }).finally(() => { this.finalizations.delete(runId); });
     this.finalizations.set(runId, promise);
@@ -1509,6 +1542,7 @@ export class SupervisorDaemon {
         createdWorktree = true;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
+        this.service.recordDiagnostic({ stage: "qa_checkout", taskId: task.id, runId: run.id }, err);
         const failedRun = this.service.finishInterruptedRun(run.id, "FAILED", `Failed to checkout QA worktree for ${targetCommit}: ${message}`, "qa_checkout_failed");
         if (createdWorktree) await this.cleanupWorktreeBestEffort(qaWorkspace);
         const inconclusiveQa = this.service.getQARun(qaRun.id);

@@ -191,7 +191,7 @@ describe("Milestone 1 Out-of-Order Scheduler Integration", () => {
         {
           ...cfg,
           concurrency: { ...cfg.concurrency, coding: 2 },
-          maxWorktrees: 4,
+          maxWorktrees: 8, // Includes retained results; this case isolates the coding slot limit.
         },
         null,
         2,

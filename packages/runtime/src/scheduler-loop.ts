@@ -19,6 +19,7 @@ export interface SchedulerLoopOptions {
   speculativeBudget?: number;
   needsWorktree?: boolean;
   validateReadyPreparations?: () => Promise<number> | number;
+  refreshResources?: () => void;
   dispatch: (
     item: IssueQueueItem,
     reservationToken: string,
@@ -36,6 +37,7 @@ export class SchedulerLoop {
   private readonly speculativePrepEnabled?: boolean;
   private readonly speculativeBudget?: number;
   private readonly needsWorktree: boolean;
+  private readonly refreshResources?: () => void;
 
   private enabled: boolean;
   private running = false;
@@ -59,6 +61,7 @@ export class SchedulerLoop {
     this.speculativePrepEnabled = options.speculativePrepEnabled;
     this.speculativeBudget = options.speculativeBudget;
     this.needsWorktree = options.needsWorktree ?? true;
+    this.refreshResources = options.refreshResources;
   }
 
   start(): SchedulerStateOutput {
@@ -140,6 +143,7 @@ export class SchedulerLoop {
 
     try {
       const config = this.service.loadConfig();
+      this.refreshResources?.();
       this.scoreboard.updateLimits({
         concurrency: config.concurrency,
         maxWorktrees: config.maxWorktrees,
@@ -154,16 +158,16 @@ export class SchedulerLoop {
           limit: 500,
         });
         this.lastProcessedSeq = eventBatch.lastSeq;
-      } catch {
-        // Ignore transient read issues
+      } catch (error) {
+        this.service.recordDiagnostic({ stage: "scheduler_events" }, error);
       }
 
       // Trigger validation for WAITING_DEPENDENCY / PREPARED tasks whose action deps are now met
       if (this.validateReadyPreparations) {
         try {
           await this.validateReadyPreparations();
-        } catch {
-          // Best-effort validation pass; individual task errors shouldn't stall scheduler
+        } catch (error) {
+          this.service.recordDiagnostic({ stage: "validation" }, error);
         }
       }
 
@@ -218,12 +222,16 @@ export class SchedulerLoop {
               reason: item.reason,
             },
           });
-        } catch {
+        } catch (error) {
+          this.service.recordDiagnostic({ stage: "dispatch", taskId: item.taskId }, error);
           this.scoreboard.release(token);
         } finally {
           this.dispatchingTaskIds.delete(item.taskId);
         }
       }
+    } catch (error) {
+      this.service.recordDiagnostic({ stage: "scheduler_tick" }, error);
+      if (options.force) throw error;
     } finally {
       this.ticking = false;
       if (this.pendingNotify && this.running && !this.disposed) {

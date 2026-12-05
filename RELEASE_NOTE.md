@@ -4,6 +4,13 @@
 
 ---
 
+## Engineering Checkpoint (2026-12-05) — R11 诊断与保留管理
+
+- 持久化调度、验证、启动、终结与清理诊断；status 展示阻塞原因和实际磁盘占用，maxWorktrees 纳入保留目录。
+- 新增 `gc` dry-run / `--apply` 与 retention 配置，保护活跃 Run、pin、产物 / 当前提交引用及未提交修改；清理失败可定位且重复应用幂等。使用范围见 `docs/MAINTENANCE.md`。
+
+---
+
 ## Engineering Checkpoint (2026-12-05) — R10 路径与产物依赖
 
 - 协议统一快照 / Read Set / deferred / boundary 的相对路径，拒绝越界、绝对路径、NUL 与冲突哈希；`.` 表示根边界，旧路径别名在读取时兼容。
