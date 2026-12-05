@@ -48,9 +48,11 @@ export class PriorityCalculator {
     role: AgentRole;
     downstreamFanout: number;
     nowMs?: number;
+    roleTierOverride?: number;
   }): PriorityScoreBreakdown {
     const nowMs = params.nowMs ?? Date.now();
-    const roleTier = ROLE_TIER_SCORE[params.role] ?? 100;
+    const roleTier =
+      params.roleTierOverride ?? ROLE_TIER_SCORE[params.role] ?? 100;
     const basePriority = params.task.priority;
     const downstreamFanout = Math.max(0, params.downstreamFanout);
     const fanoutBonus = downstreamFanout * this.downstreamWeight;
@@ -91,11 +93,15 @@ export interface IssueQueueOptions extends DependencyCheckerOptions {
   calculator?: PriorityCalculator;
   nowMs?: number;
   excludeTaskIds?: ReadonlySet<string>;
+  speculativePrepEnabled?: boolean;
 }
 
 /**
- * Deterministic Issue Queue: scans READY / ACTION_READY tasks whose action
- * dependencies are satisfied and ranks them via PriorityCalculator.
+ * Deterministic Issue Queue:
+ * - Action-ready tasks (ACTION_READY, or READY with action deps met) -> role "coding" (tier 1000)
+ * - Invalidated tasks in REPREPARING -> role "prep" (tier 700, urgent reprepare)
+ * - When speculativePrepEnabled: BACKLOG/READY tasks with speculativeAllowed=true,
+ *   action deps unmet, and prep deps met -> role "prep" (tier 200, speculative)
  */
 export class IssueQueue {
   static build(
@@ -117,6 +123,9 @@ export class IssueQueue {
         config.scheduler.requireQaForDependencies,
     });
 
+    const speculativePrepEnabled =
+      options.speculativePrepEnabled ?? config.scheduler.speculativePrepEnabled;
+
     const activeTaskIds = new Set<string>(
       service.listActiveRuns().map((r) => r.taskId),
     );
@@ -126,17 +135,26 @@ export class IssueQueue {
       }
     }
 
-    const candidates = [
+    const actionCandidates = [
       ...service.listTasks({ status: "ACTION_READY", limit: 500 }),
       ...service.listTasks({ status: "READY", limit: 500 }),
     ];
+    const reprepareCandidates = service.listTasks({
+      status: "REPREPARING",
+      limit: 500,
+    });
+    const backlogCandidates = speculativePrepEnabled
+      ? service.listTasks({ status: "BACKLOG", limit: 500 })
+      : [];
 
     const fanoutMap = checker.getDownstreamFanoutCounts("action");
     const nowMs = options.nowMs ?? Date.now();
     const items: Array<{ item: IssueQueueItem; createdAt: string }> = [];
+    const addedTaskIds = new Set<string>();
 
-    for (const task of candidates) {
-      if (activeTaskIds.has(task.id)) continue;
+    // 1. Coding candidates (action deps met)
+    for (const task of actionCandidates) {
+      if (activeTaskIds.has(task.id) || addedTaskIds.has(task.id)) continue;
       if (!checker.areActionDependenciesMet(task.id)) continue;
 
       const downstreamFanout = fanoutMap.get(task.id) ?? 0;
@@ -147,6 +165,7 @@ export class IssueQueue {
         nowMs,
       });
 
+      addedTaskIds.add(task.id);
       items.push({
         createdAt: task.createdAt,
         item: {
@@ -161,6 +180,73 @@ export class IssueQueue {
           reason: breakdown.reason,
         },
       });
+    }
+
+    // 2. Urgent reprepare candidates (invalidated after validation, need fresh prep)
+    for (const task of reprepareCandidates) {
+      if (activeTaskIds.has(task.id) || addedTaskIds.has(task.id)) continue;
+      if (!checker.checkTask(task.id, "prep").satisfied) continue;
+
+      const downstreamFanout = fanoutMap.get(task.id) ?? 0;
+      const breakdown = calculator.scoreTask({
+        task,
+        role: "prep",
+        downstreamFanout,
+        nowMs,
+        roleTierOverride: 700,
+      });
+
+      addedTaskIds.add(task.id);
+      items.push({
+        createdAt: task.createdAt,
+        item: {
+          taskId: task.id,
+          title: task.title,
+          status: task.status,
+          role: "prep",
+          basePriority: breakdown.basePriority,
+          downstreamFanout: breakdown.downstreamFanout,
+          waitSeconds: breakdown.waitSeconds,
+          score: breakdown.score,
+          reason: `reprepare ${breakdown.reason}`,
+        },
+      });
+    }
+
+    // 3. Speculative preparation candidates (action deps unmet, prep deps met)
+    if (speculativePrepEnabled) {
+      const specCandidates = [...actionCandidates, ...backlogCandidates];
+      for (const task of specCandidates) {
+        if (activeTaskIds.has(task.id) || addedTaskIds.has(task.id)) continue;
+        if (!task.speculativeAllowed) continue;
+        if (task.status !== "READY" && task.status !== "BACKLOG") continue;
+        if (checker.areActionDependenciesMet(task.id)) continue;
+        if (!checker.checkTask(task.id, "prep").satisfied) continue;
+
+        const downstreamFanout = fanoutMap.get(task.id) ?? 0;
+        const breakdown = calculator.scoreTask({
+          task,
+          role: "prep",
+          downstreamFanout,
+          nowMs,
+        });
+
+        addedTaskIds.add(task.id);
+        items.push({
+          createdAt: task.createdAt,
+          item: {
+            taskId: task.id,
+            title: task.title,
+            status: task.status,
+            role: "prep",
+            basePriority: breakdown.basePriority,
+            downstreamFanout: breakdown.downstreamFanout,
+            waitSeconds: breakdown.waitSeconds,
+            score: breakdown.score,
+            reason: `speculative ${breakdown.reason}`,
+          },
+        });
+      }
     }
 
     items.sort((a, b) => {

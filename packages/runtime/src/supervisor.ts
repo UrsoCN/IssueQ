@@ -23,6 +23,7 @@ import {
   EventReadInputSchema,
   IssueQError,
   JsonRpcRequestSchema,
+  PreparedManifestSchema,
   QAReportSchema,
   QaGetInputSchema,
   QaListInputSchema,
@@ -40,7 +41,9 @@ import {
   TaskDepRemoveInputSchema,
   TaskGetInputSchema,
   TaskListInputSchema,
+  TaskPrepareInputSchema,
   TaskUpdateInputSchema,
+  TaskValidateInputSchema,
   toIssueQError,
   type AgentRole,
   type AgentRunRecord,
@@ -48,10 +51,12 @@ import {
   type DaemonStatusOutput,
   type IssueQueueItem,
   type JsonRpcResponse,
+  type PreparedManifest,
   type QaSubmitOutput,
   type QAReport,
   type QAVerdict,
   type SchedulerTickOutput,
+  type SnapshotRecord,
   type TaskRecord,
   type WorkflowStatusOutput,
 } from "@issueq/protocol";
@@ -77,6 +82,8 @@ export interface SupervisorSchedulerOptions {
   tickIntervalMs?: number;
   defaultAdapter?: string;
   requireQaForDependencies?: boolean;
+  speculativePrepEnabled?: boolean;
+  speculativeBudget?: number;
   createWorktree?: boolean;
   timeoutMs?: number;
 }
@@ -98,6 +105,8 @@ interface ActiveRunEntry {
   handle: AgentRunHandle;
   workspace: string;
   createdWorktree: boolean;
+  baseSnapshotId?: string;
+  prepManifestPath?: string;
   qaRunId?: string;
   qaReportPath?: string;
   startedAtMs: number;
@@ -161,6 +170,8 @@ export class SupervisorDaemon {
     this.scoreboard = new ResourceScoreboard({
       concurrency: config.concurrency,
       maxWorktrees: config.maxWorktrees,
+      speculativeBudget:
+        options.scheduler?.speculativeBudget ?? config.scheduler.speculativeBudget,
     });
 
     this.schedulerLoop = new SchedulerLoop({
@@ -170,9 +181,16 @@ export class SupervisorDaemon {
       tickIntervalMs:
         options.scheduler?.tickIntervalMs ?? config.scheduler.tickIntervalMs,
       requireQaForDependencies: this.requireQaForDependencies,
+      speculativePrepEnabled:
+        options.scheduler?.speculativePrepEnabled ??
+        config.scheduler.speculativePrepEnabled,
+      speculativeBudget:
+        options.scheduler?.speculativeBudget ??
+        config.scheduler.speculativeBudget,
       needsWorktree: this.schedulerCreateWorktree,
-      dispatch: (item, reservationToken) =>
-        this.dispatchScheduledItem(item, reservationToken),
+      validateReadyPreparations: () => this.validateReadyPreparations(),
+      dispatch: (item, reservationToken, speculative) =>
+        this.dispatchScheduledItem(item, reservationToken, speculative),
     });
   }
 
@@ -194,6 +212,7 @@ export class SupervisorDaemon {
 
     try {
       await this.recoverOrphanRuns();
+      await this.ensureInitialSnapshot();
 
       // Safe to remove stale socket ONLY after acquiring the singleton lock
       if (fs.existsSync(this.socketPath)) {
@@ -354,11 +373,93 @@ export class SupervisorDaemon {
         });
       }
 
-      if (entry?.role === "qa" && entry.createdWorktree) {
+      if (entry?.baseSnapshotId) {
+        this.releaseSnapshotBestEffort(entry.baseSnapshotId);
+      }
+      if ((entry?.role === "qa" || entry?.role === "prep") && entry.createdWorktree) {
         await this.cleanupWorktreeBestEffort(entry.workspace);
       }
       this.schedulerLoop.notify();
     }
+  }
+
+  private async ensureInitialSnapshot(): Promise<SnapshotRecord | null> {
+    const existing = this.service.getLatestSnapshot();
+    if (existing) return existing;
+    const repoRoot = this.service.paths.repoRoot;
+    if (!(await isGitRepo(repoRoot))) return null;
+    const head = await getHeadCommit(repoRoot);
+    if (!head) return null;
+    const files = await captureGitFileHashes(repoRoot, head).catch(() => ({}));
+    return this.service.createSnapshot({
+      gitCommit: head,
+      files,
+      metadata: { source: "daemon_startup" },
+    });
+  }
+
+  private async publishSnapshotForCommit(
+    cwd: string,
+    commitSha: string,
+    metadata?: Record<string, unknown>,
+  ): Promise<SnapshotRecord | null> {
+    try {
+      const files = await captureGitFileHashes(cwd, commitSha);
+      return this.service.createSnapshot({
+        gitCommit: commitSha,
+        files,
+        metadata,
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  private releaseSnapshotBestEffort(snapshotId?: string): void {
+    if (!snapshotId) return;
+    try {
+      this.service.releaseSnapshot(snapshotId);
+    } catch {
+      // Ignore if snapshot no longer exists or already released
+    }
+  }
+
+  private readStructuredPrepManifest(manifestPath?: string): PreparedManifest {
+    if (manifestPath && fs.existsSync(manifestPath)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as unknown;
+        return PreparedManifestSchema.parse(raw);
+      } catch {
+        // Fall through to empty manifest
+      }
+    }
+    return PreparedManifestSchema.parse({});
+  }
+
+  private validateReadyPreparations(): number {
+    const activeTaskIds = new Set<string>(
+      this.service.listActiveRuns().map((r) => r.taskId),
+    );
+    const waiting = [
+      ...this.service.listTasks({ status: "WAITING_DEPENDENCY", limit: 500 }),
+      ...this.service.listTasks({ status: "PREPARED", limit: 500 }),
+    ];
+
+    let validated = 0;
+    for (const task of waiting) {
+      if (activeTaskIds.has(task.id)) continue;
+      const depCheck = this.service.checkTaskDependencies(task.id, "action", {
+        requireQaForDependencies: this.requireQaForDependencies,
+      });
+      if (!depCheck.satisfied) continue;
+      try {
+        this.service.validateTaskPreparation(task.id);
+        validated += 1;
+      } catch {
+        // Skip tasks without a preparation manifest or transitioned concurrently
+      }
+    }
+    return validated;
   }
 
   private async recoverOrphanRuns(): Promise<void> {
@@ -371,6 +472,10 @@ export class SupervisorDaemon {
       this.service.transitionRun(run.id, "FAILED", {
         summary: "Marked FAILED during supervisor startup recovery (supervisor_crash_recovery)",
       });
+
+      if (run.baseSnapshotId) {
+        this.releaseSnapshotBestEffort(run.baseSnapshotId);
+      }
 
       this.handleTaskAfterFailedRun(
         run.taskId,
@@ -427,6 +532,15 @@ export class SupervisorDaemon {
             extraPayload: { runId },
           });
         }
+      } else if (
+        role === "prep" &&
+        (task.status === "PREPARING" || task.status === "REPREPARING")
+      ) {
+        this.service.transitionTask(task.id, "BLOCKED", {
+          incrementRetry: true,
+          reason,
+          extraPayload: { runId },
+        });
       }
     } catch {
       // Ignore if task was deleted or already transitioned manually
@@ -551,6 +665,17 @@ export class SupervisorDaemon {
           { requireQaForDependencies: this.requireQaForDependencies },
         );
       }
+      case "task.prepare":
+        return this.prepareTask(TaskPrepareInputSchema.parse(params));
+      case "task.validate": {
+        const parsed = TaskValidateInputSchema.parse(params);
+        const result = this.service.validateTaskPreparation(
+          parsed.taskId,
+          parsed.targetSnapshotId,
+        );
+        this.schedulerLoop.notify();
+        return result;
+      }
       case "scheduler.start":
         return this.schedulerLoop.start();
       case "scheduler.pause":
@@ -667,10 +792,24 @@ export class SupervisorDaemon {
   private async dispatchScheduledItem(
     item: IssueQueueItem,
     reservationToken: string,
+    speculative: boolean,
   ): Promise<AgentRunRecord> {
     const task = this.service.getTask(item.taskId);
     const config = this.service.loadConfig();
     const adapterName = this.schedulerDefaultAdapter || config.defaultAdapter;
+
+    if (item.role === "prep") {
+      return this.prepareTask(
+        TaskPrepareInputSchema.parse({
+          taskId: item.taskId,
+          adapter: adapterName,
+          instructions: this.buildScheduledInstructions(task),
+          timeoutMs: this.schedulerTimeoutMs,
+          createWorktree: this.schedulerCreateWorktree,
+        }),
+        { reservationToken, speculative },
+      );
+    }
 
     return this.spawnRun(
       RunSpawnInputSchema.parse({
@@ -683,6 +822,188 @@ export class SupervisorDaemon {
       }),
       { reservationToken },
     );
+  }
+
+  private async prepareTask(
+    input: ReturnType<typeof TaskPrepareInputSchema.parse>,
+    options: { reservationToken?: string; speculative?: boolean } = {},
+  ): Promise<AgentRunRecord> {
+    const adapter = this.adapters.get(input.adapter);
+    const task = this.service.getTask(input.taskId);
+
+    if (
+      task.status !== "BACKLOG" &&
+      task.status !== "READY" &&
+      task.status !== "REPREPARING"
+    ) {
+      throw new IssueQError(
+        "INVALID_STATE_TRANSITION",
+        `Cannot prepare task ${task.id} in state ${task.status} (expected BACKLOG, READY, or REPREPARING)`,
+        { taskId: task.id, status: task.status },
+      );
+    }
+
+    const prepDepCheck = this.service.checkTaskDependencies(task.id, "prep");
+    if (!prepDepCheck.satisfied) {
+      throw new IssueQError(
+        "DEPENDENCY_UNSATISFIED",
+        `Cannot prepare task ${task.id}: waiting on prep dependencies ${prepDepCheck.blockingTaskIds.join(", ")}`,
+        {
+          taskId: task.id,
+          blockingTaskIds: prepDepCheck.blockingTaskIds,
+        },
+      );
+    }
+
+    const repoRoot = this.service.paths.repoRoot;
+    const gitRepo = await isGitRepo(repoRoot);
+
+    let baseSnapshot: SnapshotRecord;
+    if (input.snapshotId) {
+      baseSnapshot = this.service.getSnapshot(input.snapshotId);
+    } else {
+      const latest =
+        this.service.getLatestSnapshot() ?? (await this.ensureInitialSnapshot());
+      if (latest) {
+        baseSnapshot = latest;
+      } else {
+        const head = (gitRepo ? await getHeadCommit(repoRoot) : null) ?? "HEAD";
+        baseSnapshot = this.service.createSnapshot({
+          gitCommit: head,
+          files: {},
+          metadata: { source: "prepare_fallback" },
+        });
+      }
+    }
+
+    // RCU reader pin: protects baseSnapshot while prep worker reads it
+    this.service.acquireSnapshot(baseSnapshot.id);
+    let snapshotPinned = true;
+
+    const run = this.service.createRunRecord({
+      taskId: input.taskId,
+      role: "prep",
+      adapter: adapter.name,
+      baseCommit: baseSnapshot.gitCommit,
+      baseSnapshotId: baseSnapshot.id,
+    });
+
+    const logPath = path.join(this.service.paths.logsDir, `${run.id}.log`);
+    const prepManifestPath = path.join(
+      this.service.paths.artifactsDir,
+      `${run.id}.prep.json`,
+    );
+    let workspace = repoRoot;
+    let createdWorktree = false;
+
+    try {
+      if (input.createWorktree && gitRepo && baseSnapshot.gitCommit) {
+        try {
+          const wtManager = new WorktreeManager(
+            repoRoot,
+            this.service.paths.worktreesDir,
+          );
+          const wt = await wtManager.create({
+            name: `prep-${input.taskId}-${run.id}`,
+            baseRef: baseSnapshot.gitCommit,
+          });
+          workspace = wt.path;
+          createdWorktree = true;
+        } catch {
+          // If baseSnapshot.gitCommit is synthetic (non-existent in Git), fall back to repoRoot
+          workspace = repoRoot;
+          createdWorktree = false;
+        }
+      }
+
+      this.service.transitionRun(run.id, "STARTING", {
+        worktreePath: workspace,
+        logPath,
+      });
+
+      const env = this.buildWorkerEnv({
+        runId: run.id,
+        taskId: input.taskId,
+        role: "prep",
+        workspace,
+        baseCommit: baseSnapshot.gitCommit,
+        extra: {
+          ISSUEQ_BASE_SNAPSHOT_ID: baseSnapshot.id,
+          ISSUEQ_PREP_MANIFEST_PATH: prepManifestPath,
+        },
+      });
+
+      const handle = await adapter.start({
+        runId: run.id,
+        taskId: input.taskId,
+        role: "prep",
+        workspace,
+        baseCommit: baseSnapshot.gitCommit,
+        snapshotId: baseSnapshot.id,
+        instructions: input.instructions,
+        timeoutMs: input.timeoutMs,
+        logPath,
+        env,
+      });
+
+      const leaseExpiresAt = new Date(Date.now() + this.leaseMs).toISOString();
+      const runningRecord = this.service.transitionRun(run.id, "RUNNING", {
+        pid: handle.pid ?? null,
+        leaseExpiresAt,
+      });
+
+      if (task.status === "BACKLOG" || task.status === "READY") {
+        this.service.transitionTask(task.id, "PREPARING", {
+          reason: options.speculative
+            ? "speculative_prep_scheduled"
+            : "prep_scheduled",
+          extraPayload: { runId: run.id, baseSnapshotId: baseSnapshot.id },
+        });
+      }
+
+      const entry: ActiveRunEntry = {
+        runId: run.id,
+        taskId: input.taskId,
+        role: "prep",
+        handle,
+        workspace,
+        createdWorktree,
+        baseSnapshotId: baseSnapshot.id,
+        prepManifestPath,
+        startedAtMs: Date.now(),
+        timeoutMs: input.timeoutMs,
+      };
+      this.activeRuns.set(run.id, entry);
+      if (options.reservationToken) {
+        this.scoreboard.rekey(options.reservationToken, run.id, createdWorktree);
+      } else {
+        this.scoreboard.acquire(run.id, "prep", createdWorktree, {
+          enforceLimits: false,
+          speculative: options.speculative ?? false,
+        });
+      }
+
+      snapshotPinned = false; // ownership transferred to entry completion/cleanup lifecycle
+      this.attachCompletionHandler(entry);
+      return runningRecord;
+    } catch (err) {
+      if (options.reservationToken) {
+        this.scoreboard.release(options.reservationToken);
+      }
+      if (snapshotPinned) {
+        this.releaseSnapshotBestEffort(baseSnapshot.id);
+      }
+      const currentRun = this.service.getRun(run.id);
+      if (!isTerminalAgentRunStatus(currentRun.status)) {
+        this.service.transitionRun(run.id, "FAILED", {
+          summary: err instanceof Error ? err.message : String(err),
+        });
+      }
+      if (createdWorktree) {
+        await this.cleanupWorktreeBestEffort(workspace);
+      }
+      throw err;
+    }
   }
 
   private async spawnRun(
@@ -958,6 +1279,12 @@ export class SupervisorDaemon {
         const task = this.service.getTask(entry.taskId);
         if (task.status === "EXECUTING") {
           if (finalStatus === "COMPLETED" && outputCommit) {
+            // Publish new RCU Snapshot BEFORE transitioning task so downstream validation sees it immediately
+            await this.publishSnapshotForCommit(entry.workspace, outputCommit, {
+              source: "coding_run",
+              taskId: task.id,
+              runId: entry.runId,
+            });
             this.service.recordCompletion({
               taskId: task.id,
               runId: entry.runId,
@@ -990,6 +1317,11 @@ export class SupervisorDaemon {
         if (task.status === "REPAIRING") {
           if (finalStatus === "COMPLETED" && outputCommit) {
             this.service.markTaskQARunsStale(task.id);
+            await this.publishSnapshotForCommit(entry.workspace, outputCommit, {
+              source: "repair_run",
+              taskId: task.id,
+              runId: entry.runId,
+            });
             this.service.recordCompletion({
               taskId: task.id,
               runId: entry.runId,
@@ -1012,6 +1344,55 @@ export class SupervisorDaemon {
             this.handleTaskAfterFailedRun(
               task.id,
               "repair",
+              entry.runId,
+              failureReason,
+            );
+          }
+        }
+      } else if (entry.role === "prep") {
+        const task = this.service.getTask(entry.taskId);
+        if (task.status === "PREPARING" || task.status === "REPREPARING") {
+          if (finalStatus === "COMPLETED" && entry.baseSnapshotId) {
+            const manifest = this.readStructuredPrepManifest(
+              entry.prepManifestPath,
+            );
+            this.service.recordPreparedManifest(
+              task.id,
+              entry.baseSnapshotId,
+              manifest,
+            );
+            this.service.transitionTask(task.id, "PREPARED", {
+              reason:
+                task.status === "REPREPARING"
+                  ? "reprepare_completed"
+                  : "prep_completed",
+              extraPayload: {
+                runId: entry.runId,
+                baseSnapshotId: entry.baseSnapshotId,
+              },
+            });
+
+            const actionDepCheck = this.service.checkTaskDependencies(
+              task.id,
+              "action",
+              { requireQaForDependencies: this.requireQaForDependencies },
+            );
+            if (!actionDepCheck.satisfied) {
+              this.service.transitionTask(task.id, "WAITING_DEPENDENCY", {
+                reason: "action_deps_unmet",
+                extraPayload: {
+                  blockingTaskIds: actionDepCheck.blockingTaskIds,
+                },
+              });
+            } else {
+              this.service.validateTaskPreparation(task.id);
+            }
+          } else {
+            const failureReason =
+              finalStatus === "TIMEOUT" ? "prep_run_timeout" : "prep_run_failed";
+            this.handleTaskAfterFailedRun(
+              task.id,
+              "prep",
               entry.runId,
               failureReason,
             );
@@ -1073,7 +1454,10 @@ export class SupervisorDaemon {
         }
       }
     } finally {
-      if (entry.role === "qa" && entry.createdWorktree) {
+      if (entry.baseSnapshotId) {
+        this.releaseSnapshotBestEffort(entry.baseSnapshotId);
+      }
+      if ((entry.role === "qa" || entry.role === "prep") && entry.createdWorktree) {
         await this.cleanupWorktreeBestEffort(entry.workspace);
       }
       this.schedulerLoop.notify();
@@ -1087,7 +1471,10 @@ export class SupervisorDaemon {
     this.activeRuns.delete(entry.runId);
     this.scoreboard.release(entry.runId);
     if (this.stopping) {
-      if (entry.role === "qa" && entry.createdWorktree) {
+      if (entry.baseSnapshotId) {
+        this.releaseSnapshotBestEffort(entry.baseSnapshotId);
+      }
+      if ((entry.role === "qa" || entry.role === "prep") && entry.createdWorktree) {
         await this.cleanupWorktreeBestEffort(entry.workspace);
       }
       return;
@@ -1118,7 +1505,10 @@ export class SupervisorDaemon {
         );
       }
     } finally {
-      if (entry.role === "qa" && entry.createdWorktree) {
+      if (entry.baseSnapshotId) {
+        this.releaseSnapshotBestEffort(entry.baseSnapshotId);
+      }
+      if ((entry.role === "qa" || entry.role === "prep") && entry.createdWorktree) {
         await this.cleanupWorktreeBestEffort(entry.workspace);
       }
       this.schedulerLoop.notify();
@@ -1183,6 +1573,13 @@ export class SupervisorDaemon {
           summary: "QA run cancelled by user request",
         });
       }
+      if (entry?.createdWorktree) {
+        await this.cleanupWorktreeBestEffort(entry.workspace);
+      }
+    } else if (current.role === "prep") {
+      this.releaseSnapshotBestEffort(
+        entry?.baseSnapshotId ?? current.baseSnapshotId ?? undefined,
+      );
       if (entry?.createdWorktree) {
         await this.cleanupWorktreeBestEffort(entry.workspace);
       }

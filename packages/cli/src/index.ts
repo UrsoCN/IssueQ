@@ -32,6 +32,7 @@ import {
   type TaskDependencyCheckOutput,
   type TaskDependencyRecord,
   type TaskRecord,
+  type TaskValidationOutput,
   type WorkflowInitOutput,
   type WorkflowStatusOutput,
 } from "@issueq/protocol";
@@ -468,6 +469,94 @@ export function createProgram(): Command {
             }
           }
           printSuccess(updated, globals, (t) => `${t.id} [${t.status}] ${t.title}`);
+        },
+      ),
+    );
+
+  task
+    .command("prepare")
+    .argument("<taskId>", "Task ID to prepare")
+    .description("Spawn a read-only Preparation worker against an immutable Snapshot")
+    .option("-a, --adapter <name>", "Adapter name", "mock")
+    .option("-i, --instructions <text>", "Preparation instructions", "")
+    .option("--snapshot <snapshotId>", "Pin specific base snapshot ID")
+    .option("--timeout <ms>", "Run timeout in milliseconds", (v) => Number(v))
+    .option("--no-worktree", "Run directly in repo root instead of isolated worktree")
+    .action(
+      runAction(
+        async (
+          taskId: string,
+          cmdOpts: {
+            adapter: string;
+            instructions: string;
+            snapshot?: string;
+            timeout?: number;
+            worktree: boolean;
+          },
+        ) => {
+          const globals = getGlobalOpts();
+          const repoRoot = await detectWorkspaceRoot(globals.cwd);
+          const client = await ensureDaemonRunning(repoRoot);
+          const run = await client.call<AgentRunRecord>("task.prepare", {
+            taskId,
+            adapter: cmdOpts.adapter,
+            instructions: cmdOpts.instructions,
+            ...(cmdOpts.snapshot ? { snapshotId: cmdOpts.snapshot } : {}),
+            ...(cmdOpts.timeout !== undefined
+              ? { timeoutMs: cmdOpts.timeout }
+              : {}),
+            createWorktree: cmdOpts.worktree,
+          });
+          printSuccess(
+            run,
+            globals,
+            (r) =>
+              `${r.id} [${r.status}] prep task=${r.taskId} snapshot=${r.baseSnapshotId ?? "none"}`,
+          );
+        },
+      ),
+    );
+
+  task
+    .command("validate")
+    .argument("<taskId>", "Task ID to validate")
+    .description(
+      "Validate a prepared task's Read Set and boundaries against the latest Snapshot",
+    )
+    .option("--snapshot <snapshotId>", "Target snapshot ID (defaults to latest)")
+    .action(
+      runAction(
+        async (taskId: string, cmdOpts: { snapshot?: string }) => {
+          const globals = getGlobalOpts();
+          const repoRoot = await detectWorkspaceRoot(globals.cwd);
+          const payload = {
+            taskId,
+            ...(cmdOpts.snapshot ? { targetSnapshotId: cmdOpts.snapshot } : {}),
+          };
+          const client = await getRunningDaemonClient(repoRoot);
+          let result: TaskValidationOutput;
+          if (client) {
+            result = await client.call<TaskValidationOutput>(
+              "task.validate",
+              payload,
+            );
+          } else {
+            const service = IssueQService.open(repoRoot);
+            try {
+              result = service.validateTaskPreparation(
+                taskId,
+                cmdOpts.snapshot,
+              );
+            } finally {
+              service.close();
+            }
+          }
+          printSuccess(
+            result,
+            globals,
+            (v) =>
+              `${v.taskId}: ${v.valid ? "VALID" : "INVALID"} (${v.previousStatus} -> ${v.nextStatus}, base=${v.baseSnapshotId}, target=${v.targetSnapshotId})`,
+          );
         },
       ),
     );

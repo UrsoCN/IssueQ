@@ -7,6 +7,7 @@ import {
   QAVerdictSchema,
   type AgentRole,
   type CliAdapterTemplateInput,
+  type PreparedManifestInput,
   type QAVerdict,
 } from "@issueq/protocol";
 import { signalProcess } from "./process-utils.js";
@@ -75,6 +76,9 @@ export interface MockAdapterOptions {
   shouldFail?: boolean;
   simulateTimeout?: boolean;
   qaVerdict?: QAVerdict;
+  prepManifestForTask?: (
+    req: AgentRequest,
+  ) => PreparedManifestInput | Promise<PreparedManifestInput>;
   onStart?: (req: AgentRequest) => Promise<void> | void;
 }
 
@@ -94,6 +98,9 @@ export class MockAdapter implements AgentAdapter {
   private readonly shouldFail: boolean;
   private readonly simulateTimeout: boolean;
   private readonly qaVerdict?: QAVerdict;
+  private readonly prepManifestForTask?: (
+    req: AgentRequest,
+  ) => PreparedManifestInput | Promise<PreparedManifestInput>;
   private readonly onStart?: (req: AgentRequest) => Promise<void> | void;
 
   constructor(options: MockAdapterOptions = {}) {
@@ -102,6 +109,7 @@ export class MockAdapter implements AgentAdapter {
     this.shouldFail = options.shouldFail ?? false;
     this.simulateTimeout = options.simulateTimeout ?? false;
     this.qaVerdict = options.qaVerdict;
+    this.prepManifestForTask = options.prepManifestForTask;
     this.onStart = options.onStart;
   }
 
@@ -173,6 +181,21 @@ export class MockAdapter implements AgentAdapter {
                 null,
                 2,
               ) + "\n",
+              "utf8",
+            );
+          }
+
+          if (
+            req.role === "prep" &&
+            this.prepManifestForTask &&
+            req.env?.["ISSUEQ_PREP_MANIFEST_PATH"]
+          ) {
+            const manifest = await this.prepManifestForTask(req);
+            const manifestPath = req.env["ISSUEQ_PREP_MANIFEST_PATH"];
+            fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
+            fs.writeFileSync(
+              manifestPath,
+              JSON.stringify(manifest, null, 2) + "\n",
               "utf8",
             );
           }

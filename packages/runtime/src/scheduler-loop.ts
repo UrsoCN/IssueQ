@@ -15,10 +15,14 @@ export interface SchedulerLoopOptions {
   enabled: boolean;
   tickIntervalMs: number;
   requireQaForDependencies?: boolean;
+  speculativePrepEnabled?: boolean;
+  speculativeBudget?: number;
   needsWorktree?: boolean;
+  validateReadyPreparations?: () => Promise<number> | number;
   dispatch: (
     item: IssueQueueItem,
     reservationToken: string,
+    speculative: boolean,
   ) => Promise<AgentRunRecord>;
 }
 
@@ -26,8 +30,11 @@ export class SchedulerLoop {
   private readonly service: IssueQService;
   private readonly scoreboard: ResourceScoreboard;
   private readonly dispatch: SchedulerLoopOptions["dispatch"];
+  private readonly validateReadyPreparations?: SchedulerLoopOptions["validateReadyPreparations"];
   private readonly dispatchingTaskIds = new Set<string>();
   private readonly requireQaForDependencies?: boolean;
+  private readonly speculativePrepEnabled?: boolean;
+  private readonly speculativeBudget?: number;
   private readonly needsWorktree: boolean;
 
   private enabled: boolean;
@@ -45,9 +52,12 @@ export class SchedulerLoop {
     this.service = options.service;
     this.scoreboard = options.scoreboard;
     this.dispatch = options.dispatch;
+    this.validateReadyPreparations = options.validateReadyPreparations;
     this.enabled = options.enabled;
     this.tickIntervalMs = Math.max(50, options.tickIntervalMs);
     this.requireQaForDependencies = options.requireQaForDependencies;
+    this.speculativePrepEnabled = options.speculativePrepEnabled;
+    this.speculativeBudget = options.speculativeBudget;
     this.needsWorktree = options.needsWorktree ?? true;
   }
 
@@ -112,6 +122,7 @@ export class SchedulerLoop {
   getQueueSnapshot(): IssueQueueItem[] {
     return IssueQueue.build(this.service, {
       requireQaForDependencies: this.requireQaForDependencies,
+      speculativePrepEnabled: this.speculativePrepEnabled,
       excludeTaskIds: this.dispatchingTaskIds,
     });
   }
@@ -132,6 +143,8 @@ export class SchedulerLoop {
       this.scoreboard.updateLimits({
         concurrency: config.concurrency,
         maxWorktrees: config.maxWorktrees,
+        speculativeBudget:
+          this.speculativeBudget ?? config.scheduler.speculativeBudget,
       });
 
       // Consume incremental event cursor so even external SQLite writes advance state cleanly
@@ -145,6 +158,15 @@ export class SchedulerLoop {
         // Ignore transient read issues
       }
 
+      // Trigger validation for WAITING_DEPENDENCY / PREPARED tasks whose action deps are now met
+      if (this.validateReadyPreparations) {
+        try {
+          await this.validateReadyPreparations();
+        } catch {
+          // Best-effort validation pass; individual task errors shouldn't stall scheduler
+        }
+      }
+
       const queue = this.getQueueSnapshot();
       this.lastTickAt = new Date().toISOString();
 
@@ -152,9 +174,12 @@ export class SchedulerLoop {
         if (this.disposed) break;
         if (!options.force && !this.running) break;
 
+        const isSpeculative =
+          item.role === "prep" && item.status !== "REPREPARING";
         const eligibility = this.scoreboard.canSchedule(
           item.role,
           this.needsWorktree,
+          { speculative: isSpeculative },
         );
         if (!eligibility.allowed) {
           if (eligibility.reason?.startsWith("worktree_limit_reached")) {
@@ -168,7 +193,7 @@ export class SchedulerLoop {
           token,
           item.role,
           this.needsWorktree,
-          { enforceLimits: true },
+          { enforceLimits: true, speculative: isSpeculative },
         );
         if (!reserved) {
           continue;
@@ -176,7 +201,7 @@ export class SchedulerLoop {
 
         this.dispatchingTaskIds.add(item.taskId);
         try {
-          const run = await this.dispatch(item, token);
+          const run = await this.dispatch(item, token, isSpeculative);
           this.dispatchedCount += 1;
           dispatched.push(run);
 

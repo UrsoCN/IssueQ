@@ -19,12 +19,14 @@ export type RoleConcurrencyLimits = Record<AgentRole, number>;
 export interface ScoreboardLimits {
   concurrency: Partial<RoleConcurrencyLimits>;
   maxWorktrees: number;
+  speculativeBudget?: number;
 }
 
 export interface SlotReservation {
   key: string;
   role: AgentRole;
   usesWorktree: boolean;
+  speculative?: boolean;
 }
 
 export interface ScheduleEligibility {
@@ -44,6 +46,7 @@ const DEFAULT_ROLE_LIMITS: RoleConcurrencyLimits = {
 export class ResourceScoreboard {
   private roleLimits: RoleConcurrencyLimits;
   private maxWorktrees: number;
+  private speculativeBudget: number;
   private readonly reservations = new Map<string, SlotReservation>();
   private externalWorktrees = 0;
 
@@ -53,6 +56,10 @@ export class ResourceScoreboard {
       ...limits.concurrency,
     };
     this.maxWorktrees = Math.max(0, limits.maxWorktrees);
+    this.speculativeBudget =
+      typeof limits.speculativeBudget === "number"
+        ? Math.max(0, limits.speculativeBudget)
+        : this.roleLimits.prep;
   }
 
   updateLimits(limits: Partial<ScoreboardLimits>): void {
@@ -64,6 +71,9 @@ export class ResourceScoreboard {
     }
     if (typeof limits.maxWorktrees === "number") {
       this.maxWorktrees = Math.max(0, limits.maxWorktrees);
+    }
+    if (typeof limits.speculativeBudget === "number") {
+      this.speculativeBudget = Math.max(0, limits.speculativeBudget);
     }
   }
 
@@ -99,7 +109,19 @@ export class ResourceScoreboard {
     return Math.max(0, this.maxWorktrees - this.getActiveWorktreeCount());
   }
 
-  canSchedule(role: AgentRole, needsWorktree = true): ScheduleEligibility {
+  getActiveSpeculativeCount(): number {
+    let count = 0;
+    for (const entry of this.reservations.values()) {
+      if (entry.speculative) count += 1;
+    }
+    return count;
+  }
+
+  canSchedule(
+    role: AgentRole,
+    needsWorktree = true,
+    options: { speculative?: boolean } = {},
+  ): ScheduleEligibility {
     const roleLimit = this.getRoleLimit(role);
     const roleActive = this.getActiveCountForRole(role);
     if (roleActive >= roleLimit) {
@@ -107,6 +129,16 @@ export class ResourceScoreboard {
         allowed: false,
         reason: `role_limit_reached:${role} (${roleActive}/${roleLimit})`,
       };
+    }
+
+    if (options.speculative) {
+      const specActive = this.getActiveSpeculativeCount();
+      if (specActive >= this.speculativeBudget) {
+        return {
+          allowed: false,
+          reason: `speculative_budget_reached (${specActive}/${this.speculativeBudget})`,
+        };
+      }
     }
 
     if (needsWorktree) {
@@ -126,18 +158,25 @@ export class ResourceScoreboard {
     key: string,
     role: AgentRole,
     usesWorktree = true,
-    options: { enforceLimits?: boolean } = {},
+    options: { enforceLimits?: boolean; speculative?: boolean } = {},
   ): boolean {
     if (this.reservations.has(key)) {
       return true;
     }
     if (options.enforceLimits !== false) {
-      const check = this.canSchedule(role, usesWorktree);
+      const check = this.canSchedule(role, usesWorktree, {
+        speculative: options.speculative,
+      });
       if (!check.allowed) {
         return false;
       }
     }
-    this.reservations.set(key, { key, role, usesWorktree });
+    this.reservations.set(key, {
+      key,
+      role,
+      usesWorktree,
+      speculative: options.speculative ?? false,
+    });
     return true;
   }
 
@@ -154,6 +193,7 @@ export class ResourceScoreboard {
       role: existing.role,
       usesWorktree:
         usesWorktree !== undefined ? usesWorktree : existing.usesWorktree,
+      speculative: existing.speculative,
     });
   }
 

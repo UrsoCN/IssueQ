@@ -197,6 +197,8 @@ export interface SchedulerConfig {
   downstreamWeight: number;
   waitTimeBoostPerSec: number;
   maxWaitTimeBoost: number;
+  speculativePrepEnabled: boolean;
+  speculativeBudget: number;
 }
 
 export interface IssueQConfig {
@@ -240,6 +242,8 @@ export const DEFAULT_CONFIG: IssueQConfig = {
     downstreamWeight: 15,
     waitTimeBoostPerSec: 0.5,
     maxWaitTimeBoost: 40,
+    speculativePrepEnabled: false,
+    speculativeBudget: 2,
   },
   cliAdapters: [],
 };
@@ -386,6 +390,15 @@ export class IssueQService {
             rawScheduler.maxWaitTimeBoost >= 0
               ? rawScheduler.maxWaitTimeBoost
               : DEFAULT_CONFIG.scheduler.maxWaitTimeBoost,
+          speculativePrepEnabled:
+            typeof rawScheduler?.speculativePrepEnabled === "boolean"
+              ? rawScheduler.speculativePrepEnabled
+              : DEFAULT_CONFIG.scheduler.speculativePrepEnabled,
+          speculativeBudget:
+            typeof rawScheduler?.speculativeBudget === "number" &&
+            rawScheduler.speculativeBudget >= 0
+              ? rawScheduler.speculativeBudget
+              : DEFAULT_CONFIG.scheduler.speculativeBudget,
         },
         cliAdapters,
       };
