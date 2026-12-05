@@ -1,7 +1,7 @@
 {
   "name": "issueq-monorepo",
   "private": true,
-  "version": "0.4.261205",
+  "version": "0.4.261206",
   "description": "Asynchronous out-of-order multi-agent execution engine for Coding Agents",
   "type": "module",
   "engines": {

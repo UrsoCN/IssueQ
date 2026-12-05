@@ -4,139 +4,26 @@
 
 ---
 
-## 0.4 (2026-12-05) — Review 正确性、完整输入与可运维性
+## 0.4 (2026-12-05) — 执行正确性、完整输入与运维补强
 
-**Release Tag**：`0.4`；根目录与 5 个包版本：`0.4.261205`。
+**Release Tag**：`0.4`；发布时根目录与 5 个包版本：`0.4.261205`。完成 P1 R1–R6、复审修复与 P2 R7–R12。
 
-- 完成 P1 R1–R6 与复审修复：任务依赖输入一致性、统一原子准入、一次性终结与 pin、QA 版本门禁、失败关闭的 Prep、持久化结果重放；结构化 CLI QA 结果在 SIGKILL 后仍能恢复。
-- 完成 P2 R7–R12：Action 消费 SHA-256 复核的归档产物和刷新后的 deferred 内容；完整配置契约 / 生效查询；无 500 条截断的调度与 DAG 缓存；规范路径与有效产物依赖；持久化诊断、真实磁盘容量、受保护的 GC；升级、单例、进程组和 CLI 回归。
-- 本机万节点依赖链 Tick 从约 4.1 秒降至 36 毫秒（508 → 8 次 SQL），基准方法与限制见 `benchmarks/README.md`。
-- 发布门禁：35 个测试文件 / 166 个用例、build / typecheck / lint / 覆盖率通过；OpenCode 与 DeepSeek Harness 的真实 Coding → 独立 QA smoke 通过。新增 `release --prepare`，先验证 / 同步版本，再在发布提交上创建新 Tag。
+### 核心交付
+
+- **完整、可信的执行输入**：Prep / 验证 / Action 共用确定性依赖输入，执行授权时重验；Prep 隔离与报告失败明确阻止执行。Action 消费 SHA-256 复核的归档产物和刷新后的 deferred 内容，路径规范与当前版本的 VALID 产物依赖统一校验。
+- **状态一致性与崩溃恢复**：所有入口统一原子准入、配额与请求幂等；完成 / 取消 / 超时共用一次性终结和 run-owned pin。持久化结果意图与 PID 启动屏障支持 SIGKILL 后重放；QA 按当前提交 / attempt 放行，结构化 CLI verdict 可恢复。
+- **配置与调度**：新增 `config validate / show`，明确热更新与重启范围；消除 500 条候选截断，批量检查依赖并缓存 fanout。本机 10k 依赖链 Tick 从约 4.1 秒降至 36 毫秒，SQL 从 508 次降至 8 次（见 `benchmarks/README.md`）。
+- **诊断与运维**：持久化失败和阻塞原因，`maxWorktrees` 纳入实际保留目录；新增受引用与本地修改保护的 `gc`。补齐 0.3 升级、旧状态重开、单例竞争、进程组清理及 CLI 回归。
+- **验证与发布门禁**：unit / integration / e2e 分层、共享 fixture、覆盖率与 CI 检查；35 个测试文件 / 166 个用例、build / typecheck / lint / 覆盖率及 OpenCode / DeepSeek Harness 真实 Coding → 独立 QA smoke 通过。新增 `release --prepare`，验证并同步版本后在发布提交上创建新 Tag。
 
 ### 升级与行为变化
 
-1. 停止旧 daemon 后升级并重新构建；下次打开数据库自动执行 append-only migration 004–010。0.3 带数据升级与反复重开已有 fixture 回归。
-2. 旧 Prep Artifact 没有可信内容哈希时，Action 会拒绝启动，需要重新 Preparation；已有 `ACTION_READY` 任务可先转 `BLOCKED`、再转 `READY` 后执行 `task prepare`。非法或含越界路径的旧清单也需要重做。
-3. config.json 非法字段不再静默回退；通过 `config validate / show` 检查。配额热更新，其他配置重启生效。
-4. `maxWorktrees` 包含保留工作区；容量满后用 `gc` 查看清单，`gc --apply` 清理符合保留期的已知终态资源。pin、Artifact、当前任务提交、未提交修改、完成后新增提交和产物符号链接均受保护；日志与归档产物文件保留。
-5. 受验证平台为 Linux / Node >=22；macOS 尚未纳入发布门禁，Windows 不承诺同等进程组恢复。Phase 3–6 的 Artifact DAG、自动 QA/Repair、Integration Queue 和推测对照实验仍是后续里程碑。
+- 停止旧 daemon，升级并重新构建；数据库自动追加 migration 004–010，0.3 带数据升级与反复重开已有回归。
+- 旧 Prep Artifact 缺少可信哈希，或清单路径非法时，需要重新 Preparation；已有 `ACTION_READY` 任务可转 `BLOCKED → READY` 后执行 `task prepare`。
+- 非法配置返回字段错误；配额热更新，其他设置重启生效，见 `docs/CONFIGURATION.md`。
+- 保留工作区会占用容量；`gc` 默认预览，`gc --apply` 清理符合保留期的已知终态资源。pin、Artifact / 当前提交引用、未提交修改、完成后新增提交及产物符号链接受保护；日志与归档产物文件保留，见 `docs/MAINTENANCE.md`。
 
----
-
-## Engineering Checkpoint (2026-12-05) — R12 升级、竞争与进程门禁
-
-- 固化 0.3 数据库升级、旧状态重开、两进程单例竞争和 config / gc CLI E2E；SQLite immediate 事务串行处理陈旧 Supervisor 锁回收。
-- 修复 leader 已退出时清理提前返回、Shell / CLI 过早结算及 bootstrap 在 SIGKILL 升级前退出的孤儿窗口；3 个真实进程回归从失败变为通过。
-- CI 获取完整历史 / Tags，覆盖分支及 Tag push、PR、全量门禁与禁用真实 API 的 release dry-run。受验证平台为 Linux / Node >=22。
-
----
-
-## Engineering Checkpoint (2026-12-05) — R11 诊断与保留管理
-
-- 持久化调度、验证、启动、终结与清理诊断；status 展示阻塞原因和实际磁盘占用，maxWorktrees 纳入保留目录。
-- 新增 `gc` dry-run / `--apply` 与 retention 配置，保护活跃 Run、pin、产物 / 当前提交引用及未提交修改；清理失败可定位且重复应用幂等。使用范围见 `docs/MAINTENANCE.md`。
-
----
-
-## Engineering Checkpoint (2026-12-05) — R10 路径与产物依赖
-
-- 协议统一快照 / Read Set / deferred / boundary 的相对路径，拒绝越界、绝对路径、NUL 与冲突哈希；`.` 表示根边界，旧路径别名在读取时兼容。
-- requiredArtifactType 限定已知类型，要求当前已验证 Preparation 或当前 Task head 结果快照中的 VALID 产物；直接检查与批量调度返回一致的阻塞原因。
-
----
-
-## Engineering Checkpoint (2026-12-05) — R9 完整调度与 DAG 成本
-
-- 调度不再受展示 limit 限制；批量刷新依赖状态，使用拓扑 bitset 计算去重 fanout，并按依赖事件 / 外部数据库版本失效缓存。
-- 510 个阻塞任务与万节点链回归通过；本机 10k Tick 从约 4.1s 降至 36ms，SQL 从 508 次降至 8 次。方法与范围见 `benchmarks/README.md`。
-
----
-
-## Engineering Checkpoint (2026-12-05) — R8 配置契约
-
-- protocol 统一配置默认值与验证，拒绝非法 JSON、未知字段、非整数配额、无效 Adapter / 模板及错误租约关系；错误包含字段路径。
-- 新增 CLI / RPC `config validate / show`，显示文件配置、生效配置及重启需求；仅配额热更新，其他设置启动时冻结。
-- 9 个配置回归及全量 29 文件 / 141 用例通过；使用规则见 `docs/CONFIGURATION.md`。
-
----
-
-## Engineering Checkpoint (2026-12-05) — R7 Action 输入交付
-
-- Migration 009 保存产物 SHA-256；Action 复核有效归档产物并生成独立输入清单，携带假设和执行快照中重新读取的 deferred 内容。
-- 所有 Adapter 请求可读取清单；Shell 通过 `ISSUEQ_ACTION_INPUT_PATH`，CLI Agent 另有自动注入的消费提示；更新 Coding Worker 指南。
-- 旧产物没有可信哈希时要求重新准备；缺失 / 替换产物拒绝启动。3 个新回归及全量 27 文件 / 132 用例通过。
-
----
-
-## Engineering Checkpoint (2026-12-05) — P1 复审补充
-
-- CLI bootstrap 在退出证据之前保存结构化 stdout，恢复时重建 verdict / 提交等结果，防止 `FAILED + exit 0` 在报告写入前崩溃被误判通过。
-- Action 在异步 Adapter 启动后以及实际执行授权处重验依赖输入；上游 Repair 改变版本时拒绝旧输入执行。
-- 旧终态 QA 使用已记录 verdict 幂等修复 Task / Completion 投影，不覆盖新的 attempt。
-- 新增 4 个回归；`pnpm test:ci` 通过，26 文件 / 129 用例及覆盖率门槛通过。
-
----
-
-## Engineering Checkpoint (2026-12-05) — Review R6 原子结果与崩溃恢复
-
-- Migration 008 记录 Run 完成意图；Git 捕获 / Run Ref 锚定后，单事务应用 Run、Task、Completion、Snapshot、Prep / QA 与 pin，失败整体回滚且保留重放决策。
-- checkout 前记录规划路径；Shell / CLI bootstrap 保留脱敏 PID / 退出证据，落库后 activate，Supervisor 失联自动终止进程组。
-- 启动重放意图并核对旧终态，清理失败工作区及 pin，从当前 head 修复 Ref；不覆盖新 attempt，不误用主工作区后续提交。
-- 新增 20 个回归（6 Core、6 Runtime、8 真实 SIGKILL E2E）；`pnpm test:ci` 通过，25 个测试文件 / 125 个用例和覆盖率门槛通过；`pnpm release` 与 OpenCode / DeepSeek Harness 真实 smoke 均通过。Linux 崩溃窗口已实测，其他平台范围见 DESIGN / TESTING。
-
----
-
-## Engineering Checkpoint (2026-12-05) — Review R5 Preparation 失败关闭
-
-- Prep 强制真实 Git Snapshot 与独立 Worktree；捕获或隔离失败不再回退主工作区或空输入。
-- 报告显式声明输入及数组，核对 eager 哈希、只读边界与产物可读性；错误结构化保留并 BLOCKED，产物先归档后清理。
-- 14 个回归用例覆盖输入 / 报告失败、有效空报告和持久化产物；`pnpm test:ci` 通过（22 个测试文件 / 105 个用例及覆盖率门槛）；`pnpm release` 和两个真实 Harness smoke 均通过。
-
----
-
-## Engineering Checkpoint (2026-12-05) — Review R4 QA 版本门禁
-
-- 持久化当前 QA attempt 和原始 verdict；提交或 attempt 不匹配时记 STALE，禁止旧结果推进 Task 或覆盖当前 Completion。
-- Head 变化撤销旧 QA；所有 QA 完成、异常和启动失败统一通过 Core 结果入口，明确结构化报告优先及退出码回退策略。
-- 8 个回归覆盖旧提交 PASS / FAIL、attempt 逆序、Repair 晚到及报告 / 退出码冲突。
-- 验证：`pnpm test:ci`、`pnpm release` 通过，21 个测试文件 / 91 个用例及覆盖率门槛通过，两个真实 Harness smoke 均通过。
-
----
-
-## Engineering Checkpoint (2026-12-05) — Review R3 一次性终结与 Snapshot pin
-
-- Snapshot pin 按 runId 持久化所有权并幂等释放；取消一个 Reader 不影响其他 Reader，也不能通过匿名释放减掉活跃引用。
-- 完成、取消、超时、正常停止与恢复共用 finalizer；中断状态及 Completion QA 在 Core 单事务更新，Prep 取消后可显式恢复重新准备。
-- 回归覆盖多读者、重复取消、晚到回调、完成竞争、Graceful Stop 与 pin 重开；`pnpm test:ci`、`pnpm release` 通过，20 个测试文件 / 83 个用例及覆盖率门槛通过，两个真实 Harness smoke 均通过。
-
----
-
-## Engineering Checkpoint (2026-12-05) — Review R2 启动准入
-
-- 所有启动入口共用原子 Run 认领和角色 / Worktree / speculative 配额预留；SQLite 唯一约束阻止重复阶段 Worker 和同提交 QA。
-- CLI / RPC 支持请求幂等键，重试复用原 Run；核对 Adapter 能力，启动后 PID 落库失败会取消 Handle 并回收工作区及预留。
-- 验证：`pnpm test:ci`、`pnpm release` 通过，19 个测试文件 / 77 个用例及覆盖率门槛通过；9 个准入回归覆盖竞争、超时重试与故障清理，两个真实 Harness smoke 均通过。
-
----
-
-## Engineering Checkpoint (2026-12-05) — Review R1 输入版本绑定
-
-- 区分仓库发布、任务结果和任务依赖输入快照；按 action 依赖闭包确定性组合提交，冲突阻止执行，输入 Commit 通过内部 Ref 锚定。
-- 持久化验证通过的 Snapshot；Preparation / 验证 / Action 共用任务输入，Action 启动前重验依赖版本并持有读取引用。
-- 回归验证真实文件消费、逆序完成的两个上游、Repair 后排队计划失效、组合冲突与传递依赖隔离。
-- 验证：`pnpm test:ci`、`pnpm release` 通过，18 个测试文件 / 68 个用例及覆盖率门槛通过；OpenCode 与 DeepSeek Harness 的真实 Coding → QA smoke 均通过。
-
----
-
-## Engineering Checkpoint (2026-12-05) — TDD 工作流与测试分层
-
-- Vitest 拆分为 unit / integration / e2e 三个 project；源码测试支持即时 watch，CLI E2E 自动构建并验证生产导出。
-- TypeScript 检查覆盖 TS 测试、共用 fixture 与 Vitest 配置；修正 `TaskCreateInput` 的类型，使 Schema 默认字段在原始输入中可省略。
-- 共用临时 Git 仓库、Service / Supervisor 清理和带诊断信息的等待 helper；调度与推测准备通过手动完成的 Adapter 控制顺序。
-- 增加事务回滚、重复配额释放、多读者 snapshot 以及缺失 / 无效 QA 报告的回归验证。
-- 增加 V8 覆盖率与关键模块门槛、GitHub Actions CI，以及 `docs/TESTING.md` 的 Red → Green → Refactor 开发流程。
-- smoke 支撑代码测试重命名为 `agent-smoke-support.unit.test.mjs`，真实 Harness smoke 继续使用独立的 opt-in 入口。
-- 验证：`pnpm test:ci` 与 `pnpm release` 通过，17 个测试文件 / 64 个用例通过；源码 watch 已实测 Red → Green 自动重跑，OpenCode 与 DeepSeek Harness 的真实 Coding → QA 联调均通过。
+已验证平台为 Linux / Node >=22；macOS 尚未纳入发布门禁，Windows 不承诺同等进程组恢复。Phase 3–6 的 Artifact DAG、自动 QA / Repair、Integration Queue 与推测对照实验见 `TODO.md`。
 
 ---
 

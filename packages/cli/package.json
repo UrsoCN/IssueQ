@@ -1,6 +1,6 @@
 {
   "name": "@issueq/cli",
-  "version": "0.4.261205",
+  "version": "0.4.261206",
   "type": "module",
   "bin": {
     "issueq": "./dist/bin.js"
