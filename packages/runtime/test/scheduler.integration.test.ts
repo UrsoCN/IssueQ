@@ -158,7 +158,12 @@ describe("Milestone 1 Out-of-Order Scheduler Integration", () => {
       expect(bufferIds.indexOf("C")).toBeLessThan(bufferIds.indexOf("E"));
 
       for (const entry of finalStatus.completionBuffer) {
-        expect(entry.baseCommit).toBe(baseCommit);
+        const dependencies = entry.taskId === "C" ? ["A"] : entry.taskId === "E" ? ["A", "B", "C"] : [];
+        if (dependencies.length === 0) expect(entry.baseCommit).toBe(baseCommit);
+        for (const dependency of dependencies) {
+          expect((await runGit(repo, ["show", `${entry.baseCommit}:${dependency}.txt`])).stdout).toBe(`output from ${dependency}`);
+        }
+        if (entry.taskId === "E") await expect(runGit(repo, ["show", `${entry.baseCommit}:D.txt`])).rejects.toMatchObject({ code: "GIT_ERROR" });
         expect(entry.outputCommit).toMatch(/^[0-9a-f]{40}$/);
         expect(entry.outputCommit).not.toBe(baseCommit);
         expect(entry.qaStatus).toBe("PENDING");

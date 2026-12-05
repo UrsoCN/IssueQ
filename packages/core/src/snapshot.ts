@@ -23,6 +23,7 @@ import type { IssueQDatabase } from "./db.js";
 import type { EventStore } from "./event-store.js";
 
 interface SnapshotRow {
+  kind: SnapshotRecord["kind"];
   id: string;
   git_commit: string;
   manifest_json: string;
@@ -54,6 +55,7 @@ interface ReadSetRow {
 }
 
 interface TaskPreparationRow {
+  validated_snapshot_id: string | null;
   task_id: string;
   base_snapshot_id: string;
   manifest_json: string;
@@ -74,6 +76,7 @@ function rowToSnapshot(row: SnapshotRow): SnapshotRecord {
   return {
     id: row.id,
     gitCommit: row.git_commit,
+    kind: row.kind,
     manifest: parsedManifest,
     refCount: row.ref_count,
     gcEligible: row.gc_eligible === 1,
@@ -111,6 +114,7 @@ function rowToTaskPreparation(row: TaskPreparationRow): TaskPreparationRecord {
   return {
     taskId: row.task_id,
     baseSnapshotId: row.base_snapshot_id,
+    validatedSnapshotId: row.validated_snapshot_id,
     manifest: PreparedManifestSchema.parse(
       JSON.parse(row.manifest_json) as unknown,
     ),
@@ -148,10 +152,10 @@ export class SnapshotManager {
       this.db
         .prepare(
           `INSERT INTO snapshots (
-             id, git_commit, manifest_json, ref_count, gc_eligible, created_at
-           ) VALUES (?, ?, ?, 0, 0, ?)`,
+             id, git_commit, manifest_json, ref_count, gc_eligible, created_at, kind
+           ) VALUES (?, ?, ?, 0, 0, ?, ?)`,
         )
-        .run(id, input.gitCommit, JSON.stringify(manifest), now);
+        .run(id, input.gitCommit, JSON.stringify(manifest), now, input.kind);
 
       // Older snapshots with zero active readers become eligible for GC;
       // snapshots with ref_count > 0 remain pinned for active readers (RCU semantics).
@@ -159,7 +163,8 @@ export class SnapshotManager {
         .prepare(
           `UPDATE snapshots
            SET gc_eligible = 1
-           WHERE id != ? AND ref_count = 0`,
+           WHERE id != ? AND ref_count = 0 AND
+             (kind != 'repository' OR id != (SELECT id FROM snapshots WHERE kind = 'repository' ORDER BY rowid DESC LIMIT 1))`,
         )
         .run(id);
 
@@ -196,7 +201,7 @@ export class SnapshotManager {
   getLatestSnapshot(): SnapshotRecord | null {
     const row = this.db
       .prepare(
-        "SELECT * FROM snapshots ORDER BY rowid DESC LIMIT 1",
+        "SELECT * FROM snapshots WHERE kind = 'repository' ORDER BY rowid DESC LIMIT 1",
       )
       .get() as SnapshotRow | undefined;
     return row ? rowToSnapshot(row) : null;
@@ -207,6 +212,14 @@ export class SnapshotManager {
       .prepare("SELECT * FROM snapshots ORDER BY rowid DESC LIMIT ?")
       .all(limit) as SnapshotRow[];
     return rows.map(rowToSnapshot);
+  }
+
+  findInputSnapshot(taskId: string, inputKey: string): SnapshotRecord | null {
+    const row = this.db.prepare(`SELECT * FROM snapshots WHERE kind = 'dependency_input'
+      AND json_extract(manifest_json, '$.metadata.taskId') = ?
+      AND json_extract(manifest_json, '$.metadata.inputKey') = ? ORDER BY rowid DESC LIMIT 1`)
+      .get(taskId, inputKey) as SnapshotRow | undefined;
+    return row ? rowToSnapshot(row) : null;
   }
 
   acquireSnapshot(snapshotId: string): SnapshotRecord {
@@ -454,6 +467,7 @@ export class SnapshotManager {
              watched_boundaries_json, deferred_resources_json, assumptions_json, updated_at
            ) VALUES (?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(task_id) DO UPDATE SET
+             validated_snapshot_id = NULL,
              base_snapshot_id = excluded.base_snapshot_id,
              manifest_json = excluded.manifest_json,
              watched_boundaries_json = excluded.watched_boundaries_json,

@@ -14,7 +14,9 @@
 
 ### P1 — 状态与执行正确性
 
-- [ ] **R1：绑定验证快照与 Action 的实际输入（已复现）**
+- [x] **R1：绑定验证快照与 Action 的实际输入（已复现，已修复）**
+  - 落地：migration 004 区分 repository / task_result / dependency_input 快照并持久化 validatedSnapshotId；Runtime 按 action 依赖闭包、拓扑顺序组合提交并锚定输入 Ref，Prep / 验证 / Action 共用任务输入。启动前重验计划及依赖版本，冲突返回 GIT_ERROR；非隔离 Action 无法使用不匹配的输入。
+  - 回归：`action-input.integration.test.ts` 验证真实文件消费、两个上游逆序完成、排队期间 Repair 失效和组合冲突；调度回归覆盖传递依赖且排除无关任务结果。
   - 现状：[validateTaskPreparation](packages/core/src/service.ts#L1392) 对最新 Snapshot 验证，但 [spawnRun](packages/runtime/src/supervisor.ts#L1054) 从主工作区 HEAD 创建 Coding Worktree。复现中 B 在 A 的新提交上准备并进入 `ACTION_READY`，执行时仍读到 A 修改前的文件。
   - 建议：持久化 `validatedSnapshotId` 与对应输入提交，Action 从该提交创建 Worktree 并持有 Snapshot 引用；排队期间上游版本变化时重新验证。Phase 0/1 跳过 Preparation 的任务也应明确使用哪个依赖输入提交。
   - 同时修正全局「最新」的语义：[getLatestSnapshot](packages/core/src/snapshot.ts#L196) 按插入顺序选择结果，而并行任务的提交可能互不包含。区分任务结果快照与依赖输入快照，按依赖闭包生成确定性输入；组合冲突应阻止执行并返回原因。

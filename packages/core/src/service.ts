@@ -1371,6 +1371,7 @@ export class IssueQService {
       if (
         previousStatus !== "PREPARED" &&
         previousStatus !== "WAITING_DEPENDENCY" &&
+        previousStatus !== "ACTION_READY" &&
         previousStatus !== "VALIDATING"
       ) {
         throw new IssueQError(
@@ -1415,6 +1416,9 @@ export class IssueQService {
       const nextStatus: TaskStatus = decision.valid
         ? "ACTION_READY"
         : "REPREPARING";
+
+      this.db.prepare("UPDATE task_preparations SET validated_snapshot_id = ? WHERE task_id = ?")
+        .run(decision.valid ? targetSnapshot.id : null, taskId);
 
       this.db
         .prepare(

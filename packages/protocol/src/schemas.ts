@@ -411,6 +411,7 @@ export type SnapshotManifest = z.infer<typeof SnapshotManifestSchema>;
 export type SnapshotManifestInput = z.input<typeof SnapshotManifestSchema>;
 
 export const SnapshotRecordSchema = z.object({
+  kind: z.enum(["repository", "task_result", "dependency_input"]).default("repository"),
   id: z.string(),
   gitCommit: z.string(),
   manifest: SnapshotManifestSchema,
@@ -421,6 +422,7 @@ export const SnapshotRecordSchema = z.object({
 export type SnapshotRecord = z.infer<typeof SnapshotRecordSchema>;
 
 export const SnapshotCreateInputSchema = z.object({
+  kind: z.enum(["repository", "task_result", "dependency_input"]).default("repository"),
   gitCommit: z.string().min(1),
   files: z.record(z.string(), z.string()).default({}),
   contractHashes: z.record(z.string(), z.string()).default({}),
@@ -510,6 +512,7 @@ export type PreparedManifestInput = z.input<typeof PreparedManifestSchema>;
 export const TaskPreparationRecordSchema = z.object({
   taskId: z.string(),
   baseSnapshotId: z.string(),
+  validatedSnapshotId: z.string().nullable().default(null),
   manifest: PreparedManifestSchema,
   watchedBoundaries: z.array(z.string()),
   deferredResources: z.array(z.string()),

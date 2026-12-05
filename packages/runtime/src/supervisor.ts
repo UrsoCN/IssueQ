@@ -10,9 +10,11 @@ import {
 } from "@issueq/core";
 import {
   WorktreeManager,
+  anchorCommitRef,
   anchorRunCommit,
   captureGitFileHashes,
   captureWorktreeResult,
+  composeDependencyCommit,
   getHeadCommit,
   isGitRepo,
 } from "@issueq/git";
@@ -398,6 +400,51 @@ export class SupervisorDaemon {
     });
   }
 
+  private dependencyInput(taskId: string, rootCommit: string) {
+    const edges = this.service.listTaskDependencies({ depStage: "action" });
+    const visited = new Set<string>();
+    const dependencies: Array<{ taskId: string; commit: string }> = [];
+    const visit = (id: string): void => {
+      if (visited.has(id)) return;
+      visited.add(id);
+      for (const edge of edges.filter((edge) => edge.taskId === id)
+        .sort((a, b) => a.dependsOnTaskId.localeCompare(b.dependsOnTaskId))) visit(edge.dependsOnTaskId);
+      if (id !== taskId) {
+        const commit = this.service.getTask(id).headCommit;
+        if (commit) dependencies.push({ taskId: id, commit });
+      }
+    };
+    visit(taskId);
+    const inputKey = crypto.createHash("sha256").update(JSON.stringify({ rootCommit, dependencies })).digest("hex");
+    return { rootCommit, dependencies, inputKey };
+  }
+
+  private async resolveTaskInputSnapshot(taskId: string): Promise<SnapshotRecord | null> {
+    const repoRoot = this.service.paths.repoRoot;
+    if (!(await isGitRepo(repoRoot))) return this.service.getLatestSnapshot();
+    const rootCommit = await getHeadCommit(repoRoot);
+    if (!rootCommit) throw new IssueQError("GIT_ERROR", "Dependency input requires a committed Git HEAD", { taskId });
+    const input = this.dependencyInput(taskId, rootCommit);
+    const existing = this.service.snapshots.findInputSnapshot(taskId, input.inputKey);
+    if (existing) return existing;
+    const commit = await composeDependencyCommit(repoRoot, rootCommit, input.dependencies.map((dep) => dep.commit));
+    const files = await captureGitFileHashes(repoRoot, commit);
+    if (await getHeadCommit(repoRoot) !== rootCommit || this.dependencyInput(taskId, rootCommit).inputKey !== input.inputKey) {
+      throw new IssueQError("DEPENDENCY_UNSATISFIED", "Dependency versions changed while building input; retry", { taskId });
+    }
+    const snapshot = this.service.createSnapshot({
+      kind: "dependency_input", gitCommit: commit, files,
+      metadata: { taskId, ...input },
+    });
+    await anchorCommitRef(repoRoot, `refs/issueq/inputs/${snapshot.id}`, commit);
+    return snapshot;
+  }
+
+  private async validateTaskInput(taskId: string, targetSnapshotId?: string) {
+    const snapshot = targetSnapshotId ? this.service.getSnapshot(targetSnapshotId) : await this.resolveTaskInputSnapshot(taskId);
+    return this.service.validateTaskPreparation(taskId, snapshot?.id);
+  }
+
   private async publishSnapshotForCommit(
     cwd: string,
     commitSha: string,
@@ -406,6 +453,7 @@ export class SupervisorDaemon {
     try {
       const files = await captureGitFileHashes(cwd, commitSha);
       return this.service.createSnapshot({
+        kind: "task_result",
         gitCommit: commitSha,
         files,
         metadata,
@@ -436,7 +484,7 @@ export class SupervisorDaemon {
     return PreparedManifestSchema.parse({});
   }
 
-  private validateReadyPreparations(): number {
+  private async validateReadyPreparations(): Promise<number> {
     const activeTaskIds = new Set<string>(
       this.service.listActiveRuns().map((r) => r.taskId),
     );
@@ -453,7 +501,7 @@ export class SupervisorDaemon {
       });
       if (!depCheck.satisfied) continue;
       try {
-        this.service.validateTaskPreparation(task.id);
+        await this.validateTaskInput(task.id);
         validated += 1;
       } catch {
         // Skip tasks without a preparation manifest or transitioned concurrently
@@ -669,7 +717,7 @@ export class SupervisorDaemon {
         return this.prepareTask(TaskPrepareInputSchema.parse(params));
       case "task.validate": {
         const parsed = TaskValidateInputSchema.parse(params);
-        const result = this.service.validateTaskPreparation(
+        const result = await this.validateTaskInput(
           parsed.taskId,
           parsed.targetSnapshotId,
         );
@@ -862,8 +910,7 @@ export class SupervisorDaemon {
     if (input.snapshotId) {
       baseSnapshot = this.service.getSnapshot(input.snapshotId);
     } else {
-      const latest =
-        this.service.getLatestSnapshot() ?? (await this.ensureInitialSnapshot());
+      const latest = await this.resolveTaskInputSnapshot(task.id);
       if (latest) {
         baseSnapshot = latest;
       } else {
@@ -1051,18 +1098,31 @@ export class SupervisorDaemon {
 
     const repoRoot = this.service.paths.repoRoot;
     const gitRepo = await isGitRepo(repoRoot);
+    const inputSnapshot = input.role === "coding" ? await this.resolveTaskInputSnapshot(task.id) : null;
+    if (input.role === "coding" && this.service.getTaskPreparation(task.id)) {
+      const decision = await this.validateTaskInput(task.id, inputSnapshot?.id);
+      if (!decision.valid) throw new IssueQError("INVALID_STATE_TRANSITION", "Preparation became stale; reprepare before Action", { taskId: task.id });
+    }
     const baseCommit =
       input.role === "repair" && task.headCommit
         ? task.headCommit
+        : inputSnapshot
+          ? inputSnapshot.gitCommit
         : gitRepo
           ? await getHeadCommit(repoRoot)
           : null;
+
+    if (gitRepo && inputSnapshot && !input.createWorktree &&
+      (baseCommit !== await getHeadCommit(repoRoot) || (await captureWorktreeResult(repoRoot, baseCommit)).isDirty)) {
+      throw new IssueQError("INVALID_INPUT", "Action input requires an isolated worktree; enable createWorktree", { taskId: task.id, snapshotId: inputSnapshot.id });
+    }
 
     const run = this.service.createRunRecord({
       taskId: input.taskId,
       role: input.role,
       adapter: adapter.name,
       baseCommit,
+      baseSnapshotId: inputSnapshot?.id,
     });
 
     const logPath = path.join(this.service.paths.logsDir, `${run.id}.log`);
@@ -1070,6 +1130,7 @@ export class SupervisorDaemon {
     let createdWorktree = false;
 
     try {
+      if (inputSnapshot) this.service.acquireSnapshot(inputSnapshot.id);
       if (input.createWorktree && gitRepo && baseCommit) {
         const wtManager = new WorktreeManager(
           repoRoot,
@@ -1096,12 +1157,20 @@ export class SupervisorDaemon {
         baseCommit,
       });
 
+      if (inputSnapshot?.kind === "dependency_input") {
+        const rootCommit = inputSnapshot.manifest.metadata?.["rootCommit"] as string;
+        if (await getHeadCommit(repoRoot) !== rootCommit || this.dependencyInput(task.id, rootCommit).inputKey !== inputSnapshot.manifest.metadata?.["inputKey"] ||
+          !this.service.checkTaskDependencies(task.id, "action", { requireQaForDependencies: this.requireQaForDependencies }).satisfied) {
+          throw new IssueQError("DEPENDENCY_UNSATISFIED", "Dependency versions changed before Action startup; retry", { taskId: task.id });
+        }
+      }
       const handle = await adapter.start({
         runId: run.id,
         taskId: input.taskId,
         role: input.role,
         workspace,
         baseCommit,
+        snapshotId: inputSnapshot?.id,
         instructions: input.instructions,
         timeoutMs: input.timeoutMs,
         logPath,
@@ -1142,6 +1211,7 @@ export class SupervisorDaemon {
         handle,
         workspace,
         createdWorktree,
+        baseSnapshotId: inputSnapshot?.id,
         startedAtMs: Date.now(),
         timeoutMs: input.timeoutMs,
       };
@@ -1158,6 +1228,7 @@ export class SupervisorDaemon {
 
       return runningRecord;
     } catch (err) {
+      if (inputSnapshot) this.releaseSnapshotBestEffort(inputSnapshot.id);
       if (options.reservationToken) {
         this.scoreboard.release(options.reservationToken);
       }
@@ -1385,7 +1456,7 @@ export class SupervisorDaemon {
                 },
               });
             } else {
-              this.service.validateTaskPreparation(task.id);
+              await this.validateTaskInput(task.id);
             }
           } else {
             const failureReason =

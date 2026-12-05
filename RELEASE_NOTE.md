@@ -4,6 +4,15 @@
 
 ---
 
+## Engineering Checkpoint (2026-12-05) — Review R1 输入版本绑定
+
+- 区分仓库发布、任务结果和任务依赖输入快照；按 action 依赖闭包确定性组合提交，冲突阻止执行，输入 Commit 通过内部 Ref 锚定。
+- 持久化验证通过的 Snapshot；Preparation / 验证 / Action 共用任务输入，Action 启动前重验依赖版本并持有读取引用。
+- 回归验证真实文件消费、逆序完成的两个上游、Repair 后排队计划失效、组合冲突与传递依赖隔离。
+- 验证：`pnpm test:ci`、`pnpm release` 通过，18 个测试文件 / 68 个用例及覆盖率门槛通过；OpenCode 与 DeepSeek Harness 的真实 Coding → QA smoke 均通过。
+
+---
+
 ## Engineering Checkpoint (2026-12-05) — TDD 工作流与测试分层
 
 - Vitest 拆分为 unit / integration / e2e 三个 project；源码测试支持即时 watch，CLI E2E 自动构建并验证生产导出。

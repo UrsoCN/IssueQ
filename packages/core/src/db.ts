@@ -193,6 +193,17 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE agent_runs ADD COLUMN base_snapshot_id TEXT;
     `,
   },
+  {
+    version: 4,
+    name: "004_action_input_snapshots",
+    sql: `
+      ALTER TABLE snapshots ADD COLUMN kind TEXT NOT NULL DEFAULT 'repository';
+      UPDATE snapshots SET kind = 'task_result'
+        WHERE json_extract(manifest_json, '$.metadata.source') IN ('coding_run', 'repair_run');
+      ALTER TABLE task_preparations ADD COLUMN validated_snapshot_id TEXT REFERENCES snapshots(id);
+      CREATE INDEX idx_snapshot_kind_commit ON snapshots(kind, git_commit);
+    `,
+  },
 ];
 
 export type IssueQDatabase = Database.Database;

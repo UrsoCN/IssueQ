@@ -7,11 +7,13 @@ const execFileAsync = promisify(execFile);
 export async function runGit(
   cwd: string,
   args: readonly string[],
+  options: { env?: Record<string, string> } = {},
 ): Promise<{ stdout: string; stderr: string }> {
   try {
     const res = await execFileAsync("git", [...args], {
       cwd,
       maxBuffer: 10 * 1024 * 1024,
+      ...(options.env ? { env: { ...process.env, ...options.env } } : {}),
     });
     return {
       stdout: res.stdout.trim(),
@@ -270,4 +272,27 @@ export async function listChangedFilesBetweenCommits(
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean);
+}
+
+/** Compose immutable dependency tips without touching a worktree or index. */
+export async function composeDependencyCommit(cwd: string, rootCommit: string, commits: readonly string[]): Promise<string> {
+  let current = rootCommit;
+  for (const commit of commits) {
+    // A merge which is already contained is unnecessary; a descendant can be used directly.
+    if (current === commit) continue;
+    const bases = (await runGit(cwd, ["merge-base", current, commit])).stdout.split("\n");
+    if (bases.includes(commit)) continue;
+    if (bases.includes(current)) { current = commit; continue; }
+    const { stdout } = await runGit(cwd, ["merge-tree", "--write-tree", current, commit]);
+    const tree = stdout.split("\n")[0]!;
+    current = (await runGit(cwd, ["-c", "commit.gpgSign=false", "commit-tree", tree,
+      "-p", current, "-p", commit, "-m", "IssueQ dependency input"], {
+      env: {
+        GIT_AUTHOR_NAME: "IssueQ", GIT_AUTHOR_EMAIL: "input@issueq.local",
+        GIT_COMMITTER_NAME: "IssueQ", GIT_COMMITTER_EMAIL: "input@issueq.local",
+        GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z",
+      },
+    })).stdout;
+  }
+  return current;
 }
