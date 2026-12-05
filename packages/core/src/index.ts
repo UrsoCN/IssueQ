@@ -7,3 +7,4 @@ export * from "./scoreboard.js";
 export * from "./service.js";
 export * from "./snapshot.js";
 export * from "./state-machine.js";
+export * from "./validator.js";

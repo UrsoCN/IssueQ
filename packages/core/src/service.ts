@@ -45,6 +45,7 @@ import {
   type TaskRecord,
   type TaskStatus,
   type TaskUpdateInput,
+  type TaskValidationOutput,
 } from "@issueq/protocol";
 import { DependencyChecker, type DependencyCheckerOptions } from "./dag.js";
 import { openDatabase, type IssueQDatabase } from "./db.js";
@@ -57,6 +58,7 @@ import {
   assertTaskTransition,
   isTerminalAgentRunStatus,
 } from "./state-machine.js";
+import { SnapshotValidator } from "./validator.js";
 
 interface TaskRow {
   id: string;
@@ -1344,6 +1346,114 @@ export class IssueQService {
 
   listReadSets(taskId: string): ReadSetRecord[] {
     return this.snapshots.listReadSets(taskId);
+  }
+
+  validateTaskPreparation(
+    taskId: string,
+    targetSnapshotId?: string,
+  ): TaskValidationOutput {
+    const tx = this.db.transaction(() => {
+      const current = this.getTask(taskId);
+      const previousStatus = current.status;
+      if (
+        previousStatus !== "PREPARED" &&
+        previousStatus !== "WAITING_DEPENDENCY" &&
+        previousStatus !== "VALIDATING"
+      ) {
+        throw new IssueQError(
+          "INVALID_STATE_TRANSITION",
+          `Cannot validate task ${taskId} in state ${previousStatus} (expected PREPARED, WAITING_DEPENDENCY, or VALIDATING)`,
+          { taskId, status: previousStatus },
+        );
+      }
+
+      const preparation = this.getTaskPreparation(taskId);
+      if (!preparation) {
+        throw new IssueQError(
+          "NOT_FOUND",
+          `No preparation manifest found for task ${taskId}`,
+          { taskId },
+        );
+      }
+
+      const baseSnapshot = this.getSnapshot(preparation.baseSnapshotId);
+      const targetSnapshot = targetSnapshotId
+        ? this.getSnapshot(targetSnapshotId)
+        : (this.getLatestSnapshot() ?? baseSnapshot);
+      const readSets = this.listReadSets(taskId);
+
+      if (previousStatus !== "VALIDATING") {
+        this.transitionTask(taskId, "VALIDATING", {
+          reason: "validation_started",
+          extraPayload: {
+            baseSnapshotId: baseSnapshot.id,
+            targetSnapshotId: targetSnapshot.id,
+          },
+        });
+      }
+
+      const decision = SnapshotValidator.validate({
+        baseSnapshot,
+        targetSnapshot,
+        readSets,
+        preparation,
+      });
+
+      const nextStatus: TaskStatus = decision.valid
+        ? "ACTION_READY"
+        : "REPREPARING";
+
+      this.db
+        .prepare(
+          `UPDATE artifacts
+           SET status = ?
+           WHERE task_id = ? AND status != 'DISCARDED'`,
+        )
+        .run(decision.valid ? "VALID" : "INVALID", taskId);
+
+      this.transitionTask(taskId, nextStatus, {
+        reason: decision.valid ? "validation_passed" : "validation_failed",
+        extraPayload: {
+          baseSnapshotId: baseSnapshot.id,
+          targetSnapshotId: targetSnapshot.id,
+          invalidatedReadSets: decision.invalidatedReadSets,
+          boundaryViolations: decision.boundaryViolations,
+          deferredRefreshed: decision.deferredRefreshed,
+        },
+      });
+
+      this.events.append({
+        type: decision.valid ? "VALIDATION_PASSED" : "VALIDATION_FAILED",
+        entityType: "task",
+        entityId: taskId,
+        payload: {
+          taskId,
+          baseSnapshotId: baseSnapshot.id,
+          targetSnapshotId: targetSnapshot.id,
+          changedFiles: decision.changedFiles,
+          invalidatedReadSets: decision.invalidatedReadSets,
+          boundaryViolations: decision.boundaryViolations,
+          deferredRefreshed: decision.deferredRefreshed,
+          reasons: decision.reasons,
+        },
+      });
+
+      return {
+        taskId,
+        valid: decision.valid,
+        baseSnapshotId: baseSnapshot.id,
+        targetSnapshotId: targetSnapshot.id,
+        previousStatus,
+        nextStatus,
+        changedFiles: decision.changedFiles,
+        invalidatedReadSets: decision.invalidatedReadSets,
+        boundaryViolations: decision.boundaryViolations,
+        deferredRefreshed: decision.deferredRefreshed,
+        reasons: decision.reasons,
+      };
+    });
+
+    return tx();
   }
 
   // --- Events ---

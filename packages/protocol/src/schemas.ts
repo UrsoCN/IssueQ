@@ -517,3 +517,34 @@ export const TaskPreparationRecordSchema = z.object({
   updatedAt: z.string(),
 });
 export type TaskPreparationRecord = z.infer<typeof TaskPreparationRecordSchema>;
+
+export const TaskPrepareInputSchema = z.object({
+  taskId: z.string().min(1),
+  adapter: z.string().min(1).default("mock"),
+  instructions: z.string().default(""),
+  timeoutMs: z.number().int().min(1000).max(3_600_000).default(300_000),
+  snapshotId: z.string().min(1).optional(),
+  createWorktree: z.boolean().default(true),
+});
+export type TaskPrepareInput = z.input<typeof TaskPrepareInputSchema>;
+
+export const TaskValidateInputSchema = z.object({
+  taskId: z.string().min(1),
+  targetSnapshotId: z.string().min(1).optional(),
+});
+export type TaskValidateInput = z.input<typeof TaskValidateInputSchema>;
+
+export const TaskValidationOutputSchema = z.object({
+  taskId: z.string(),
+  valid: z.boolean(),
+  baseSnapshotId: z.string(),
+  targetSnapshotId: z.string(),
+  previousStatus: TaskStatusSchema,
+  nextStatus: TaskStatusSchema,
+  changedFiles: z.array(z.string()),
+  invalidatedReadSets: z.array(z.string()),
+  boundaryViolations: z.array(z.string()),
+  deferredRefreshed: z.array(z.string()),
+  reasons: z.array(z.string()),
+});
+export type TaskValidationOutput = z.infer<typeof TaskValidationOutputSchema>;
