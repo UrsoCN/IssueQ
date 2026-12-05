@@ -48,6 +48,8 @@ import {
   TaskListInputSchema,
   TaskPrepareInputSchema,
   TaskUpdateInputSchema,
+  TaskAutomationInputSchema,
+  RepairInputManifestSchema,
   TaskValidateInputSchema,
   toIssueQError,
   type AgentRole,
@@ -204,7 +206,10 @@ export class SupervisorDaemon {
         options.scheduler?.speculativeBudget ??
         config.scheduler.speculativeBudget,
       needsWorktree: this.schedulerCreateWorktree,
-      validateReadyPreparations: () => this.validateReadyPreparations(),
+      validateReadyPreparations: async () => {
+        await this.reconcileStaleQaWorkers();
+        return this.validateReadyPreparations();
+      },
       refreshResources: () => refreshWorktreeAccounting(this.service, this.scoreboard),
       dispatch: (item, reservationToken, speculative) =>
         this.dispatchScheduledItem(item, reservationToken, speculative),
@@ -539,7 +544,7 @@ export class SupervisorDaemon {
         try { recovered = parseStructuredCliOutput(fs.readFileSync(path.join(this.service.paths.logsDir, `${run.id}.pid.json.stdout`), "utf8")); }
         catch { /* Legacy / Shell workers do not persist structured stdout. */ }
         if (qa && recovered?.verdict && entry.qaReportPath && !fs.existsSync(entry.qaReportPath)) {
-          fs.writeFileSync(entry.qaReportPath, JSON.stringify({ verdict: recovered.verdict, summary: recovered.summary ?? "Recovered CLI verdict" }));
+          fs.writeFileSync(entry.qaReportPath, JSON.stringify(recovered.qaReport ?? { verdict: recovered.verdict, summary: recovered.summary ?? "Recovered CLI verdict" }));
         }
         await this.completeRun(entry, { exitCode: outcome.exitCode ?? (outcome.status === "COMPLETED" ? 0 : 1),
           timedOut: outcome.status === "TIMEOUT", summary: recovered?.summary ?? outcome.summary,
@@ -711,6 +716,11 @@ export class SupervisorDaemon {
         this.schedulerLoop.notify();
         return updated;
       }
+      case "task.automation": {
+        const updated = this.service.controlTaskAutomation(TaskAutomationInputSchema.parse(params));
+        this.schedulerLoop.notify();
+        return updated;
+      }
       case "task.dep.add": {
         const dep = this.service.addTaskDependency(
           TaskDepAddInputSchema.parse(params),
@@ -813,6 +823,7 @@ export class SupervisorDaemon {
           activeRuns: this.activeRuns.size,
         };
         const status: WorkflowStatusOutput = {
+          automation: this.service.getTaskAutomationStatus(),
           diagnostics: this.service.listDiagnostics(),
           dependencyBlockers: this.service.getDependencyBlockers({ requireQaForDependencies: this.requireQaForDependencies }),
           storage: await getStorageStatus(this.service),
@@ -872,7 +883,18 @@ export class SupervisorDaemon {
   ): Promise<AgentRunRecord> {
     const task = this.service.getTask(item.taskId);
     const config = this.service.loadConfig();
-    const adapterName = this.schedulerDefaultAdapter || config.defaultAdapter;
+    const adapterName = (item.role === "qa" ? config.workflow.qaAdapter : item.role === "repair" ? config.workflow.repairAdapter : undefined)
+      ?? (this.schedulerDefaultAdapter || config.defaultAdapter);
+    let instructions = this.buildScheduledInstructions(task);
+    if (item.role === "qa") {
+      instructions = config.workflow.qaInstructions || `${instructions}\n\nIndependently verify this exact task commit against its acceptance criteria. Write a structured QA report with verdict, summary and defects to ISSUEQ_QA_REPORT_PATH.`;
+    } else if (item.role === "repair") {
+      const qa = task.currentQaRunId ? this.service.getQARun(task.currentQaRunId) : null;
+      instructions = config.workflow.repairInstructions || `${instructions}\n\nRepair the current task commit ${task.headCommit}. Address the authoritative QA report below, run relevant tests, and commit the repair.\n${JSON.stringify(qa?.report ?? { verdict: "FAILED", summary: qa?.summary ?? "QA failed" })}`;
+    }
+    if ((item.role === "qa" || item.role === "repair") && adapterName === "shell" && !config.workflow[`${item.role}Instructions`].trim()) {
+      throw new IssueQError("INVALID_INPUT", "Automatic Shell workers require explicit instructions", { role: item.role });
+    }
 
     if (item.role === "prep") {
       return this.prepareTask(
@@ -892,11 +914,11 @@ export class SupervisorDaemon {
         taskId: item.taskId,
         role: item.role,
         adapter: adapterName,
-        instructions: this.buildScheduledInstructions(task),
+        instructions,
         timeoutMs: this.schedulerTimeoutMs,
         createWorktree: this.schedulerCreateWorktree,
       }),
-      { reservationToken },
+      { reservationToken, automatic: item.role === "qa" || item.role === "repair" },
     );
   }
 
@@ -904,7 +926,7 @@ export class SupervisorDaemon {
     request: { taskId: string; role: AgentRole; adapter: string; createWorktree: boolean; idempotencyKey?: string; targetCommit?: string },
     input: Record<string, unknown>,
     start: (runId: string) => Promise<AgentRunRecord>,
-    options: { reservationToken?: string; speculative?: boolean } = {},
+    options: { reservationToken?: string; speculative?: boolean; automatic?: boolean } = {},
   ): Promise<AgentRunRecord> {
     if (this.stopping) throw new IssueQError("DAEMON_UNAVAILABLE", "Supervisor is stopping");
     if (this.maintenanceRunning) throw new IssueQError("RESOURCE_LIMIT", "GC is applying; retry after maintenance");
@@ -934,6 +956,7 @@ export class SupervisorDaemon {
     let run: AgentRunRecord;
     try {
       run = this.service.createRunRecord({ taskId: task.id, role: request.role, adapter: adapter.name,
+        automatic: options.automatic,
         baseCommit: request.role === "qa" ? request.targetCommit ?? task.headCommit : null,
         requestKey: request.idempotencyKey, requestHash,
         allowedTaskStatuses: request.role === "coding" ? ["READY", "ACTION_READY"] :
@@ -987,14 +1010,14 @@ export class SupervisorDaemon {
     this.assertStartupState(runId);
   }
 
-  private spawnRun(input: ReturnType<typeof RunSpawnInputSchema.parse>, options: { reservationToken?: string } = {}): Promise<AgentRunRecord> {
+  private spawnRun(input: ReturnType<typeof RunSpawnInputSchema.parse>, options: { reservationToken?: string; automatic?: boolean } = {}): Promise<AgentRunRecord> {
     if (input.role === "prep") return this.prepareTask(TaskPrepareInputSchema.parse(input), options);
     if (input.role === "qa") return this.submitQa(QaSubmitInputSchema.parse(input), options).then((result) => result.agentRun);
     return this.admitRun(input, input,
       (runId) => this.startActionRun(input, { runId, reservationToken: runId }), options);
   }
 
-  private async submitQa(input: ReturnType<typeof QaSubmitInputSchema.parse>, options: { reservationToken?: string } = {}): Promise<QaSubmitOutput> {
+  private async submitQa(input: ReturnType<typeof QaSubmitInputSchema.parse>, options: { reservationToken?: string; automatic?: boolean } = {}): Promise<QaSubmitOutput> {
     const agentRun = await this.admitRun({ ...input, role: "qa", createWorktree: true }, input,
       (runId) => this.startQaRun(input, runId).then((result) => result.agentRun), options);
     const qaRun = this.service.getQARunByAgentRunId(agentRun.id);
@@ -1258,6 +1281,20 @@ export class SupervisorDaemon {
       });
       const actionInput = inputSnapshot ? prepareActionInput(this.service, run.id, inputSnapshot, workspace) : null;
       if (actionInput) env["ISSUEQ_ACTION_INPUT_PATH"] = actionInput.manifestPath;
+      const qa = input.role === "repair" && task.currentQaRunId ? this.service.getQARun(task.currentQaRunId) : null;
+      if (input.role === "repair" && run.automatic && (!qa || qa.targetCommit !== task.headCommit || qa.reportedVerdict !== "FAILED")) {
+        throw new IssueQError("INVALID_STATE_TRANSITION", "Automatic Repair requires authoritative failed QA for this commit", { taskId: task.id });
+      }
+      const repairInput = input.role === "repair" && baseCommit ? RepairInputManifestSchema.parse({
+        runId: run.id, taskId: task.id, targetCommit: baseCommit, qaRunId: qa?.id ?? null,
+        qaReport: qa?.report ?? { verdict: "FAILED", summary: qa?.summary ?? "Manual repair requested" },
+        acceptanceCriteria: task.acceptanceCriteria,
+      }) : undefined;
+      if (repairInput) {
+        const repairPath = path.join(this.service.paths.artifactsDir, `${run.id}.repair-input.json`);
+        fs.writeFileSync(repairPath, JSON.stringify(repairInput));
+        env["ISSUEQ_REPAIR_INPUT_PATH"] = repairPath;
+      }
 
       if (inputSnapshot?.kind === "dependency_input") {
         const rootCommit = inputSnapshot.manifest.metadata?.["rootCommit"] as string;
@@ -1275,6 +1312,7 @@ export class SupervisorDaemon {
         baseCommit,
         snapshotId: inputSnapshot?.id,
         actionInput: actionInput?.manifest,
+        repairInput,
         instructions: input.instructions,
         timeoutMs: input.timeoutMs,
         logPath,
@@ -1428,8 +1466,8 @@ export class SupervisorDaemon {
       outcome.preparation = { baseSnapshotId: entry.baseSnapshotId!, manifest: { ...manifest, snapshotId: entry.baseSnapshotId! } };
     } else if (entry.role === "qa" && entry.qaRunId) {
       const report = status === "TIMEOUT" ? null : this.readStructuredQAReport(entry.qaReportPath);
-      const verdict: QAVerdict = status === "TIMEOUT" ? "INCONCLUSIVE" : report?.verdict ?? (res.exitCode === 0 ? "PASSED" : "FAILED");
-      outcome.qa = { qaRunId: entry.qaRunId, verdict, summary: report?.summary || res.summary, reportPath: report ? entry.qaReportPath : null };
+      const verdict: QAVerdict = status === "TIMEOUT" ? "INCONCLUSIVE" : report?.verdict ?? (current.automatic ? "INCONCLUSIVE" : res.exitCode === 0 ? "PASSED" : "FAILED");
+      outcome.qa = { qaRunId: entry.qaRunId, verdict, summary: report?.summary || res.summary, reportPath: report ? entry.qaReportPath : null, ...(report ? { report } : {}) };
     }
     outcome = this.service.stageRunFinalization({ ...outcome, capturePending: false });
     this.service.applyRunFinalization(entry.runId);
@@ -1490,8 +1528,31 @@ export class SupervisorDaemon {
   }
 
   private async cancelRun(runId: string): Promise<AgentRunRecord> {
+    const run = this.service.getRun(runId);
+    const workflow = this.service.loadConfig().workflow;
+    if (!isTerminalAgentRunStatus(run.status) && (workflow.autoQa || workflow.autoRepair)) this.service.pauseTaskAutomation(run.taskId);
     await this.interruptRun(runId, "CANCELLED", "Cancelled by user request", "run_cancelled");
     return this.service.getRun(runId);
+  }
+
+  private async reconcileStaleQaWorkers(): Promise<void> {
+    for (const entry of this.activeRuns.values()) {
+      if (entry.role !== "qa" || !entry.qaRunId || !this.service.getRun(entry.runId).automatic) continue;
+      const qa = this.service.getQARun(entry.qaRunId);
+      const task = this.service.getTask(entry.taskId);
+      if (qa.status === "STALE" || task.headCommit !== qa.targetCommit || task.currentQaRunId !== qa.id) {
+        await this.interruptRun(entry.runId, "CANCELLED", "Automatic QA was superseded", "qa_superseded");
+      }
+    }
+  }
+
+  private assertAutomaticQaInput(runId: string, qaRunId: string): void {
+    if (!this.service.getRun(runId).automatic) return;
+    const qa = this.service.getQARun(qaRunId);
+    const task = this.service.getTask(qa.taskId);
+    if (task.headCommit !== qa.targetCommit || task.currentQaRunId !== qa.id || qa.status === "STALE") {
+      throw new IssueQError("INVALID_STATE_TRANSITION", "Automatic QA input changed before execution", { runId, qaRunId });
+    }
   }
 
   private async startQaRun(
@@ -1594,7 +1655,8 @@ export class SupervisorDaemon {
         this.service.updateCompletionQaStatus(input.taskId, "RUNNING", targetCommit);
       }
 
-      await handle.activate?.(() => this.assertStartupState(run.id));
+      this.assertAutomaticQaInput(run.id, qaRun.id);
+      await handle.activate?.(() => { this.assertStartupState(run.id); this.assertAutomaticQaInput(run.id, qaRun.id); });
       this.assertStartupState(run.id);
       const entry: ActiveRunEntry = {
         runId: run.id,

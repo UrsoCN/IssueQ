@@ -275,6 +275,8 @@ Scheduler 以事件驱动 + 定时 Tick（例如每 1s）运行，完全确定�
 
 - **QA 版本门禁（Review R4）**：每个 QARun 有持久化 attempt 和 reportedVerdict，Task 记录当前有效 QA。只有 targetCommit = 当前 headCommit 且 attempt 有效时，结果才更新 Task 和当前 Completion；旧提交、Repair 前 QA 或过期 attempt 记为 STALE，保留历史 verdict。更新 head 时撤销旧 QA；报告缺失或损坏按退出码回退，有效结构化报告优先于退出码，超时 / 取消 / runtime error 记 INCONCLUSIVE。
 
+- **可选自动 QA / Repair（M3.1 / M3.2 / M3.4）**：默认关闭，由 Scheduler 共用原子准入、角色槽位和真实 Worktree 配额派发；Task 持久化暂停、Repair 轮数、QA 基础设施重试与指数退避。Repair 在认领时原子消费预算，成功提交也不清空循环次数；自动 QA 缺失 / 非法报告必须 INCONCLUSIVE，不凭退出码通过。完整 QA 缺陷随终结意图和 QA 投影持久化，并通过 `ISSUEQ_REPAIR_INPUT_PATH` 绑定 Repair 的任务 / 目标提交。用户取消暂停后续自动调度，daemon 停止不暂停，STALE 自动 QA 取消不影响新版本预算；显式 reset 要求无活跃 Worker且不绕过其他阻塞。上游版本变化的下游结果保护另见 TODO M3.3。
+
 - **Git Ref 锚定与 Worktree GC**：
   - Worker 在 detached HEAD Worktree 中产出的 Commit 若在 Worktree 清理后无引用指向，会被 `git gc` 回收。
   - 每次捕获到新 `outputCommit` 后，`@issueq/git` 自动写入内部引用 `refs/issueq/runs/<runId>`（并更新任务最新指针 `refs/issueq/tasks/<taskId>`），确保 Worktree 安全清理后 Commit 依然永久可寻址；待任务 `DONE` 或 `CANCELLED` 后由 GC 策略统一回收过期 Worktree 与临时 ref。
@@ -455,4 +457,4 @@ IssueQ/
 | **Phase 6** | 推测优化与基准评测 | Speculative Budget、返工成本模型、取消/回收、四组策略对比实验 | 用真实指标验证推测并行收益大于认知/返工成本 |
 | **生态扩展** | 跨宿主封装（按需穿插） | `packages/mcp`、`packages/dsh-plugin`、Harness Hooks 模板 | 零核心逻辑改动完成 MCP / 插件封装 |
 
-> **演进顺序说明**：Phase 0 → Phase 1 为必经地基。Phase 1 完成后可根据阶段目标灵活调整推进顺序：若优先验证「CPU 乱序 + RCU 推测准备」核心架构理念，按 Phase 2 → 3 → 4 → 5 推进；若优先在日常开发中尽早形成完整工程闭环，可将 Phase 4（基础 QA/Repair）与 Phase 5（基础安全集成）前置到 Phase 2 之前。
+> **0.4 后的实施顺序（2026-12-06）**：保留 Phase 编号描述能力，Milestone 按交付目标重新划分：Milestone 3 优先完成 Phase 4 的自动 QA/Repair、独立循环预算、取消恢复与下游结果版本有效性；Milestone 4 完成 Phase 5 的隔离候选、CI、版本绑定审批和可恢复交付；Milestone 5 完成 Phase 3 的产物级依赖、选择性失效与局部重算。Phase 6 的端到端测量贯穿上述阶段，动态推测预算在对照数据基础上实现。具体未完成任务见 `TODO.md`，完成记录归档到 `RELEASE_NOTE.md`。

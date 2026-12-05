@@ -23,7 +23,7 @@ describe("Durable CLI verdict recovery", () => {
       import { SupervisorDaemon, AdapterRegistry, CliAgentAdapter } from ${JSON.stringify(runtimeModule)};
       const adapters = new AdapterRegistry();
       adapters.register(new CliAgentAdapter({ name: "json-review", command: process.execPath,
-        args: ["-e", 'console.log(JSON.stringify({verdict:"FAILED",summary:"test failure"}))'],
+        args: ["-e", 'console.log(JSON.stringify({verdict:"FAILED",summary:"test failure",defects:[{message:"Durable failure"}],details:{failedTests:1}}))'],
         stdinMode: "none", outputFormat: "json", capabilities: ["qa"] }));
       const daemon = new SupervisorDaemon({ repoRoot: ${JSON.stringify(repo)}, adapters, scheduler: { enabled: false } });
       await daemon.start();
@@ -39,7 +39,7 @@ describe("Durable CLI verdict recovery", () => {
     const qa = service.listQARuns({ taskId: "A" })[0]!;
     const daemon = new SupervisorDaemon({ repoRoot: repo, scheduler: { enabled: false } });
     scope.defer(() => daemon.stop()); await daemon.start();
-    expect(service.getQARun(qa.id)).toMatchObject({ status: "FAILED", reportedVerdict: "FAILED" });
+    expect(service.getQARun(qa.id)).toMatchObject({ status: "FAILED", reportedVerdict: "FAILED", report: { defects: [{ message: "Durable failure" }], details: { failedTests: 1 } } });
     expect(service.getTask("A").status).toBe("QA_FAILED");
   });
 });

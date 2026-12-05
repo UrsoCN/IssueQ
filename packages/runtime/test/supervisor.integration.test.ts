@@ -332,6 +332,8 @@ describe("@issueq/runtime", () => {
            console.log(JSON.stringify({
              summary: "CLI agent reviewed: " + input.trim(),
              verdict: "FAILED",
+             defects: [{ file: "auth.ts", message: "Missing authorization check" }],
+             details: { failedTests: 1 },
              tokenUsage: { input: 120, output: 45 }
            }));`,
         ],
@@ -360,6 +362,7 @@ describe("@issueq/runtime", () => {
       );
       expect(finishedQa.status).toBe("FAILED");
       expect(finishedQa.summary).toContain("Check auth invariants");
+      expect(finishedQa.report).toMatchObject({ defects: [{ file: "auth.ts", message: "Missing authorization check" }], details: { failedTests: 1 } });
 
       const taskAfter = await client.call<TaskRecord>("task.get", {
         taskId: task.id,

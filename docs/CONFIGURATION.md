@@ -17,3 +17,33 @@ pnpm issueq config show --json
 配额必须为有限非负整数，0 表示暂停新增占用；降低配额不取消已运行的 Worker。心跳间隔必须小于租约时间。CLI Adapter 名称不能重复或占用 `mock` / `shell`；`defaultAdapter` 必须已定义。
 
 修改配置后先运行 `config validate`。运行中的非法配置不会被默认值替代；相关操作返回明确错误，修复文件后重试。需要重启的改动通过 `daemon stop` 后的下一次异步命令自动拉起 daemon 生效。
+
+## 自动 QA / Repair（显式启用）
+
+`workflow.autoQa` 和 `workflow.autoRepair` 默认均为 `false`，兼容 0.4 的手动流程。启用后，运行中的 Scheduler 分别派发 `QA_PENDING` 的 QA 和 `QA_FAILED` 的 Repair。可分别指定 `qaAdapter` / `repairAdapter`，省略时使用默认 Adapter；对应 Adapter 必须具备角色能力。Shell 必须显式配置对应的 `qaInstructions` / `repairInstructions`，其他 Adapter 可使用默认指令。
+
+```json
+{
+  "workflow": {
+    "autoQa": true,
+    "autoRepair": true,
+    "maxRepairAttempts": 2,
+    "maxQaInfraRetries": 2,
+    "retryBackoffMs": 1000,
+    "maxBackoffMs": 60000
+  }
+}
+```
+
+Repair 轮数在原子认领 Run 时递增，成功创建提交也不重置；达到上限且 QA 仍失败则阻塞。QA 基础设施重试独立计数：上例允许首次 QA 加两次重试；`INCONCLUSIVE`、缺失 / 非法自动 QA 报告消耗此预算，用户取消或优雅停止不消耗。新的任务提交或有效 QA 结论重置 QA 基础设施计数，不重置 Repair 轮数。重试采用有上限的指数退避，与执行 `maxRetries` 分离。以上设置均需重启 daemon 生效。
+
+```bash
+pnpm issueq task automation <taskId> pause --json
+pnpm issueq task automation <taskId> resume --json
+pnpm issueq task automation <taskId> reset --json
+pnpm issueq status --json
+```
+
+`pause` 只暂停新调度，不中断当前 Worker；`run cancel` 会同时暂停该任务的自动化。`resume` 保留预算与退避，耗尽预算时须显式 `reset`。`reset` 要求无活跃 Worker，清空重试与阻塞并恢复自动化，但不解除其他原因的 `BLOCKED`。终态 Task 不支持重启。状态的 `automation` 列表给出暂停、计数、下一次尝试和预算阻塞；容量原因见 `scoreboard.backpressureReasons` 与 `storage`。容量不足只等待，不消耗循环预算。
+
+Repair 的 `ISSUEQ_REPAIR_INPUT_PATH` 包含持久化完整缺陷及验收标准；详见 `skills/issueq-repair/SKILL.md`。自动化尚不包含集成交付；上游变更导致下游结果失效的保护仍按 TODO 的 M3.3 推进。

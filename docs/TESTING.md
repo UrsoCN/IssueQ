@@ -15,6 +15,7 @@ IssueQ 的确定性规则通过快速测试驱动开发，SQLite、Git 和进程
 将纯状态转换、DAG 算法、优先级和资源配额放在单元测试中；事务、快照持久化和 runtime 协作放在集成测试中。CLI E2E 保留完整主流程、错误信封和崩溃恢复，用于验证构建产物及跨进程行为。
 
 QA 回归测试遵循 `DESIGN.md` 的现有契约：优先使用有效结构化报告，缺失或无效报告时回退到退出码；超时、取消、崩溃等无法得到有效结论的情况记录 `INCONCLUSIVE`。
+显式启用的自动 QA 要求有效结构化报告；报告缺失或非法时即使退出码为 0 也记 `INCONCLUSIVE`，使用独立基础设施重试预算。手动 QA 保留退出码回退兼容性。完整 `defects` / `details` 从报告文件或 CLI stdout 持久化，崩溃恢复不丢失缺陷。
 有效结构化 verdict 在与非零进程退出码冲突时仍优先；AgentRun 保留真实退出状态。QA 更新 Task / Completion 前还必须匹配当前 headCommit 与有效 attempt，过期 QA 记为 STALE 并保留 reportedVerdict。模拟 QA_PENDING 的 fixture 必须显式设置被验证的 headCommit。
 
 ## 日常开发循环
@@ -97,3 +98,7 @@ node scripts/agent-smoke.mjs --platform deepseek-harness
 - `maintenance.integration.test.ts` 验证诊断、保留目录容量、受 pin / Artifact / 未提交修改保护的 GC 和幂等清理。`action-input` / `action-artifacts` 用真实文件证明下游消费上游输入和 Prep 产物。
 
 0.4 的受验证运行平台是 **Linux / Node >=22**。macOS 尚未纳入发布门禁，Windows 不支持同等进程组恢复保证；不将未实测平台列为通过。
+
+### 自动 QA / Repair 首批回归
+
+`automation.unit` / `automation.integration` 验证独立预算、退避、原子认领回滚、重放及暂停 / 重置约束。`automatic-workflow.integration` 验证完整循环、持续缺陷、非法报告、取消与多次恢复、旧 QA 取消、保留工作区容量和 Repair 实际消费持久化缺陷。CLI E2E 验证在线 / 离线状态与控制；`qa-crash.e2e` 在真实 SIGKILL 后验证 stdout 的缺陷与详细证据完整恢复。下游结果版本变化的完整闭环验收仍待 M3.3 / M3.5。

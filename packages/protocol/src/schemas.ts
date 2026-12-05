@@ -41,7 +41,23 @@ export type DaemonStatusOutput = z.infer<typeof DaemonStatusOutputSchema>;
 
 // --- Tasks ---
 
+export const TaskAutomationStateSchema = z.object({
+  paused: z.boolean(),
+  repairAttempts: z.number().int().nonnegative(),
+  qaInfraRetries: z.number().int().nonnegative(),
+  nextAttemptAt: z.string().nullable(),
+  blockedReason: z.string().nullable(),
+});
+export type TaskAutomationState = z.infer<typeof TaskAutomationStateSchema>;
+
+export const TaskAutomationStatusSchema = TaskAutomationStateSchema.extend({
+  taskId: z.string(),
+  status: TaskStatusSchema,
+});
+export type TaskAutomationStatus = z.infer<typeof TaskAutomationStatusSchema>;
+
 export const TaskRecordSchema = z.object({
+  automation: TaskAutomationStateSchema.optional(),
   currentQaRunId: z.string().nullable().optional(),
   id: z.string(),
   title: z.string(),
@@ -92,6 +108,12 @@ export const TaskUpdateInputSchema = z.object({
   assignedWorktree: z.string().nullable().optional(),
 });
 export type TaskUpdateInput = z.infer<typeof TaskUpdateInputSchema>;
+
+export const TaskAutomationInputSchema = z.object({
+  taskId: z.string().min(1),
+  operation: z.enum(["pause", "resume", "reset"]),
+});
+export type TaskAutomationInput = z.infer<typeof TaskAutomationInputSchema>;
 
 // --- Task Dependencies (DAG) ---
 
@@ -148,6 +170,7 @@ export type TaskDependencyCheckOutput = z.infer<
 export const RunErrorSchema = z.object({ code: ErrorCodeSchema, message: z.string(), details: z.record(z.unknown()).optional() });
 
 export const AgentRunRecordSchema = z.object({
+  automatic: z.boolean().optional(),
   error: RunErrorSchema.nullable().optional(),
   id: z.string(),
   taskId: z.string(),
@@ -200,6 +223,7 @@ export type RunWaitInput = z.infer<typeof RunWaitInputSchema>;
 // --- QA Runs ---
 
 export const QARunRecordSchema = z.object({
+  report: z.lazy(() => QAReportSchema).nullable().optional(),
   attempt: z.number().int().positive().default(1),
   reportedVerdict: z.enum(["PASSED", "FAILED", "INCONCLUSIVE"]).nullable().default(null),
   id: z.string(),
@@ -233,6 +257,16 @@ export const QAReportSchema = z.object({
   details: z.record(z.unknown()).optional(),
 });
 export type QAReport = z.infer<typeof QAReportSchema>;
+
+export const RepairInputManifestSchema = z.object({
+  runId: z.string().min(1),
+  taskId: z.string().min(1),
+  targetCommit: z.string().min(1),
+  qaRunId: z.string().nullable(),
+  qaReport: QAReportSchema,
+  acceptanceCriteria: z.array(z.string()),
+});
+export type RepairInputManifest = z.infer<typeof RepairInputManifestSchema>;
 
 export const QaSubmitInputSchema = z.object({
   idempotencyKey: z.string().min(1).max(200).optional(),
@@ -277,6 +311,19 @@ export type CliAdapterTemplate = z.infer<typeof CliAdapterTemplateSchema>;
 export type CliAdapterTemplateInput = z.input<typeof CliAdapterTemplateSchema>;
 
 const quota = z.number().finite().int().nonnegative();
+export const WorkflowConfigSchema = z.object({
+  autoQa: z.boolean().default(false),
+  autoRepair: z.boolean().default(false),
+  maxRepairAttempts: quota.default(2),
+  maxQaInfraRetries: quota.default(2),
+  retryBackoffMs: quota.default(1_000),
+  maxBackoffMs: quota.default(60_000),
+  qaAdapter: z.string().min(1).optional(),
+  repairAdapter: z.string().min(1).optional(),
+  qaInstructions: z.string().default(""),
+  repairInstructions: z.string().default(""),
+}).strict();
+export type WorkflowConfig = z.infer<typeof WorkflowConfigSchema>;
 export const SchedulerConfigSchema = z.object({
   enabled: z.boolean().default(false), tickIntervalMs: z.number().finite().int().min(50).default(500),
   requireQaForDependencies: z.boolean().default(false), downstreamWeight: z.number().finite().nonnegative().default(15),
@@ -293,6 +340,7 @@ export const IssueQConfigSchema = z.object({
   heartbeatIntervalMs: z.number().finite().int().min(100).default(5_000),
   scheduler: SchedulerConfigSchema.default({}), cliAdapters: z.array(CliAdapterTemplateSchema.strict()).default([]),
   retention: z.object({ worktreeMs: quota.default(86_400_000), refMs: quota.default(604_800_000) }).strict().default({}),
+  workflow: WorkflowConfigSchema.default({}),
 }).strict().superRefine((config, ctx) => {
   if (config.heartbeatIntervalMs >= config.leaseMs) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["heartbeatIntervalMs"], message: "must be less than leaseMs" });
   const names = new Set(["mock", "shell"]);
@@ -304,6 +352,14 @@ export const IssueQConfigSchema = z.object({
     }
   });
   if (!names.has(config.defaultAdapter)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["defaultAdapter"], message: "must name a built-in or configured CLI adapter" });
+  if (config.workflow.maxBackoffMs < config.workflow.retryBackoffMs) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["workflow", "maxBackoffMs"], message: "must be at least retryBackoffMs" });
+  for (const role of ["qa", "repair"] as const) {
+    const adapter = config.workflow[`${role}Adapter`] ?? config.defaultAdapter;
+    if (!names.has(adapter)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["workflow", `${role}Adapter`], message: "must name a built-in or configured CLI adapter" });
+    if ((role === "qa" ? config.workflow.autoQa : config.workflow.autoRepair) && adapter === "shell" && !config.workflow[`${role}Instructions`].trim()) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["workflow", `${role}Instructions`], message: "automatic Shell workers require explicit instructions" });
+    const template = config.cliAdapters.find(item => item.name === adapter);
+    if (template?.capabilities && !template.capabilities.includes(role) && (role === "qa" ? config.workflow.autoQa : config.workflow.autoRepair)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["workflow", `${role}Adapter`], message: `adapter must support ${role}` });
+  }
 });
 export type IssueQConfig = z.infer<typeof IssueQConfigSchema>;
 export const ConfigStatusSchema = z.object({
@@ -450,6 +506,7 @@ export const GcOutputSchema = z.object({ apply: z.boolean(), candidates: z.array
 export type GcOutput = z.infer<typeof GcOutputSchema>;
 
 export const WorkflowStatusOutputSchema = z.object({
+  automation: z.array(TaskAutomationStatusSchema).optional(),
   diagnostics: z.array(DiagnosticRecordSchema),
   dependencyBlockers: z.array(TaskDependencyCheckOutputSchema),
   storage: StorageStatusSchema,
@@ -649,7 +706,7 @@ export const RunFinalizationSchema = z.object({
   requireQaForDependencies: z.boolean().default(false),
   snapshot: SnapshotCreateInputSchema.optional(),
   preparation: z.object({ baseSnapshotId: z.string(), manifest: PreparationReportSchema }).optional(),
-  qa: z.object({ qaRunId: z.string(), verdict: QAVerdictSchema, summary: z.string(), reportPath: z.string().nullable().optional() }).optional(),
+  qa: z.object({ qaRunId: z.string(), verdict: QAVerdictSchema, summary: z.string(), reportPath: z.string().nullable().optional(), report: QAReportSchema.optional() }).optional(),
 });
 export type RunFinalization = z.infer<typeof RunFinalizationSchema>;
 export type RunFinalizationInput = z.input<typeof RunFinalizationSchema>;

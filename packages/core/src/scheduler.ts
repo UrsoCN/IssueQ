@@ -5,6 +5,7 @@ import type {
 } from "@issueq/protocol";
 import type { DependencyCheckerOptions } from "./dag.js";
 import type { IssueQService } from "./service.js";
+import { automaticTaskEligible } from "./automation.js";
 
 export interface PriorityCalculatorOptions {
   downstreamWeight?: number;
@@ -135,7 +136,8 @@ export class IssueQueue {
       }
     }
 
-    const candidates = service.listSchedulingTasks(["ACTION_READY", "READY", "REPREPARING", ...(speculativePrepEnabled ? ["BACKLOG" as const] : [])]);
+    const candidates = service.listSchedulingTasks(["ACTION_READY", "READY", "REPREPARING", ...(speculativePrepEnabled ? ["BACKLOG" as const] : []),
+      ...(config.workflow.autoQa ? ["QA_PENDING" as const] : []), ...(config.workflow.autoRepair ? ["QA_FAILED" as const] : [])]);
     const actionCandidates = candidates.filter((task) => task.status === "ACTION_READY" || task.status === "READY");
     const reprepareCandidates = candidates.filter((task) => task.status === "REPREPARING");
     const backlogCandidates = speculativePrepEnabled
@@ -149,7 +151,7 @@ export class IssueQueue {
 
     // 1. Coding candidates (action deps met)
     for (const task of actionCandidates) {
-      if (activeTaskIds.has(task.id) || addedTaskIds.has(task.id)) continue;
+      if (activeTaskIds.has(task.id) || addedTaskIds.has(task.id) || task.automation?.paused) continue;
       if (!checker.areActionDependenciesMet(task.id)) continue;
 
       const downstreamFanout = fanoutMap.get(task.id) ?? 0;
@@ -179,7 +181,7 @@ export class IssueQueue {
 
     // 2. Urgent reprepare candidates (invalidated after validation, need fresh prep)
     for (const task of reprepareCandidates) {
-      if (activeTaskIds.has(task.id) || addedTaskIds.has(task.id)) continue;
+      if (activeTaskIds.has(task.id) || addedTaskIds.has(task.id) || task.automation?.paused) continue;
       if (!checker.checkTask(task.id, "prep").satisfied) continue;
 
       const downstreamFanout = fanoutMap.get(task.id) ?? 0;
@@ -212,7 +214,7 @@ export class IssueQueue {
     if (speculativePrepEnabled) {
       const specCandidates = [...actionCandidates, ...backlogCandidates];
       for (const task of specCandidates) {
-        if (activeTaskIds.has(task.id) || addedTaskIds.has(task.id)) continue;
+        if (activeTaskIds.has(task.id) || addedTaskIds.has(task.id) || task.automation?.paused) continue;
         if (!task.speculativeAllowed) continue;
         if (task.status !== "READY" && task.status !== "BACKLOG") continue;
         if (checker.areActionDependenciesMet(task.id)) continue;
@@ -242,6 +244,16 @@ export class IssueQueue {
           },
         });
       }
+    }
+
+    for (const task of candidates) {
+      if (activeTaskIds.has(task.id) || addedTaskIds.has(task.id) || !automaticTaskEligible(task, config.workflow, nowMs)) continue;
+      const role = task.status === "QA_PENDING" ? "qa" : "repair";
+      const breakdown = calculator.scoreTask({ task, role, downstreamFanout: fanoutMap.get(task.id) ?? 0, nowMs });
+      addedTaskIds.add(task.id);
+      items.push({ createdAt: task.createdAt, item: { taskId: task.id, title: task.title, status: task.status, role,
+        basePriority: breakdown.basePriority, downstreamFanout: breakdown.downstreamFanout, waitSeconds: breakdown.waitSeconds,
+        score: breakdown.score, reason: `automatic ${breakdown.reason}` } });
     }
 
     items.sort((a, b) => {

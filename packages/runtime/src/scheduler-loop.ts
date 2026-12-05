@@ -143,6 +143,7 @@ export class SchedulerLoop {
 
     try {
       const config = this.service.loadConfig();
+      this.service.reconcileAutomationBudgets();
       this.refreshResources?.();
       this.scoreboard.updateLimits({
         concurrency: config.concurrency,

@@ -271,6 +271,19 @@ const MIGRATIONS: readonly Migration[] = [
     name: "010_dependency_event_index",
     sql: `CREATE INDEX idx_events_type_seq ON events(type, seq);`,
   },
+  {
+    version: 11,
+    name: "011_automatic_workflow",
+    sql: `
+      ALTER TABLE tasks ADD COLUMN automation_paused INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE tasks ADD COLUMN repair_attempts INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE tasks ADD COLUMN qa_infra_retries INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE tasks ADD COLUMN next_attempt_at TEXT;
+      ALTER TABLE tasks ADD COLUMN automation_blocked_reason TEXT;
+      ALTER TABLE agent_runs ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE qa_runs ADD COLUMN report_json TEXT;
+    `,
+  },
 ];
 
 export type IssueQDatabase = Database.Database;

@@ -21,8 +21,10 @@ IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU
   - 运行时层 `@issueq/runtime`（`SupervisorDaemon` 单例锁、Unix Domain Socket JSON-RPC 服务、事件驱动 + 周期 Tick `SchedulerLoop`、自动 RCU Snapshot 发布与两阶段 Preparation/Validation 调度联动、独立 QA Worktree 评审闭环、租约心跳与超时强杀、重启期孤儿进程 `SIGTERM -> SIGKILL` 崩溃恢复、`DaemonClient`、`MockAdapter` / `ShellAdapter` / `CliAgentAdapter`）
   - 命令行层 `@issueq/cli`（`init` / `status` / `daemon` / `task`（含 `dep` / `prepare` / `validate`） / `scheduler` / `snapshot` / `artifact` / `run`（含 `wait`） / `qa` / `event`，支持自动拉起后台 Daemon、运行期 RPC 写路由与 `--json` 结构化输出）
   - 跨 Harness Skills（`skills/issueq-planner`、`skills/issueq-preparation`、`skills/issueq-worker`、`skills/issueq-review`）
-- **下一阶段（Milestone 3 — Phase 3 ~ Phase 6，详见 `TODO.md`）**：
-  - Artifact DAG 与选择性失效（Phase 3）、QA/Repair 自动闭环（Phase 4）、Integration Queue 与安全交付（Phase 5）、推测优化与对照实验（Phase 6）
+- **实施顺序（详见 `TODO.md`）**：
+  - Milestone 3：自动 QA/Repair 与下游结果版本保护；Milestone 4：安全集成与交付；Milestone 5：Artifact DAG 与局部重算，测量先于动态推测优化。
+
+开发分支已增加可选自动 QA/Repair、任务级暂停 / 恢复 / 预算重置、持久化缺陷与 Repair 输入；默认不启用。配置与控制语义见 `docs/CONFIGURATION.md`，Repair 指南见 `skills/issueq-repair/SKILL.md`。完整 Milestone 3 尚未发布。
 
 ---
 

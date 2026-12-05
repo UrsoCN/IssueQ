@@ -62,6 +62,18 @@ async function stopTestDaemon(repo: string): Promise<void> {
 }
 
 describe("@issueq/cli cross-process E2E", () => {
+  it("persists Task automation controls and exposes them in online and offline status", async () => {
+    const repo = await makeTempGitRepo();
+    const run = (args: string[]) => runCliJson([...args, "--cwd", repo, "--json"]);
+    await run(["init"]);
+    await run(["task", "create", "--id", "CONTROL", "--title", "Control task"]);
+    expect((await run(["task", "automation", "CONTROL", "pause"])).body).toMatchObject({ ok: true, data: { automation: { paused: true } } });
+    expect((await run(["status"])).body).toMatchObject({ ok: true, data: { automation: [{ taskId: "CONTROL", paused: true, repairAttempts: 0, qaInfraRetries: 0, nextAttemptAt: null, blockedReason: null }] } });
+    await run(["daemon", "stop"]);
+    expect((await run(["status"])).body).toMatchObject({ ok: true, data: { daemon: { running: false }, automation: [{ taskId: "CONTROL", paused: true }] } });
+    expect((await run(["task", "automation", "CONTROL", "resume"])).body).toMatchObject({ ok: true, data: { automation: { paused: false } } });
+  });
+
   it("exposes validated offline/online configuration and GC preview/apply through the CLI", async () => {
     const repo = await makeTempGitRepo();
     const run = (args: string[], expectFailure = false) => runCliJson([...args, "--cwd", repo, "--json"], { expectFailure });

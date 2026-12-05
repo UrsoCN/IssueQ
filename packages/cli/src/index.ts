@@ -20,6 +20,7 @@ import {
   IssueQError,
   RunWaitInputSchema,
   TaskStatusSchema,
+  TaskAutomationInputSchema,
   type AgentRunRecord,
   type ArtifactRecord,
   type DaemonStatusOutput,
@@ -180,6 +181,7 @@ export function createProgram(): Command {
             scoreboard.syncFromActiveRuns(activeRuns, service.paths.repoRoot);
             refreshWorktreeAccounting(service, scoreboard);
             status = {
+              automation: service.getTaskAutomationStatus(),
               diagnostics: service.listDiagnostics(),
               dependencyBlockers: service.getDependencyBlockers({ requireQaForDependencies: cfg.scheduler.requireQaForDependencies }),
               storage: await getStorageStatus(service),
@@ -503,6 +505,18 @@ export function createProgram(): Command {
         },
       ),
     );
+
+  task.command("automation")
+    .argument("<taskId>", "Task ID")
+    .argument("<operation>", "pause, resume or reset")
+    .description("Control automatic dispatch or explicitly reset retry budgets")
+    .action(runAction(async (taskId: string, operation: string) => {
+      const globals = getGlobalOpts();
+      const payload = TaskAutomationInputSchema.parse({ taskId, operation });
+      const repoRoot = await detectWorkspaceRoot(globals.cwd);
+      const client = await ensureDaemonRunning(repoRoot);
+      printSuccess(await client.call<TaskRecord>("task.automation", payload), globals);
+    }));
 
   task
     .command("prepare")

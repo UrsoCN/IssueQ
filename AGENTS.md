@@ -8,9 +8,9 @@ IssueQ is a local-first, cross-harness, asynchronous out-of-order multi-agent ex
 
 Refer to `DESIGN.md` for the full architecture specification, `TODO.md` for current milestone progress, and `docs/面向Coding_Agent的异步乱序多Agent执行引擎.md` for the original conceptual design.
 
-## Current Status (0.4 / P1 and P2 Review Complete)
+## Current Status (0.4 baseline / Automatic Workflow in Development)
 
-The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order task scheduler)**, and **Phase 2 (two-phase Preparation/Action & RCU Snapshot)** across 5 TypeScript workspace packages, 4 `SKILL.md` guides, and 35 Vitest suites (166 tests covering contracts, scheduling, snapshots, actual Action inputs, durable result recovery, configuration, artifact dependencies, diagnostics, protected GC, upgrades, singleton competition, process groups, CLI E2E and release gating):
+The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order task scheduler)**, **Phase 2 (two-phase Preparation/Action & RCU Snapshot)** and opt-in automatic QA/Repair across 5 TypeScript workspace packages and 5 `SKILL.md` guides. The 0.4 release passed 35 Vitest suites / 166 tests; development adds workflow, control, budget and durable-defect regressions.
 
 - **Implemented (Milestone 0 — Tag `0.1`)**:
   - Zod protocol schemas, error/exit codes, QA report & CLI adapter config schemas (`@issueq/protocol`).
@@ -29,7 +29,8 @@ The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order 
   - Two-phase speculative scheduling (`PREPARING -> PREPARED -> WAITING_DEPENDENCY -> VALIDATING -> ACTION_READY / REPREPARING`) with `speculativePrepEnabled` & `speculativeBudget`, automatic validation on upstream completion, CLI `issueq snapshot`, `issueq artifact`, `issueq task prepare`, `issueq task validate`, and `skills/issueq-preparation/SKILL.md`.
 - **Review P1 R1–R6 complete**: task-specific validated Action inputs, atomic/idempotent admission, run-owned Snapshot pins, QA commit/attempt gating, fail-closed isolated Prep with durable artifacts, and migration 008 durable completion intents with atomic cross-entity projection and startup reconciliation. Shell/CLI workers use a PID-journaled bootstrap and post-persistence activation barrier.
 - **0.4 / Review P2 R7–R12 complete**: SHA-256-verified Action artifact manifests and refreshed deferred inputs; strict config and effective settings; unbounded scheduling candidates and batched/cached fanout; canonical paths and current valid artifact dependencies; persisted diagnostics, actual worktree capacity and protected retention GC; 0.3 upgrade / singleton / process-group regressions and CI release dry-run. Linux / Node >=22 is the verified runtime platform.
-- **Next milestone (Milestone 3 — Phase 3~6)**: Artifact DAG & selective invalidation, QA/Repair automatic loop, Integration Queue & safe delivery, and speculative optimization benchmarks (see `TODO.md`).
+- **Implementation order after 0.4**: Milestone 3 implements automatic QA/Repair and dependent-result validity; Milestone 4 adds safe integration and delivery; Milestone 5 adds Artifact DAG and selective reprepare. Workflow measurements span these milestones; dynamic speculative policies follow measured evidence (see `TODO.md`). Completed work is archived in `RELEASE_NOTE.md`, not retained as checked TODO entries.
+- **M3.1 / M3.2 / M3.4 development checkpoint**: opt-in automatic QA/Repair shares atomic admission and capacity checks; migration 011 persists separate loop budgets, pause/reset and full QA reports; Repair receives a commit-bound input manifest. Automatic QA requires a valid structured report. Dependent-result invalidation and whole-milestone failure acceptance remain unfinished; no Milestone 3 release tag yet.
 
 ## Common Commands
 
@@ -91,7 +92,7 @@ flowchart TB
 
 - **`@issueq/protocol`** (`packages/protocol/src/`): Single source of truth for Zod schemas (`schemas.ts`), domain enums (`enums.ts`: `TaskStatus`, `AgentRunStatus`, `QARunStatus`, `AgentRole`, `DependencyStage`, `ReadPolicy`, `EventType`, `ErrorCode`), `IssueQError` / `toIssueQError`, CLI exit-code mapping (`ERROR_EXIT_CODE`), JSON response envelopes (`okEnvelope` / `errEnvelope`), and JSON-RPC 2.0 frames (`envelope.ts`). Keep IO out of this package and keep Zod encapsulated here so callers/transports share one contract.
 - **`@issueq/core`** (`packages/core/src/`):
-  - Persistence (`db.ts`) uses synchronous `better-sqlite3` in WAL mode with `foreign_keys = ON`, `busy_timeout = 5000`, and ordered SQL migrations (`MIGRATIONS` array; currently `001_phase0_init`, `002_milestone1_completion_buffer`, and `003_milestone2_snapshots_artifacts_readsets`, followed by review migrations 004–010, with `events`, `tasks`, `task_dependencies`, `agent_runs`, `qa_runs`, `event_cursors`, `completion_buffer`, `snapshots`, `artifacts`, `read_sets`, `task_preparations`, `snapshot_pins`, `run_finalizations`).
+  - Persistence (`db.ts`) uses synchronous `better-sqlite3` in WAL mode with `foreign_keys = ON`, `busy_timeout = 5000`, and append-only SQL migrations 001–011, including review migrations 004–010 and 011 automatic-workflow budgets / QA reports, with `events`, `tasks`, `task_dependencies`, `agent_runs`, `qa_runs`, `event_cursors`, `completion_buffer`, `snapshots`, `artifacts`, `read_sets`, `task_preparations`, `snapshot_pins`, `run_finalizations`.
   - **Atomic Event Sourcing + Projection** (`service.ts`, `event-store.ts`): Every state mutation in `IssueQService` runs inside a single synchronous `db.transaction(...)` that appends to `events` (`EventStore`, supporting `idempotency_key` and named `event_cursors`) and updates the projection tables.
   - **Three orthogonal state machines** (`state-machine.ts`): `Task`, `AgentRun`, and `QARun` have independent transition tables enforced via `assert*Transition`. Phase 0/1 tasks may take the shortcut `READY -> ACTION_READY -> EXECUTING`; Phase 2+ expands through `PREPARING -> PREPARED -> WAITING_DEPENDENCY -> VALIDATING`.
   - **Out-of-order scheduling & speculative preparation primitives** (`dag.ts`, `scoreboard.ts`, `scheduler.ts`, `snapshot.ts`, `validator.ts`): `DependencyChecker` + cycle detection + transitive fanout counts, `ResourceScoreboard` concurrency/worktree/`speculativeBudget` quotas & backpressure reporting, deterministic `PriorityCalculator` + `IssueQueue`, RCU `SnapshotManager`, and conservative `SnapshotValidator`.
@@ -103,7 +104,7 @@ flowchart TB
   - Async RPCs (`run.spawn`, `qa.submit`) return immediately once the worker starts; completion callbacks asynchronously transition run state and append events.
   - Worker execution is abstracted behind `AgentAdapter` / `AdapterRegistry` (`adapter.ts`, handle-based `start(req) -> AgentRunHandle` with `MockAdapter` for deterministic tests and `ShellAdapter` for shell/CI commands).
 - **`@issueq/cli`** (`packages/cli/src/`): Thin Commander wrapper (`index.ts`, `bin.ts`, `daemon-launcher.ts`, `output.ts`) over `IssueQService` and `DaemonClient` (auto-spawning a detached `issueq daemon run` when invoking async daemon commands). Outputs structured JSON envelopes whenever `--json`, `ISSUEQ_OUTPUT=json`, or non-TTY stdout is detected. Never embed state-machine transitions, raw SQL, or Git commands inside CLI handlers.
-- **`skills/`**: Cross-harness `SKILL.md` workflow instructions (`issueq-planner`, `issueq-preparation`, `issueq-worker`, `issueq-review`) that teach agents how to invoke the CLI and respect role boundaries.
+- **`skills/`**: Cross-harness `SKILL.md` workflow instructions (`issueq-planner`, `issueq-preparation`, `issueq-worker`, `issueq-review`, `issueq-repair`) that teach agents how to invoke the CLI and respect role boundaries.
 
 ### Per-Repository State Layout
 

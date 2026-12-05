@@ -5,47 +5,35 @@
 
 ---
 
-## 已完成：0.4 工程 Review（2026-12-05）
+## 实施顺序与验收
 
-审查基线为 `e130ee0`（Tag `0.3`）；P1 / P2 已修复并固化行为回归，随 Tag `0.4` 发布。发布与升级说明见 `RELEASE_NOTE.md`。
+以 0.4 为基线，先完成自动工程闭环，再实现安全交付与认知产物优化。以下只保留未完成任务；完成后移入 `RELEASE_NOTE.md`。每项先固化行为回归，里程碑通过全量测试、覆盖率与 release 门禁后提交。
 
-### P1 — 状态与执行正确性（R1–R6）
+## Milestone 3 — 自动 QA / Repair（原 Phase 4）
 
-- [x] **R1 — Action 输入一致性**：Prep / 验证 / Action 共用按依赖闭包组合的任务输入，启动与执行授权时重验；覆盖真实文件消费、逆序完成、Repair 失效和组合冲突。
-- [x] **R2 — 原子准入与幂等启动**：全部入口统一认领、配额预留与请求幂等键；覆盖重复请求、Scheduler / RPC 竞争和启动失败回收。
-- [x] **R3 — 一次性终结与 Snapshot pin**：按 runId 持久化引用所有权，完成 / 取消 / 超时 / 恢复共用终结流程；覆盖多读者、晚到回调及反复释放。
-- [x] **R4 — QA 版本门禁**：仅当前提交与有效 attempt 能更新 Task / Completion，旧结果记 STALE；覆盖结果逆序、Repair 晚到和报告 / 退出码冲突。
-- [x] **R5 — Prep 失败关闭**：强制真实 Git Snapshot 与独立 Worktree，校验报告、读取哈希及只读边界，产物先归档再清理；无效输入或输出明确失败。
-- [x] **R6 — 原子结果与崩溃恢复**：持久化终结意图并单事务投影，PID 登记后才授权执行；真实 SIGKILL 回归覆盖启动、捕获、结果落库及重启重放。
+- [ ] **M3.3 — 下游结果版本有效性**：记录执行依赖版本；上游提交或依赖边变化后，未集成的执行中 / 已完成下游结果保守失效，阻止旧 QA 和旧结果交付，提供明确重做路径。
+- [ ] **M3.5 — 闭环验收**：有依赖任务自动 Coding → QA → Repair → Re-QA；覆盖持续缺陷、INCONCLUSIVE、配额竞争、取消、旧结果晚到、反复重启和真实进程故障窗口。
 
-### P2 — 完整工作流与可运维性（R7–R12）
+## Milestone 4 — 安全集成与交付（原 Phase 5）
 
-- [x] **R7 — Action 产物交付**：独立输入清单携带 SHA-256 复核的归档产物、assumptions 与刷新的 deferred 内容；覆盖 Prep 清理后消费、产物缺失与篡改。
-- [x] **R8 — 配置契约**：统一 Schema、字段错误与 `config validate / show`；配额热更新，其他配置重启生效，详见 `docs/CONFIGURATION.md`。
-- [x] **R9 — 完整调度与 DAG 性能**：消除 500 条候选截断，批量依赖检查与缓存 fanout；510 个阻塞任务回归及 1k / 10k 基准见 `benchmarks/README.md`。
-- [x] **R10 — 路径与产物依赖**：统一仓库相对路径及根边界；`requiredArtifactType` 检查当前版本的 VALID 产物，缺失或失效时返回阻塞原因。
-- [x] **R11 — 诊断、容量与 GC**：持久化失败诊断，实际磁盘目录纳入配额；按保留期清理终态资源并保护引用与未提交修改，详见 `docs/MAINTENANCE.md`。
-- [x] **R12 — 升级与持续门禁**：覆盖 0.3 数据升级、旧状态重开、单例竞争、进程组清理及 CLI E2E；CI 执行全量检查与 release dry-run，详见 `docs/TESTING.md`。
+- [ ] **M4.1 — Integration 领域与接口**：独立持久化请求、候选、验证、审批与交付状态；CLI / RPC `integration request / status / list / approve`，按 integration 依赖顺序退休。
+- [ ] **M4.2 — 隔离候选与版本门禁**：从明确的目标 Ref 构建 Merge Candidate；校验任务当前提交、执行依赖版本和上游交付版本；主工作区 clean 保护，冲突报告与修复 / 人工路由。
+- [ ] **M4.3 — 候选 CI 与审批**：在独立工作区验证 candidate，审批绑定 source / target 基线 / candidate / CI 结果；目标或源版本变化使旧审批失效，默认保留人工审批边界。
+- [ ] **M4.4 — 原子交付与恢复**：比较旧值更新目标 Ref，持久化 Git 副作用意图；恢复目标更新与数据库投影之间的崩溃窗口，发布 repository Snapshot 并解锁下游，重复执行不得重复集成。
+- [ ] **M4.5 — 集成验收与指南**：新增 `skills/issueq-integrate/SKILL.md`；覆盖逆序完成、多目标 / 目标移动、冲突、CI 失败、脏工作区、重复审批和 SIGKILL 恢复。
 
-发布验收：35 个测试文件 / 166 个用例、build / typecheck / lint / 覆盖率通过；OpenCode 与 DeepSeek Harness 真实 Coding → 独立 QA smoke 通过。已验证平台为 Linux / Node >=22。
+## Milestone 5 — Artifact DAG 与局部重算（原 Phase 3）
 
----
+- [ ] **M5.1 — 产物身份与依赖建模**：稳定逻辑键、不可变版本、明确的 Read Set 归属与 Artifact → Artifact 边，环检测及旧清单兼容；采用文件 / 目录 / 契约哈希，外部代码图按需接入。
+- [ ] **M5.2 — 选择性失效**：按变更资源传播失效子图，为每个产物记录有效输入版本；缺失依赖声明或边界不确定时保守失效，禁止静默复用旧认知。
+- [ ] **M5.3 — 局部 Reprepare 与交付**：只重算失效子图并复用未受影响版本；Action 清单组装有效产物，验证 / 重算 / GC / 启动竞争仍满足原子性与引用保护。
+- [ ] **M5.4 — 行为验收与 Skill 更新**：覆盖两份独立产物、传递失效、契约边界、deferred 刷新、多轮重算及重启；更新 Preparation / Worker 指南并验证实际消费内容。
 
-## Milestone 3（后续阶段规划概要）
+## 推测测量与优化（原 Phase 6，贯穿上述里程碑）
 
-Milestone 0~2 均已验收落地，后续按以下顺序细化并推进：
-
-- [ ] **Phase 3 — Artifact DAG 与选择性失效（Selective Invalidation）**
-  - 产物级依赖图，优先基于确定性文件/目录与显式契约文件哈希（按需接入外部代码图索引，避免在 core 中自研多语言 AST 解析器），只重算受影响的单个认知产物
-- [ ] **Phase 4 — QA 与 Repair 自动闭环**
-  - `QA_FAILED` 自动调度 `Repair Worker`（带最大重试次数、独立 Worktree、旧 QA 自动置 `STALE`、修复后自动 Re-QA，重试耗尽统一转 `BLOCKED`）
-  - 完善 `skills/issueq-repair/SKILL.md`
-- [ ] **Phase 5 — Integration Queue 与安全交付**
-  - 依赖顺序退休、临时 Merge Candidate 生成、冲突检测与冲突路由、集成后 CI、独立集成分支/工作区 clean 保护、`issueq integration request / approve`、人工审批边界
-  - 完善 `skills/issueq-integrate/SKILL.md`
-- [ ] **Phase 6 — 推测执行优化与对照实验**
-  - Preparation Budget 动态调配、返工期望成本模型、过时推测任务取消与 Worktree / Ref GC
-  - 在 `benchmarks/` 跑通 Baseline / Speculative Eager / Selective / Deferred 四组对照指标测量
+- [ ] **B1 — 工作流指标**：记录阶段耗时、端到端交付时间、Token / 成本、复用 / 返工 / 取消量和资源峰值，持久化并提供机器可读查询。
+- [ ] **B2 — 四组对照实验**：在 `benchmarks/` 实现 Baseline / Speculative Eager / Selective / Deferred，重复测量链、扇出和混合变更场景；核对结果内容与成功率，区分调度微基准和实际 Worker 收益。
+- [ ] **B3 — 预算与过时推测控制**：基于已测得的准备成本和失效概率动态调配 Budget，取消过时推测并复用现有 pin / Worktree / Ref GC；有确定性规则、预算边界和收益回归。
 
 ---
 

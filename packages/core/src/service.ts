@@ -12,6 +12,8 @@ import {
   IssueQError,
   QaListInputSchema,
   RunFinalizationSchema,
+  QAReportSchema,
+  type QAReport,
   type RunFinalization,
   type RunFinalizationInput,
   TaskCreateInputSchema,
@@ -21,6 +23,9 @@ import {
   TaskDepRemoveInputSchema,
   TaskListInputSchema,
   TaskUpdateInputSchema,
+  TaskAutomationInputSchema,
+  type TaskAutomationInput,
+  type TaskAutomationStatus,
   type AgentRole,
   type AgentRunRecord,
   type AgentRunStatus,
@@ -69,8 +74,14 @@ import {
   isTerminalQARunStatus,
 } from "./state-machine.js";
 import { SnapshotValidator } from "./validator.js";
+import { automaticTaskEligible, automationBudgetBlocker, workflowRetryAt } from "./automation.js";
 
 interface TaskRow {
+  automation_paused: number;
+  repair_attempts: number;
+  qa_infra_retries: number;
+  next_attempt_at: string | null;
+  automation_blocked_reason: string | null;
   current_qa_run_id: string | null;
   id: string;
   title: string;
@@ -87,6 +98,7 @@ interface TaskRow {
 }
 
 interface AgentRunRow {
+  automatic: number;
   result_json: string | null;
   id: string;
   task_id: string;
@@ -108,6 +120,7 @@ interface AgentRunRow {
 }
 
 interface QARunRow {
+  report_json: string | null;
   attempt: number;
   reported_verdict: QAVerdict | null;
   id: string;
@@ -135,6 +148,8 @@ interface CompletionBufferRow {
 
 function rowToTask(row: TaskRow): TaskRecord {
   return {
+    automation: { paused: row.automation_paused === 1, repairAttempts: row.repair_attempts ?? 0,
+      qaInfraRetries: row.qa_infra_retries ?? 0, nextAttemptAt: row.next_attempt_at ?? null, blockedReason: row.automation_blocked_reason ?? null },
     currentQaRunId: row.current_qa_run_id,
     id: row.id,
     title: row.title,
@@ -153,6 +168,7 @@ function rowToTask(row: TaskRow): TaskRecord {
 
 function rowToAgentRun(row: AgentRunRow): AgentRunRecord {
   return {
+    automatic: row.automatic === 1,
     error: (row.result_json ? JSON.parse(row.result_json) as { error?: AgentRunRecord["error"] } : {}).error ?? null,
     id: row.id,
     taskId: row.task_id,
@@ -176,6 +192,7 @@ function rowToAgentRun(row: AgentRunRow): AgentRunRecord {
 
 function rowToQARun(row: QARunRow): QARunRecord {
   return {
+    report: row.report_json ? QAReportSchema.parse(JSON.parse(row.report_json)) : null,
     attempt: row.attempt,
     reportedVerdict: row.reported_verdict,
     id: row.id,
@@ -317,6 +334,55 @@ export class IssueQService {
     if (!statuses.length) return [];
     return (this.db.prepare(`SELECT * FROM tasks WHERE status IN (${statuses.map(() => "?").join(",")}) ORDER BY rowid`)
       .all(...statuses) as TaskRow[]).map(rowToTask);
+  }
+
+  pauseTaskAutomation(taskId: string, reason = "user_cancelled"): TaskRecord {
+    return this.db.transaction(() => {
+      const task = this.getTask(taskId);
+      if (!task.automation?.paused) {
+        this.db.prepare("UPDATE tasks SET automation_paused = 1 WHERE id = ?").run(taskId);
+        this.events.append({ type: "TASK_AUTOMATION_UPDATED", entityType: "task", entityId: taskId, payload: { paused: true, reason } });
+      }
+      return this.getTask(taskId);
+    })();
+  }
+
+  controlTaskAutomation(rawInput: TaskAutomationInput): TaskRecord {
+    const { taskId, operation } = TaskAutomationInputSchema.parse(rawInput);
+    return this.db.transaction(() => {
+      const task = this.getTask(taskId);
+      if (["DONE", "CANCELLED", "SPECULATIVE_DISCARDED"].includes(task.status)) throw new IssueQError("INVALID_STATE_TRANSITION", "Terminal tasks cannot restart automation", { taskId });
+      if (operation === "pause") return this.pauseTaskAutomation(taskId, "user_paused");
+      if (operation === "resume" && task.automation?.blockedReason) throw new IssueQError("INVALID_STATE_TRANSITION", "Reset the exhausted workflow budget before resuming", { taskId });
+      if (operation === "reset") {
+        if (this.db.prepare("SELECT 1 FROM agent_runs WHERE task_id = ? AND status IN ('CREATED', 'STARTING', 'RUNNING') LIMIT 1").get(taskId)) throw new IssueQError("INVALID_STATE_TRANSITION", "Cannot reset automation while a worker is active", { taskId });
+        this.db.prepare("UPDATE tasks SET repair_attempts = 0, qa_infra_retries = 0, retry_count = 0, next_attempt_at = NULL, automation_blocked_reason = NULL WHERE id = ?").run(taskId);
+        if (task.status === "BLOCKED" && task.automation?.blockedReason && task.headCommit) {
+          const qa = task.currentQaRunId ? this.getQARun(task.currentQaRunId) : null;
+          const status = qa?.targetCommit === task.headCommit && qa.reportedVerdict === "FAILED" ? "QA_FAILED" : "QA_PENDING";
+          this.transitionTask(taskId, status, { reason: "automation_budget_reset" });
+        }
+      }
+      this.db.prepare("UPDATE tasks SET automation_paused = 0 WHERE id = ?").run(taskId);
+      this.events.append({ type: "TASK_AUTOMATION_UPDATED", entityType: "task", entityId: taskId, payload: { operation, paused: false } });
+      return this.getTask(taskId);
+    })();
+  }
+
+  private blockTaskAutomation(taskId: string, reason: string): void {
+    this.db.prepare("UPDATE tasks SET automation_blocked_reason = ?, next_attempt_at = NULL WHERE id = ?").run(reason, taskId);
+    this.transitionTask(taskId, "BLOCKED", { reason });
+  }
+
+  reconcileAutomationBudgets(): void {
+    this.db.transaction(() => {
+      const config = this.loadConfig().workflow;
+      for (const task of this.listSchedulingTasks(["QA_PENDING", "QA_FAILED"])) {
+        if (task.automation?.paused) continue;
+        const blocker = automationBudgetBlocker(task, config);
+        if (blocker) this.blockTaskAutomation(task.id, blocker);
+      }
+    })();
   }
 
   // --- Tasks ---
@@ -515,7 +581,10 @@ export class IssueQService {
     const tx = this.db.transaction(() => {
       const current = this.getTask(taskId);
       assertTaskTransition(current.status, to);
-      if (options.headCommit !== undefined && options.headCommit !== current.headCommit) this.markTaskQARunsStale(taskId);
+      if (options.headCommit !== undefined && options.headCommit !== current.headCommit) {
+        this.markTaskQARunsStale(taskId);
+        this.db.prepare("UPDATE tasks SET qa_infra_retries = 0, next_attempt_at = NULL WHERE id = ?").run(taskId);
+      }
 
       const now = new Date().toISOString();
       const nextRetry = options.incrementRetry
@@ -744,9 +813,14 @@ export class IssueQService {
     requestKey?: string;
     requestHash?: string;
     allowedTaskStatuses?: readonly TaskStatus[];
+    automatic?: boolean;
   }): AgentRunRecord {
     const tx = this.db.transaction(() => {
       const task = this.getTask(params.taskId);
+      if (params.automatic && (params.role !== (task.status === "QA_PENDING" ? "qa" : task.status === "QA_FAILED" ? "repair" : null)
+        || !automaticTaskEligible(task, this.loadConfig().workflow, Date.now()))) {
+        throw new IssueQError("INVALID_STATE_TRANSITION", "Automatic task is paused, delayed or has exhausted its budget", { taskId: task.id });
+      }
       if (params.allowedTaskStatuses && !params.allowedTaskStatuses.includes(task.status)) {
         throw new IssueQError("INVALID_STATE_TRANSITION", `Cannot claim ${params.role} worker for task in ${task.status}`, { taskId: task.id, status: task.status });
       }
@@ -764,8 +838,8 @@ export class IssueQService {
         .prepare(
           `INSERT INTO agent_runs (
              id, task_id, role, adapter, status, worktree_path, base_commit, base_snapshot_id,
-             log_path, created_at, updated_at, admission_key, request_key, request_hash
-           ) VALUES (?, ?, ?, ?, 'CREATED', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             log_path, created_at, updated_at, admission_key, request_key, request_hash, automatic
+           ) VALUES (?, ?, ?, ?, 'CREATED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           id,
@@ -781,7 +855,13 @@ export class IssueQService {
           admissionKey,
           params.requestKey ?? null,
           params.requestHash ?? null,
+          params.automatic ? 1 : 0,
         );
+      if (params.automatic && params.role === "repair") {
+        this.db.prepare("UPDATE tasks SET repair_attempts = repair_attempts + 1, next_attempt_at = NULL WHERE id = ?").run(task.id);
+        this.events.append({ type: "TASK_AUTOMATION_UPDATED", entityType: "task", entityId: task.id,
+          payload: { repairAttempts: (task.automation?.repairAttempts ?? 0) + 1, reason: "repair_claimed" } });
+      }
 
       this.events.append({
         type: "RUN_CREATED",
@@ -791,6 +871,7 @@ export class IssueQService {
           taskId: params.taskId,
           role: params.role,
           adapter: params.adapter,
+          automatic: params.automatic ?? false,
           ...(params.baseSnapshotId ? { baseSnapshotId: params.baseSnapshotId } : {}),
         },
       });
@@ -1147,7 +1228,7 @@ export class IssueQService {
     return tx();
   }
 
-  completeQARun(qaRunId: string, result: { verdict: QAVerdict; summary: string; reportPath?: string | null }): QARunRecord {
+  completeQARun(qaRunId: string, result: { verdict: QAVerdict; summary: string; reportPath?: string | null; report?: QAReport }): QARunRecord {
     return this.db.transaction(() => {
       const qa = this.getQARun(qaRunId);
       const task = this.getTask(qa.taskId);
@@ -1165,12 +1246,25 @@ export class IssueQService {
         }
         return qa;
       }
-      this.db.prepare("UPDATE qa_runs SET reported_verdict = ? WHERE id = ?").run(result.verdict, qa.id);
+      this.db.prepare("UPDATE qa_runs SET reported_verdict = ?, report_json = ? WHERE id = ?").run(result.verdict, result.report ? JSON.stringify(QAReportSchema.parse(result.report)) : null, qa.id);
       const updated = this.transitionQARun(qa.id, stale ? "STALE" : result.verdict, { summary: result.summary, reportPath: result.reportPath });
       if (current && !stale) {
         this.updateCompletionQaStatus(task.id, result.verdict, qa.targetCommit);
         if (task.status === "QA_PENDING" && result.verdict !== "INCONCLUSIVE") this.transitionTask(task.id,
           result.verdict === "PASSED" ? "QA_PASSED" : "QA_FAILED", { reason: "qa_result", extraPayload: { qaRunId, attempt: qa.attempt } });
+        const config = this.loadConfig().workflow;
+        const run = qa.agentRunId ? this.getRun(qa.agentRunId) : null;
+        if (result.verdict === "INCONCLUSIVE" && config.autoQa && run?.automatic && run.status !== "CANCELLED") {
+          const failures = (task.automation?.qaInfraRetries ?? 0) + 1;
+          this.db.prepare("UPDATE tasks SET qa_infra_retries = ?, next_attempt_at = ? WHERE id = ?")
+            .run(failures, workflowRetryAt(config, failures), task.id);
+        } else if (result.verdict !== "INCONCLUSIVE") {
+          this.db.prepare("UPDATE tasks SET qa_infra_retries = 0, next_attempt_at = ? WHERE id = ?")
+            .run(result.verdict === "FAILED" ? workflowRetryAt(config, (task.automation?.repairAttempts ?? 0) + 1) : null, task.id);
+        }
+        const updatedTask = this.getTask(task.id);
+        const blocker = automationBudgetBlocker(updatedTask, config);
+        if (blocker && !updatedTask.automation?.paused) this.blockTaskAutomation(task.id, blocker);
       } else if (qa.phase === "task_qa" && task.headCommit !== null && qa.targetCommit !== task.headCommit) this.updateCompletionQaStatus(task.id, "STALE", qa.targetCommit);
       this.events.append({ type: "QA_RESULT_RECORDED", entityType: "qa_run", entityId: qa.id,
         payload: { targetCommit: qa.targetCommit, attempt: qa.attempt, reportedVerdict: result.verdict, authoritative: current && !stale } });
@@ -1314,6 +1408,14 @@ export class IssueQService {
     return rows.map(rowToCompletionBuffer);
   }
 
+  getTaskAutomationStatus(): TaskAutomationStatus[] {
+    const rows = this.db.prepare("SELECT * FROM tasks WHERE status NOT IN ('DONE', 'CANCELLED', 'SPECULATIVE_DISCARDED') ORDER BY id").all() as TaskRow[];
+    return rows.map(row => {
+      const task = rowToTask(row);
+      return { taskId: task.id, status: task.status, ...task.automation! };
+    });
+  }
+
   getTaskStatusCounts(): Record<string, number> {
     const rows = this.db
       .prepare("SELECT status, COUNT(*) AS count FROM tasks GROUP BY status")
@@ -1434,9 +1536,18 @@ export class IssueQService {
         const cancelled = outcome.status === "CANCELLED";
         const exhausted = !cancelled && task.retryCount + 1 > this.loadConfig().maxRetries;
         const nextStatus = current.role === "coding" && task.status === "EXECUTING" ? (exhausted ? "BLOCKED" : "ACTION_READY") :
-          current.role === "repair" && task.status === "REPAIRING" ? (exhausted ? "BLOCKED" : "QA_FAILED") :
+          current.role === "repair" && (task.status === "REPAIRING" || (current.automatic && task.status === "QA_FAILED")) ? (exhausted ? "BLOCKED" : "QA_FAILED") :
             current.role === "prep" && ["BACKLOG", "READY", "PREPARING", "REPREPARING"].includes(task.status) ? "BLOCKED" : null;
-        if (nextStatus) this.transitionTask(task.id, nextStatus, { reason: outcome.reason ?? "run_interrupted", incrementRetry: !cancelled, extraPayload: { runId } });
+        if (nextStatus) {
+          this.transitionTask(task.id, nextStatus, { reason: outcome.reason ?? "run_interrupted", incrementRetry: !cancelled, extraPayload: { runId } });
+          if (current.automatic && current.role === "repair" && !cancelled && nextStatus === "QA_FAILED") {
+            const config = this.loadConfig().workflow;
+            const updatedTask = this.getTask(task.id);
+            const blocker = automationBudgetBlocker(updatedTask, config);
+            if (blocker) this.blockTaskAutomation(task.id, blocker);
+            else this.db.prepare("UPDATE tasks SET next_attempt_at = ? WHERE id = ?").run(workflowRetryAt(config, updatedTask.automation?.repairAttempts ?? 1), task.id);
+          }
+        }
       }
       this.releaseRunSnapshot(runId);
       this.db.prepare("UPDATE run_finalizations SET applied_at = ? WHERE run_id = ?").run(new Date().toISOString(), runId);

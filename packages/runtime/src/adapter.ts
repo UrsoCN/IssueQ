@@ -4,13 +4,15 @@ import path from "node:path";
 import {
   CliAdapterTemplateSchema,
   IssueQError,
-  QAVerdictSchema,
+  QAReportSchema,
   PreparedManifestSchema,
   type AgentRole,
   type ActionInputManifest,
+  type RepairInputManifest,
   type CliAdapterTemplateInput,
   type PreparedManifestInput,
   type QAVerdict,
+  type QAReport,
 } from "@issueq/protocol";
 import { spawnManagedWorker } from "./managed-worker.js";
 import { terminateProcessTree } from "./process-utils.js";
@@ -23,6 +25,7 @@ export interface AgentRequest {
   baseCommit: string | null;
   snapshotId?: string;
   actionInput?: ActionInputManifest;
+  repairInput?: RepairInputManifest;
   instructions: string;
   timeoutMs: number;
   logPath: string;
@@ -367,6 +370,7 @@ export class ShellAdapter implements AgentAdapter {
 }
 
 interface ParsedCliOutput {
+  qaReport?: QAReport;
   summary?: string;
   verdict?: QAVerdict;
   outputCommit?: string | null;
@@ -411,9 +415,10 @@ export function parseStructuredCliOutput(stdout: string): ParsedCliOutput | null
     result.outputCommit = obj["outputCommit"];
   }
   if (typeof obj["verdict"] === "string") {
-    const parsedVerdict = QAVerdictSchema.safeParse(obj["verdict"]);
-    if (parsedVerdict.success) {
-      result.verdict = parsedVerdict.data;
+    const parsedReport = QAReportSchema.safeParse(obj);
+    if (parsedReport.success) {
+      result.verdict = parsedReport.data.verdict;
+      result.qaReport = parsedReport.data;
     }
   }
   if (Array.isArray(obj["artifacts"])) {
@@ -511,6 +516,7 @@ export class CliAgentAdapter implements AgentAdapter {
     fs.mkdirSync(path.dirname(req.logPath), { recursive: true });
     const logStream = fs.createWriteStream(req.logPath, { flags: "a" });
     if (req.actionInput) req = { ...req, instructions: `${req.instructions}\n\nRead the validated Action input manifest at ${req.env?.["ISSUEQ_ACTION_INPUT_PATH"]}. Consume its artifacts, check assumptions, and use refreshed deferredResources from this Action snapshot before implementing.` };
+    if (req.repairInput) req = { ...req, instructions: `${req.instructions}\n\nRead the Repair input manifest at ${req.env?.["ISSUEQ_REPAIR_INPUT_PATH"]}. Verify targetCommit matches this worktree, address the persisted QA defects and acceptance criteria, and commit the repair only in the assigned workspace.` };
     const renderedArgs = this.renderArgs(req);
 
     const { child, activate } = spawnManagedWorker(req, this.command, renderedArgs,
@@ -587,7 +593,7 @@ export class CliAgentAdapter implements AgentAdapter {
           fs.writeFileSync(
             qaReportPath,
             JSON.stringify(
-              {
+              parsed.qaReport ?? {
                 verdict: parsed.verdict,
                 summary: parsed.summary ?? `CLI QA verdict=${parsed.verdict}`,
               },
