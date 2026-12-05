@@ -77,3 +77,7 @@ node scripts/agent-smoke.mjs --platform deepseek-harness
 ```
 
 `--check` 只检查配置与应用版本，不请求模型。真实联调需要 `DEEPSEEK_API_KEY` 与支持的应用；缺少前提时记录 `SKIPPED`。`pnpm release` 和 `pnpm release --dry-run` 都会运行已配置且可用的真实 smoke；`--dry-run` 仅禁止版本写入，仍会产生 API 用量。已启动的 smoke 失败会阻止版本同步。
+
+### Review R5 Preparation failure regressions
+
+`packages/runtime/test/preparation-errors.integration.test.ts` covers missing / malformed / invalid reports, wrong snapshot / eager hash, unreadable artifacts, invalid Git commit / file mapping, checkout failure, unsupported no-worktree / non-Git Prep, tracked source modification, explicit empty reports and durable artifact archiving.

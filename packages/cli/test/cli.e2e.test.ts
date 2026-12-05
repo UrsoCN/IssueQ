@@ -759,7 +759,7 @@ describe("@issueq/cli cross-process E2E", () => {
 
     // Run task prepare for DOWN-B using shell adapter writing PreparedManifest
     const prepScript = [
-      'node -e \'const fs=require("node:fs"); fs.writeFileSync(process.env.ISSUEQ_PREP_MANIFEST_PATH, JSON.stringify({ artifacts: [{ kind: "plan", contentPath: ".issueq/artifacts/b-plan.md" }], read_set: [{ resourceUri: "README.md", importance: "critical", readPolicy: "eager" }], watched_boundaries: ["README.md"] }));\'',
+      'node -e \'const fs=require("node:fs"); fs.writeFileSync("b-plan.md", "plan"); fs.writeFileSync(process.env.ISSUEQ_PREP_MANIFEST_PATH, JSON.stringify({ snapshotId: process.env.ISSUEQ_BASE_SNAPSHOT_ID, artifacts: [{ kind: "plan", contentPath: "b-plan.md" }], read_set: [{ resourceUri: "README.md", importance: "critical", readPolicy: "eager" }], watched_boundaries: ["README.md"] }));\'',
     ].join(" && ");
 
     const prepRun = await runCliJson<AgentRunRecord>([

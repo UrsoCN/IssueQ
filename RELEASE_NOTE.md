@@ -4,6 +4,14 @@
 
 ---
 
+## Engineering Checkpoint (2026-12-05) — Review R5 Preparation 失败关闭
+
+- Prep 强制真实 Git Snapshot 与独立 Worktree；捕获或隔离失败不再回退主工作区或空输入。
+- 报告显式声明输入及数组，核对 eager 哈希、只读边界与产物可读性；错误结构化保留并 BLOCKED，产物先归档后清理。
+- 14 个回归用例覆盖输入 / 报告失败、有效空报告和持久化产物；`pnpm test:ci` 通过（22 个测试文件 / 105 个用例及覆盖率门槛）；`pnpm release` 和两个真实 Harness smoke 均通过。
+
+---
+
 ## Engineering Checkpoint (2026-12-05) — Review R4 QA 版本门禁
 
 - 持久化当前 QA attempt 和原始 verdict；提交或 attempt 不匹配时记 STALE，禁止旧结果推进 Task 或覆盖当前 Completion。

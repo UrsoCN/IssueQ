@@ -45,7 +45,9 @@
   - 建议：保留历史提交 QA 的查询能力，但更新 Task 前必须同时检查 targetCommit、当前 headCommit 和 QA attempt；过期结果标记 `STALE`，不覆盖当前 verdict。明确结构化报告缺失 / 损坏、进程非零退出与报告 verdict 冲突时的处理策略。
   - 验收：旧提交 QA、两个并发 QA 逆序返回、Repair 后旧 QA 晚到，都不会放行或否决当前提交；Completion Buffer 与 Task / QARun 保持一致。
 
-- [ ] **R5：Preparation 输入与输出失败时返回明确失败（已复现 + 静态审查）**
+- [x] **R5：Preparation 输入与输出失败时返回明确失败（已完成）**
+  - 修复：Prep 仅支持已提交 Git Snapshot + 独立 Worktree；完整核对 Git 文件映射，禁止哈希或 checkout 失败回退。Worker 报告必须显式声明 snapshotId / artifacts / read_set，验证 eager 哈希、产物可读性及只读边界，失败原子记录结构化 error 并 BLOCKED；产物归档后才清理临时工作区。
+  - 回归：14 个输入、报告、只读与归档用例；有效空报告仍正常进入 Action。
   - 现状：[readStructuredPrepManifest](packages/runtime/src/supervisor.ts#L427) 将缺失、JSON 损坏和 Schema 错误都转换为空清单；复现中损坏 JSON 的 Prep 被验证为 `ACTION_READY`。另外 [prepareTask](packages/runtime/src/supervisor.ts#L900) 的 Worktree 创建失败会回退主工作区，[ensureInitialSnapshot](packages/runtime/src/supervisor.ts#L393) 的哈希捕获失败会回退空文件映射，实际读取内容可能与声明快照不一致。
   - 建议：区分显式有效的空清单与没有有效报告，核对清单 snapshotId、产物可读性及读取哈希。在 Git 仓库中，快照捕获或隔离工作区创建失败应阻止 Prep，保留结构化错误；合成快照与非 Git 模式应有明确的支持范围。
   - 验收：报告缺失 / 损坏、错误 snapshotId、无效提交、Worktree 创建失败均不会静默进入 Action，也不会在主工作区继续执行 Prep。

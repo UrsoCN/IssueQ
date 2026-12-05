@@ -18,6 +18,7 @@ import {
   getHeadCommit,
   isGitRepo,
   resolveRef,
+  runGit,
 } from "@issueq/git";
 import {
   ArtifactListInputSchema,
@@ -26,7 +27,7 @@ import {
   EventReadInputSchema,
   IssueQError,
   JsonRpcRequestSchema,
-  PreparedManifestSchema,
+  PreparationReportSchema,
   QAReportSchema,
   QaGetInputSchema,
   QaListInputSchema,
@@ -362,7 +363,7 @@ export class SupervisorDaemon {
     if (!(await isGitRepo(repoRoot))) return null;
     const head = await getHeadCommit(repoRoot);
     if (!head) return null;
-    const files = await captureGitFileHashes(repoRoot, head).catch(() => ({}));
+    const files = await captureGitFileHashes(repoRoot, head);
     return this.service.createSnapshot({
       gitCommit: head,
       files,
@@ -437,16 +438,45 @@ export class SupervisorDaemon {
     this.service.releaseRunSnapshot(runId);
   }
 
-  private readStructuredPrepManifest(manifestPath?: string): PreparedManifest {
-    if (manifestPath && fs.existsSync(manifestPath)) {
-      try {
-        const raw = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as unknown;
-        return PreparedManifestSchema.parse(raw);
-      } catch {
-        // Fall through to empty manifest
-      }
+  private readStructuredPrepManifest(entry: ActiveRunEntry): PreparedManifest {
+    const fail = (message: string, details: Record<string, unknown> = {}): never => {
+      throw new IssueQError("INVALID_INPUT", message, { stage: "preparation_report", runId: entry.runId, reportPath: entry.prepManifestPath, ...details });
+    };
+    let manifest: PreparedManifest;
+    try {
+      if (!entry.prepManifestPath) return fail("Preparation report path is missing");
+      manifest = PreparationReportSchema.parse(JSON.parse(fs.readFileSync(entry.prepManifestPath, "utf8")));
+    } catch (error) {
+      return fail("Preparation report is missing or invalid", { cause: toIssueQError(error).message });
     }
-    return PreparedManifestSchema.parse({});
+    if (manifest.snapshotId !== entry.baseSnapshotId) return fail("Preparation report snapshotId does not match the pinned input");
+    const snapshot = this.service.getSnapshot(entry.baseSnapshotId!);
+    manifest.read_set = manifest.read_set.map((read) => {
+      const resourceUri = path.posix.normalize(read.resourceUri.replaceAll("\\", "/"));
+      if (path.posix.isAbsolute(resourceUri) || resourceUri === ".." || resourceUri.startsWith("../")) return fail("Read Set paths must be repository-relative", { resourceUri });
+      const hash = snapshot.manifest.files[resourceUri];
+      if (read.readPolicy === "eager" && (!hash || (read.resourceHash && read.resourceHash !== hash))) {
+        return fail("Read Set hash does not match the pinned Snapshot", { resourceUri, expected: hash, actual: read.resourceHash });
+      }
+      return { ...read, resourceUri, ...(hash ? { resourceHash: hash } : {}) };
+    });
+    // Archive validated files before the temporary Prep worktree is removed.
+    const sources = manifest.artifacts.map((artifact) => {
+      const source = path.resolve(entry.workspace, artifact.contentPath);
+      try {
+        if (!fs.statSync(source).isFile()) return fail("Preparation artifact must be a regular file", { source });
+        fs.accessSync(source, fs.constants.R_OK);
+      } catch (error) { return fail("Preparation artifact is unreadable", { source, cause: toIssueQError(error).message }); }
+      return source;
+    });
+    const archive = path.join(this.service.paths.artifactsDir, entry.runId);
+    if (sources.length) fs.mkdirSync(archive, { recursive: true });
+    manifest.artifacts = manifest.artifacts.map((artifact, index) => {
+      const contentPath = path.join(archive, `${index}-${path.basename(sources[index]!)}`);
+      fs.copyFileSync(sources[index]!, contentPath);
+      return { ...artifact, contentPath };
+    });
+    return manifest;
   }
 
   private async validateReadyPreparations(): Promise<number> {
@@ -858,9 +888,10 @@ export class SupervisorDaemon {
     }
     const promise = start(run.id).catch((error: unknown) => {
       const current = this.service.getRun(run.id);
-      if (!isTerminalAgentRunStatus(current.status)) this.service.transitionRun(run.id, "FAILED", {
-        summary: error instanceof Error ? error.message : String(error),
-      });
+      if (!isTerminalAgentRunStatus(current.status)) {
+        const failure = toIssueQError(error);
+        this.service.finishInterruptedRun(run.id, "FAILED", failure.message, "worker_startup_failed", { resultJson: { error: { code: failure.code, message: failure.message, details: failure.details } } });
+      }
       this.scoreboard.release(run.id);
       throw error;
     }).finally(() => {
@@ -931,23 +962,16 @@ export class SupervisorDaemon {
     }
 
     const repoRoot = this.service.paths.repoRoot;
-    const gitRepo = await isGitRepo(repoRoot);
-
-    let baseSnapshot: SnapshotRecord;
-    if (input.snapshotId) {
-      baseSnapshot = this.service.getSnapshot(input.snapshotId);
-    } else {
-      const latest = await this.resolveTaskInputSnapshot(task.id);
-      if (latest) {
-        baseSnapshot = latest;
-      } else {
-        const head = (gitRepo ? await getHeadCommit(repoRoot) : null) ?? "HEAD";
-        baseSnapshot = this.service.createSnapshot({
-          gitCommit: head,
-          files: {},
-          metadata: { source: "prepare_fallback" },
-        });
-      }
+    if (!input.createWorktree || !(await isGitRepo(repoRoot))) {
+      throw new IssueQError("INVALID_INPUT", "Preparation requires a committed Git repository and an isolated worktree", { stage: "preparation_input", taskId: task.id });
+    }
+    const baseSnapshot = input.snapshotId ? this.service.getSnapshot(input.snapshotId) : await this.resolveTaskInputSnapshot(task.id);
+    if (!baseSnapshot) throw new IssueQError("INVALID_INPUT", "Preparation requires a valid Git Snapshot");
+    const actualFiles = await captureGitFileHashes(repoRoot, baseSnapshot.gitCommit);
+    const expectedFiles = baseSnapshot.manifest.files;
+    if (Object.keys(actualFiles).length !== Object.keys(expectedFiles).length ||
+        Object.entries(actualFiles).some(([name, hash]) => expectedFiles[name] !== hash)) {
+      throw new IssueQError("INVALID_INPUT", "Snapshot file hashes do not match its Git commit", { stage: "preparation_input", snapshotId: baseSnapshot.id });
     }
 
     // RCU reader pin: protects baseSnapshot while prep worker reads it
@@ -966,24 +990,10 @@ export class SupervisorDaemon {
     try {
       this.service.pinSnapshot(baseSnapshot.id, run.id);
       snapshotPinned = true;
-      if (input.createWorktree && gitRepo && baseSnapshot.gitCommit) {
-        try {
-          const wtManager = new WorktreeManager(
-            repoRoot,
-            this.service.paths.worktreesDir,
-          );
-          const wt = await wtManager.create({
-            name: `prep-${input.taskId}-${run.id}`,
-            baseRef: baseSnapshot.gitCommit,
-          });
-          workspace = wt.path;
-          createdWorktree = true;
-        } catch {
-          // If baseSnapshot.gitCommit is synthetic (non-existent in Git), fall back to repoRoot
-          workspace = repoRoot;
-          createdWorktree = false;
-        }
-      }
+      const wtManager = new WorktreeManager(repoRoot, this.service.paths.worktreesDir);
+      const wt = await wtManager.create({ name: `prep-${input.taskId}-${run.id}`, baseRef: baseSnapshot.gitCommit });
+      workspace = wt.path;
+      createdWorktree = true;
 
       this.service.transitionRun(run.id, "STARTING", {
         worktreePath: workspace,
@@ -1059,12 +1069,8 @@ export class SupervisorDaemon {
       if (snapshotPinned) {
         this.releaseRunSnapshotBestEffort(run.id);
       }
-      const currentRun = this.service.getRun(run.id);
-      if (!isTerminalAgentRunStatus(currentRun.status)) {
-        this.service.transitionRun(run.id, "FAILED", {
-          summary: err instanceof Error ? err.message : String(err),
-        });
-      }
+      const failure = toIssueQError(err);
+      this.service.finishInterruptedRun(run.id, "FAILED", failure.message, "prep_startup_failed", { resultJson: { error: { code: failure.code, message: failure.message, details: failure.details } } });
       if (createdWorktree) {
         await this.cleanupWorktreeBestEffort(workspace);
       }
@@ -1295,6 +1301,22 @@ export class SupervisorDaemon {
           ? "COMPLETED"
           : "FAILED";
 
+      let preparedManifest: PreparedManifest | undefined;
+      if (entry.role === "prep" && finalStatus === "COMPLETED") {
+        try {
+          if (await getHeadCommit(entry.workspace) !== current.baseCommit ||
+              (await runGit(entry.workspace, ["diff", "--name-only", "HEAD", "--"])).stdout.trim()) {
+            throw new IssueQError("INVALID_INPUT", "Preparation modified tracked files or created a commit", { stage: "preparation_readonly", runId: entry.runId });
+          }
+          preparedManifest = this.readStructuredPrepManifest(entry);
+        } catch (error) {
+          const failure = toIssueQError(error);
+          this.service.finishInterruptedRun(entry.runId, "FAILED", failure.message, "prep_report_invalid", { exitCode: res.exitCode,
+            resultJson: { error: { code: failure.code, message: failure.message, details: failure.details } } });
+          return;
+        }
+      }
+
       let outputCommit: string | null = null;
       let captureMeta: Record<string, unknown> | null = null;
 
@@ -1431,9 +1453,7 @@ export class SupervisorDaemon {
         const task = this.service.getTask(entry.taskId);
         if (task.status === "PREPARING" || task.status === "REPREPARING") {
           if (finalStatus === "COMPLETED" && entry.baseSnapshotId) {
-            const manifest = this.readStructuredPrepManifest(
-              entry.prepManifestPath,
-            );
+            const manifest = preparedManifest!;
             this.service.recordPreparedManifest(
               task.id,
               entry.baseSnapshotId,

@@ -79,6 +79,7 @@ interface TaskRow {
 }
 
 interface AgentRunRow {
+  result_json: string | null;
   id: string;
   task_id: string;
   role: AgentRole;
@@ -144,6 +145,7 @@ function rowToTask(row: TaskRow): TaskRecord {
 
 function rowToAgentRun(row: AgentRunRow): AgentRunRecord {
   return {
+    error: (row.result_json ? JSON.parse(row.result_json) as { error?: AgentRunRecord["error"] } : {}).error ?? null,
     id: row.id,
     taskId: row.task_id,
     role: row.role,
@@ -1409,17 +1411,17 @@ export class IssueQService {
     return this.snapshots.releaseRunSnapshot(runId);
   }
 
-  finishInterruptedRun(runId: string, status: "CANCELLED" | "TIMEOUT" | "FAILED", summary: string, reason: string): AgentRunRecord {
+  finishInterruptedRun(runId: string, status: "CANCELLED" | "TIMEOUT" | "FAILED", summary: string, reason: string, patch: { exitCode?: number; resultJson?: Record<string, unknown> } = {}): AgentRunRecord {
     return this.db.transaction(() => {
       const run = this.getRun(runId);
       if (isTerminalAgentRunStatus(run.status)) return run;
-      const updated = this.transitionRun(runId, status, { summary });
+      const updated = this.transitionRun(runId, status, { summary, ...patch });
       const task = this.getTask(run.taskId);
       const cancelled = status === "CANCELLED";
       const exhausted = !cancelled && task.retryCount + 1 > this.loadConfig().maxRetries;
       const nextStatus = run.role === "coding" && task.status === "EXECUTING" ? (exhausted ? "BLOCKED" : "ACTION_READY") :
         run.role === "repair" && task.status === "REPAIRING" ? (exhausted ? "BLOCKED" : "QA_FAILED") :
-          run.role === "prep" && ["PREPARING", "REPREPARING"].includes(task.status) ? "BLOCKED" : null;
+          run.role === "prep" && ["BACKLOG", "READY", "PREPARING", "REPREPARING"].includes(task.status) ? "BLOCKED" : null;
       if (nextStatus) this.transitionTask(task.id, nextStatus, { reason, incrementRetry: !cancelled, extraPayload: { runId } });
       const qa = this.getQARunByAgentRunId(runId);
       if (qa && !isTerminalQARunStatus(qa.status)) {

@@ -5,6 +5,7 @@ import {
   CliAdapterTemplateSchema,
   IssueQError,
   QAVerdictSchema,
+  PreparedManifestSchema,
   type AgentRole,
   type CliAdapterTemplateInput,
   type PreparedManifestInput,
@@ -187,10 +188,9 @@ export class MockAdapter implements AgentAdapter {
 
           if (
             req.role === "prep" &&
-            this.prepManifestForTask &&
             req.env?.["ISSUEQ_PREP_MANIFEST_PATH"]
           ) {
-            const manifest = await this.prepManifestForTask(req);
+            const manifest = PreparedManifestSchema.parse({ snapshotId: req.snapshotId, ...await this.prepManifestForTask?.(req) });
             const manifestPath = req.env["ISSUEQ_PREP_MANIFEST_PATH"];
             fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
             fs.writeFileSync(

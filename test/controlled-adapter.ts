@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { AgentRole, PreparedManifestInput } from "@issueq/protocol";
+import { PreparedManifestSchema, type AgentRole, type PreparedManifestInput } from "@issueq/protocol";
 import type { AgentAdapter, AgentRequest, AgentRunHandle, AgentRunResult } from "@issueq/runtime";
 
 interface PendingRun {
@@ -19,6 +19,7 @@ export class ControlledAdapter implements AgentAdapter {
     onStart?: (request: AgentRequest) => void;
     onComplete?: (request: AgentRequest) => void | Promise<void>;
     prepManifestForTask?: (request: AgentRequest) => PreparedManifestInput | Promise<PreparedManifestInput>;
+    writePrepManifest?: boolean;
   } = {}) {}
 
   get requests(): AgentRequest[] {
@@ -52,8 +53,8 @@ export class ControlledAdapter implements AgentAdapter {
     try {
       await this.options.onComplete?.(request);
       const manifestPath = request.env?.["ISSUEQ_PREP_MANIFEST_PATH"];
-      if (role === "prep" && manifestPath && this.options.prepManifestForTask) {
-        const manifest = await this.options.prepManifestForTask(request);
+      if (role === "prep" && manifestPath && this.options.writePrepManifest !== false) {
+        const manifest = PreparedManifestSchema.parse({ snapshotId: request.snapshotId, ...await this.options.prepManifestForTask?.(request) });
         fs.mkdirSync(path.dirname(manifestPath), { recursive: true });
         fs.writeFileSync(manifestPath, JSON.stringify(manifest) + "\n");
       }

@@ -256,6 +256,8 @@ Scheduler 以事件驱动 + 定时 Tick（例如每 1s）运行，完全确定�
 
 ### 5.3 Completion Buffer、Git Ref 锚定与依赖顺序集成
 
+- **Preparation 失败关闭（Review R5）**：Runtime Prep 只支持已提交的真实 Git Snapshot 与独立 Worktree，不支持合成 Snapshot / 非 Git / 主工作区执行。启动前完整核对 Git blob 映射；Worker 报告必须包含匹配的 snapshotId 和显式 artifacts / read_set（允许空数组），eager 读取哈希必须匹配输入，省略哈希由 Snapshot 补齐。拒绝缺失 / 损坏报告、不可读产物及修改 tracked source / HEAD；错误在 Run.error 中保留并阻止 Action。可读产物先复制到持久化 artifacts/<runId>/，登记绝对归档路径，再删除 Prep Worktree；Action 产物交付仍见 R7。
+
 - **QA 版本门禁（Review R4）**：每个 QARun 有持久化 attempt 和 reportedVerdict，Task 记录当前有效 QA。只有 targetCommit = 当前 headCommit 且 attempt 有效时，结果才更新 Task 和当前 Completion；旧提交、Repair 前 QA 或过期 attempt 记为 STALE，保留历史 verdict。更新 head 时撤销旧 QA；报告缺失或损坏按退出码回退，有效结构化报告优先于退出码，超时 / 取消 / runtime error 记 INCONCLUSIVE。
 
 - **Git Ref 锚定与 Worktree GC**：

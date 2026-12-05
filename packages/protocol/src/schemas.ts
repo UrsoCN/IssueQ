@@ -6,6 +6,7 @@ import {
   ArtifactStatusSchema,
   DependencyStageSchema,
   EventTypeSchema,
+  ErrorCodeSchema,
   QARunStatusSchema,
   ReadPolicySchema,
   TaskStatusSchema,
@@ -142,7 +143,10 @@ export type TaskDependencyCheckOutput = z.infer<
 
 // --- Agent Runs ---
 
+export const RunErrorSchema = z.object({ code: ErrorCodeSchema, message: z.string(), details: z.record(z.unknown()).optional() });
+
 export const AgentRunRecordSchema = z.object({
+  error: RunErrorSchema.nullable().optional(),
   id: z.string(),
   taskId: z.string(),
   role: AgentRoleSchema,
@@ -513,6 +517,13 @@ export const PreparedManifestSchema = z.object({
 });
 export type PreparedManifest = z.infer<typeof PreparedManifestSchema>;
 export type PreparedManifestInput = z.input<typeof PreparedManifestSchema>;
+
+/** Actual Worker reports must identify their input and explicitly declare both arrays. */
+export const PreparationReportSchema = PreparedManifestSchema.extend({
+  snapshotId: z.string().min(1),
+  artifacts: z.array(PreparedManifestArtifactSchema),
+  read_set: z.array(ReadSetEntryInputSchema),
+});
 
 export const TaskPreparationRecordSchema = z.object({
   taskId: z.string(),
