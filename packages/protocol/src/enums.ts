@@ -86,6 +86,7 @@ export const ErrorCodeSchema = z.enum([
   "DAEMON_UNAVAILABLE",
   "GIT_ERROR",
   "ADAPTER_ERROR",
+  "TIMEOUT",
   "INTERNAL_ERROR",
 ]);
 export type ErrorCode = z.infer<typeof ErrorCodeSchema>;
@@ -100,6 +101,7 @@ export const ERROR_EXIT_CODE: Record<ErrorCode, number> = {
   DAEMON_UNAVAILABLE: 5,
   GIT_ERROR: 1,
   ADAPTER_ERROR: 1,
+  TIMEOUT: 1,
   INTERNAL_ERROR: 1,
 };
 
@@ -119,6 +121,7 @@ export const EventTypeSchema = z.enum([
   "QA_STARTED",
   "QA_PASSED",
   "QA_FAILED",
+  "QA_INCONCLUSIVE",
   "QA_STALE",
   "SNAPSHOT_PUBLISHED",
 ]);

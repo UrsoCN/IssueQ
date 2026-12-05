@@ -8,15 +8,17 @@ IssueQ is a local-first, cross-harness, asynchronous out-of-order multi-agent ex
 
 Refer to `DESIGN.md` for the full architecture specification, `TODO.md` for current milestone progress, and `docs/面向Coding_Agent的异步乱序多Agent执行引擎.md` for the original conceptual design.
 
-## Current Status (Phase 0 Pre-Demo Scaffold)
+## Current Status (Milestone 0 / Phase 0 Complete)
 
-The repository currently provides the **Phase 0 runnable vertical slice** (5 TypeScript workspace packages + 3 initial `SKILL.md` guides, 4 Vitest suites). It is an active pre-demo scaffold — keep these known boundaries and WIP gaps in mind before assuming a feature exists:
+The repository implements the full **Phase 0 execution loop** across 5 TypeScript workspace packages, 3 starter `SKILL.md` guides, and 5 Vitest suites (unit, Git worktree, Supervisor runtime, and cross-process CLI E2E + crash recovery):
 
-- **Implemented**: Zod protocol schemas & envelopes (`@issueq/protocol`), SQLite WAL EventStore + versioned migrations + 3 orthogonal state machines (`@issueq/core`), `execFile`-based Git helpers & `WorktreeManager` (`@issueq/git`), Unix-socket JSON-RPC `SupervisorDaemon` + `DaemonClient` + `MockAdapter` / `ShellAdapter` (`@issueq/runtime`), Commander CLI with auto-started detached daemon (`@issueq/cli`), and 3 starter skills (`skills/`).
-- **Still in progress for Phase 0 DoD** (see `TODO.md` Milestone 0):
-  - `SupervisorDaemon.spawnRun` and `submitQa` do not yet automatically drive `Task` / `QARun` state transitions or capture newly created Git commits back to `task.headCommit`.
-  - `CliAgentAdapter`, `run wait`, worker lease/heartbeat & `SIGKILL` escalation, `TIMEOUT` status reporting, daemon singleton locking, and CLI end-to-end tests are not implemented yet.
-  - CLI `task create`, `task update`, and `event read --cursor` currently open SQLite directly rather than routing writes through `SupervisorDaemon` (read-only queries open SQLite with `{ readonly: true }`).
+- **Implemented (Milestone 0)**:
+  - Zod protocol schemas, error/exit codes, QA report & CLI adapter config schemas (`@issueq/protocol`).
+  - SQLite WAL EventStore with idempotency keys & cursors, 3 orthogonal state machines, lease/heartbeat tracking, and >96-byte Unix Socket fallback (`@issueq/core`).
+  - `execFile`-based Git helpers, `WorktreeManager` with expired-worktree cleanup, commit capture, and `refs/issueq/runs/<runId>` / `refs/issueq/tasks/<taskId>` ref anchoring (`@issueq/git`).
+  - `SupervisorDaemon` with singleton lock (`.issueq/supervisor.lock`), PID/orphan-process `SIGTERM -> SIGKILL` crash recovery (`AgentRun` & `QARun`), lease/heartbeat watchdog, cross-entity `Task` / `AgentRun` / `QARun` state transitions, isolated QA worktree execution & structured `.qa.json` verdict parsing, plus `MockAdapter`, `ShellAdapter`, and `CliAgentAdapter` (`@issueq/runtime`).
+  - Thin Commander CLI with auto-started detached daemon, RPC write routing when daemon is running, `run wait`, `qa submit | status | list`, and cross-process E2E & SIGKILL recovery suites (`@issueq/cli`).
+- **Next milestone (Milestone 1 — Out-of-Order Scheduling)**: Task DAG & cycle detection, Resource Scoreboard, Priority Calculator & `SchedulerLoop`, and Completion Buffer (see `TODO.md`).
 
 ## Common Commands
 
@@ -26,6 +28,7 @@ Requires Node.js >= 22 and pnpm (managed via `pnpm-workspace.yaml`, with `allowB
 pnpm install              # Install dependencies and build native modules
 pnpm build                # Compile all packages via TypeScript project references
 pnpm typecheck            # Type-check all packages without emitting
+pnpm lint                 # Check ESM .js imports and package layer boundaries
 pnpm test                 # Run all Vitest suites
 pnpm clean                # Remove tsbuildinfo and build outputs
 pnpm issueq --help        # Run the built CLI binary (node packages/cli/dist/bin.js)

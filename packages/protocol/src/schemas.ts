@@ -98,6 +98,8 @@ export const AgentRunRecordSchema = z.object({
   baseCommit: z.string().nullable(),
   outputCommit: z.string().nullable(),
   pid: z.number().int().nullable(),
+  leaseExpiresAt: z.string().nullable(),
+  heartbeatAt: z.string().nullable(),
   exitCode: z.number().int().nullable(),
   logPath: z.string().nullable(),
   summary: z.string().nullable(),
@@ -126,6 +128,13 @@ export const RunCancelInputSchema = z.object({
 });
 export type RunCancelInput = z.infer<typeof RunCancelInputSchema>;
 
+export const RunWaitInputSchema = z.object({
+  runId: z.string().min(1),
+  timeoutMs: z.number().int().min(100).max(3_600_000).optional(),
+  pollIntervalMs: z.number().int().min(20).max(10_000).default(150),
+});
+export type RunWaitInput = z.infer<typeof RunWaitInputSchema>;
+
 // --- QA Runs ---
 
 export const QARunRecordSchema = z.object({
@@ -142,13 +151,65 @@ export const QARunRecordSchema = z.object({
 });
 export type QARunRecord = z.infer<typeof QARunRecordSchema>;
 
+export const QAVerdictSchema = z.enum(["PASSED", "FAILED", "INCONCLUSIVE"]);
+export type QAVerdict = z.infer<typeof QAVerdictSchema>;
+
+export const QAReportDefectSchema = z.object({
+  file: z.string().optional(),
+  line: z.number().int().positive().optional(),
+  message: z.string().min(1),
+  suggestion: z.string().optional(),
+});
+export type QAReportDefect = z.infer<typeof QAReportDefectSchema>;
+
+export const QAReportSchema = z.object({
+  verdict: QAVerdictSchema,
+  summary: z.string().default(""),
+  defects: z.array(QAReportDefectSchema).optional(),
+  details: z.record(z.unknown()).optional(),
+});
+export type QAReport = z.infer<typeof QAReportSchema>;
+
 export const QaSubmitInputSchema = z.object({
   taskId: z.string().min(1),
   targetCommit: z.string().min(1).optional(),
   adapter: z.string().min(1).default("mock"),
   instructions: z.string().default(""),
+  timeoutMs: z.number().int().min(1000).max(3_600_000).default(300_000),
 });
 export type QaSubmitInput = z.infer<typeof QaSubmitInputSchema>;
+
+export const QaGetInputSchema = z.object({
+  qaRunId: z.string().min(1),
+});
+export type QaGetInput = z.infer<typeof QaGetInputSchema>;
+
+export const QaListInputSchema = z.object({
+  taskId: z.string().min(1).optional(),
+  limit: z.number().int().min(1).max(500).default(50),
+});
+export type QaListInput = z.infer<typeof QaListInputSchema>;
+
+export const QaSubmitOutputSchema = z.object({
+  qaRun: QARunRecordSchema,
+  agentRun: AgentRunRecordSchema,
+});
+export type QaSubmitOutput = z.infer<typeof QaSubmitOutputSchema>;
+
+// --- CLI Adapter Config ---
+
+export const CliAdapterTemplateSchema = z.object({
+  name: z.string().min(1),
+  command: z.string().min(1),
+  args: z.array(z.string()).default([]),
+  stdinMode: z.enum(["instructions", "none"]).optional(),
+  capabilities: z.array(AgentRoleSchema).optional(),
+  env: z.record(z.string()).optional(),
+  outputFormat: z.enum(["text", "json"]).default("text"),
+  killGraceMs: z.number().int().min(50).max(60_000).optional(),
+});
+export type CliAdapterTemplate = z.infer<typeof CliAdapterTemplateSchema>;
+export type CliAdapterTemplateInput = z.input<typeof CliAdapterTemplateSchema>;
 
 // --- Events ---
 

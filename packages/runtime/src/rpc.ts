@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import net from "node:net";
+import { resolveActiveSocketPath } from "@issueq/core";
 import {
   IssueQError,
   JsonRpcResponseSchema,
@@ -8,6 +9,14 @@ import {
 
 export class DaemonClient {
   constructor(private readonly socketPath: string) {}
+
+  static forRepo(repoRoot: string): DaemonClient {
+    return new DaemonClient(resolveActiveSocketPath(repoRoot));
+  }
+
+  getSocketPath(): string {
+    return this.socketPath;
+  }
 
   async call<TResult = unknown>(
     method: string,

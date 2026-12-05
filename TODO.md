@@ -13,7 +13,7 @@
 - [x] 初始化 pnpm workspace（`package.json`、`pnpm-workspace.yaml`、`tsconfig.base.json`）
 - [x] 建立包骨架：`packages/protocol`、`packages/core`、`packages/git`、`packages/runtime`、`packages/cli`
 - [x] 配置 Vitest 测试基建（支持创建临时 Git 仓库作为集成测试夹具）与 `build`/`typecheck` 脚本
-- [ ] 配置基础代码 lint 脚本（按需接入 ESLint / Biome）
+- [x] 配置基础代码 lint 脚本（`scripts/lint.mjs` + `pnpm lint`，校验 ESM `.js` 扩展名、分层依赖边界、Git 安全调用规范；后续可按需追加 ESLint / Biome）
 - [x] 更新 `.gitignore`（忽略 `.issueq/`、`dist/`、`node_modules/` 等）
 
 ### 0.2 统一契约层（`packages/protocol`）
@@ -22,9 +22,9 @@
 - [x] 使用 Zod 定义 Phase 0 核心命令的 Input / Output Schema：
   - `workflow.init`、`daemon.status`
   - `task.create`、`task.list`、`task.get`、`task.update`
-  - `run.spawn`、`run.status`、`run.cancel`
-  - `qa.submit`、`event.read`
-- [x] 定义首批 Event Schema（`TASK_CREATED`、`TASK_STATE_CHANGED`、`RUN_CREATED`、`RUN_STARTED`、`RUN_COMPLETED`、`RUN_FAILED`、`QA_SCHEDULED`、`QA_PASSED`、`QA_FAILED`）
+  - `run.spawn`、`run.status`、`run.cancel`、`run.wait`
+  - `qa.submit`、`qa.get`、`qa.list`、`event.read`
+- [x] 定义首批 Event Schema（`TASK_CREATED`、`TASK_STATE_CHANGED`、`RUN_CREATED`、`RUN_STARTED`、`RUN_COMPLETED`、`RUN_FAILED`、`QA_SCHEDULED`、`QA_PASSED`、`QA_FAILED`、`QA_INCONCLUSIVE`）
 - [x] 定义本地 JSON-RPC 2.0 协议类型（Client ↔ Supervisor）
 
 ### 0.3 存储、事件日志与状态机（`packages/core`）
@@ -36,44 +36,44 @@
   - `AgentRunStateMachine`
   - `QARunStateMachine`
 - [x] 实现 `IssueQService` 核心用例层（纯方法调用，不耦合 CLI 或 Socket）
-- [ ] 补全状态机与 EventStore 单元测试（已覆盖 `TaskStateMachine` 与 `EventStore` 游标读取；待补 `AgentRun`/`QARun` 状态机、`idempotencyKey` 去重与 `qa_runs` 迁移用例）
+- [x] 补全状态机与 EventStore 单元测试（已覆盖 `Task`/`AgentRun`/`QARun` 状态机、`EventStore` 游标读取与 `idempotencyKey` 去重、`qa_runs` 迁移与流转、租约心跳与超长 Socket 路径回退）
 
 ### 0.4 Git Worktree 管理（`packages/git`）
 - [x] 封装基础 Git 操作（基于 `execFile("git", ...)`，避免 shell 注入）：仓库根检测、当前 HEAD Commit、分支检查
 - [x] 实现 `WorktreeManager`：在 `.issueq/worktrees/<taskId>-<runId>` 创建/列举/清理独立 Worktree（含 detached/branch 模式）
-- [ ] 实现 Commit 捕获、Git Ref 锚定与清理工具（读取 Worktree 变更状态/Diff 摘要/新 Commit SHA，写入 `refs/issueq/runs/<runId>` 防 detached commit 被 `git gc` 回收，并支持过期 Worktree 清理）
+- [x] 实现 Commit 捕获、Git Ref 锚定与清理工具（`captureWorktreeResult`、`anchorRunCommit` 写入 `refs/issueq/runs/<runId>` & `refs/issueq/tasks/<taskId>`、`resolveRef`/`deleteRef`/`listIssueQRefs` 与 `WorktreeManager.cleanupExpired`）
 - [x] 编写临时 Git 仓库集成测试
 
 ### 0.5 Supervisor Daemon 与 Agent Adapters（`packages/runtime`）
 - [x] 实现 `AgentAdapter`（Handle 推送模型：`start(req) -> AgentRunHandle`）与 `AdapterRegistry`
-- [ ] 实现首批 3 个 Adapter：
-  - [x] `MockAdapter`（可编程延迟/成功/失败/模拟提交，专供测试）
-  - [ ] `ShellAdapter`（已实现基础执行与日志落盘；待补超时 `SIGTERM -> SIGKILL` 强杀兜底与 `timedOut` 上报）
-  - [ ] `CliAgentAdapter`（通过配置化命令模板启动本机 Coding Agent CLI，日志落盘 `.issueq/logs/`，支持结构化输出解析）
-- [ ] 实现 `SupervisorDaemon` 与状态机联动闭环：
-  - [ ] `.issueq/supervisor.lock` 单例锁 + `.issueq/supervisor.pid` 存活检测 + Unix Socket 路径长度超 96 字节回退 `<tmpdir>/issueq-<hash>.sock`（已实现基础 PID/Socket 服务）
-  - [ ] 三套状态机跨实体联动：`run.spawn(coding)` 驱动 `Task`（`READY/ACTION_READY -> EXECUTING -> QA_PENDING` / 失败回退）并回写 `headCommit`；`qa.submit` 在独立 Worktree 检出目标 Commit 执行，按结构化结论（回退退出码）驱动 `QARun`（`QUEUED -> RUNNING -> PASSED/FAILED/INCONCLUSIVE`）并联动 `Task`
-  - [ ] Worker 心跳租约（Lease）、超时终止（标记 `TIMEOUT`）与取消强杀兜底（已实现基础启动/取消）
-  - [ ] 启动时崩溃恢复：扫描未终结 `AgentRun`/`QARun`，对存活孤儿 PID 执行 `SIGTERM -> SIGKILL` 后标记失败/未决（已实现基础扫描标 `FAILED`，待补 PID 存活探测清理与 `QARun` 恢复）
-- [x] 实现 `DaemonClient`（含 CLI 侧 `autoStart` 自动拉起后台 Daemon 逻辑；待补按 PID/回退路径解析真实 `socketPath`）
+- [x] 实现首批 3 个 Adapter：
+  - [x] `MockAdapter`（可编程延迟/成功/失败/超时/结构化 QA 结论，专供测试）
+  - [x] `ShellAdapter`（进程组隔离、日志落盘、超时/取消 `SIGTERM -> SIGKILL` 强杀兜底与 `timedOut` 上报）
+  - [x] `CliAgentAdapter`（配置化命令模板启动本机 Coding Agent CLI、stdin/参数模板注入、日志落盘 `.issueq/logs/`、结构化 JSON 输出与 QA 结论解析）
+- [x] 实现 `SupervisorDaemon` 与状态机联动闭环：
+  - [x] `.issueq/supervisor.lock` 单例锁 + `.issueq/supervisor.pid` 存活检测 + Unix Socket 路径长度超 96 字节回退 `<tmpdir>/issueq-<hash>.sock`
+  - [x] 三套状态机跨实体联动：`run.spawn(coding)` 驱动 `Task`（`READY/ACTION_READY -> EXECUTING -> QA_PENDING` / 失败回退重试或 `BLOCKED`）并回写 `headCommit` 与锚定 Git Ref；`qa.submit` 在独立临时 Worktree 检出目标 Commit 执行，按结构化结论（回退退出码）驱动 `QARun`（`QUEUED -> RUNNING -> PASSED/FAILED/INCONCLUSIVE`）并联动 `Task`
+  - [x] Worker 心跳租约（Lease）、超时终止（标记 `TIMEOUT`）与取消强杀兜底
+  - [x] 启动时崩溃恢复：扫描未终结 `AgentRun`/`QARun`，对归属当前运行的存活孤儿 PID 执行 `SIGTERM -> SIGKILL` 后标记 `FAILED`/`INCONCLUSIVE` 并回退卡住的 `EXECUTING` 任务
+- [x] 实现 `DaemonClient`（含 `DaemonClient.forRepo` 按 PID 元信息/回退路径解析真实 `socketPath` 与 CLI 侧 `autoStart` 自动拉起后台 Daemon 逻辑）
 
 ### 0.6 CLI 与初版 Skills（`packages/cli` + `skills/`）
 - [x] 搭建 `issueq` CLI 入口，统一支持 `--json`（非 TTY 默认 JSON）与规范退出码
-- [ ] 实现 Phase 0 命令：
+- [x] 实现 Phase 0 命令：
   - [x] `issueq init`
   - [x] `issueq daemon start | stop | status | run`
-  - [x] `issueq task create | list | get | update`（待对齐写路径：Daemon 运行时优先走 RPC，保持与 Phase 1 调度一致性）
-  - [ ] `issueq run spawn | status | cancel | wait`（已实现 `spawn`/`status`/`cancel`，待补 `run wait`）
-  - [ ] `issueq qa submit`（CLI 入口与 RPC 已接通，待 0.5 补齐后端 `QARun` 状态闭环）
-  - [x] `issueq event read [--cursor <name>] [--since <seq>]`
+  - [x] `issueq task create | list | get | update`（Daemon 运行时写操作优先走 RPC，保持与 Phase 1 调度一致性）
+  - [x] `issueq run spawn | status | cancel | wait`
+  - [x] `issueq qa submit | status | list`（完整接通后端独立 Worktree 与 `QARun` 状态闭环）
+  - [x] `issueq event read [--cursor <name>] [--since <seq>]`（Daemon 运行时游标推进优先走 RPC）
 - [x] 编写第一版基础 Skills：
   - `skills/issueq-planner/SKILL.md`（使用 `issueq task create` 录入结构化任务）
   - `skills/issueq-worker/SKILL.md`（在隔离 Worktree 内工作与产出规范）
-  - `skills/issueq-review/SKILL.md`（独立 QA Worker 评审与结论输出规范）
+  - `skills/issueq-review/SKILL.md`（独立 QA Worker 评审与结构化 `$ISSUEQ_QA_REPORT_PATH` 结论输出规范）
 
 ### 0.7 Milestone 0 验收标准（DoD）
-- [ ] **CLI 跨进程端到端集成测试通过**：通过子进程调用 `node packages/cli/dist/bin.js` 跑通：`init` → `task create` → `run spawn`（自动拉起后台 Daemon 并立即返回 `runId`）→ 客户端退出 → 后台 Worker 在独立 Worktree 完成执行、捕获 Commit 并更新 Task/Run 状态与事件 → 重新执行 `issueq task get --json` / `issueq event read --json` 可查到完整闭环状态；并验证 `qa submit` 完成后 `qa_runs` 正确落态为 `PASSED/FAILED`
-- [ ] **崩溃恢复测试通过**：强制 `SIGKILL` Supervisor 后重启，孤儿进程被清理，未完成的 `AgentRun`/`QARun` 被正确识别并标记状态，无数据损坏，无重复拉起双 Daemon 冲突
+- [x] **CLI 跨进程端到端集成测试通过**（`packages/cli/test/e2e.test.ts`）：通过子进程调用 `node packages/cli/dist/bin.js` 跑通：`init` → `task create` → `run spawn`（自动拉起后台 Daemon 并立即返回 `runId`）→ 客户端退出 → 后台 Worker 在独立 Worktree 完成执行、捕获 Commit 并更新 Task/Run 状态与事件 → 重新执行 `issueq task get --json` / `issueq event read --json` 可查到完整闭环状态；并验证 `qa submit` 完成后 `qa_runs` 正确落态为 `PASSED/FAILED`
+- [x] **崩溃恢复测试通过**（`packages/cli/test/e2e.test.ts`、`packages/runtime/test/supervisor.test.ts`）：强制 `SIGKILL` Supervisor 后重启，孤儿进程被清理，未完成的 `AgentRun`/`QARun` 被正确识别并标记状态，无数据损坏，无重复拉起双 Daemon 冲突
 
 ---
 

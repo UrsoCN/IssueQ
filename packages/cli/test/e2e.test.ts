@@ -1,0 +1,524 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { afterEach, describe, expect, it } from "vitest";
+import { getHeadCommit, resolveRef, runGit } from "@issueq/git";
+import type {
+  AgentRunRecord,
+  DaemonStatusOutput,
+  EventReadOutput,
+  QARunRecord,
+  QaSubmitOutput,
+  ResponseEnvelope,
+  TaskRecord,
+  WorkflowInitOutput,
+} from "@issueq/protocol";
+import { isProcessAlive } from "@issueq/runtime";
+
+const execFileAsync = promisify(execFile);
+const CLI_BIN = path.resolve(import.meta.dirname, "..", "dist", "bin.js");
+
+const tempRepos: string[] = [];
+
+async function runCliJson<T>(
+  args: string[],
+  options: { expectFailure?: boolean } = {},
+): Promise<{ exitCode: number; body: ResponseEnvelope<T> }> {
+  try {
+    const { stdout } = await execFileAsync(process.execPath, [CLI_BIN, ...args], {
+      maxBuffer: 10 * 1024 * 1024,
+      timeout: 15_000,
+    });
+    const parsed = JSON.parse(stdout.trim()) as ResponseEnvelope<T>;
+    return { exitCode: 0, body: parsed };
+  } catch (err) {
+    const e = err as {
+      code?: number;
+      stdout?: string;
+      stderr?: string;
+      message?: string;
+    };
+    if (!options.expectFailure) {
+      throw new Error(
+        `CLI failed unexpectedly (args=${JSON.stringify(args)}, code=${e.code}): stdout=${e.stdout ?? ""} stderr=${e.stderr ?? ""}`,
+      );
+    }
+    const parsed = JSON.parse((e.stdout ?? "").trim()) as ResponseEnvelope<T>;
+    return { exitCode: typeof e.code === "number" ? e.code : 1, body: parsed };
+  }
+}
+
+async function makeTempGitRepo(): Promise<string> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "issueq-cli-e2e-"));
+  tempRepos.push(dir);
+  await runGit(dir, ["init"]);
+  await runGit(dir, ["config", "user.email", "e2e@issueq.local"]);
+  await runGit(dir, ["config", "user.name", "IssueQ E2E"]);
+  fs.writeFileSync(path.join(dir, "README.md"), "# IssueQ E2E Repo\n", "utf8");
+  await runGit(dir, ["add", "README.md"]);
+  await runGit(dir, ["commit", "-m", "initial commit"]);
+  return dir;
+}
+
+async function stopDaemonQuietly(repo: string): Promise<void> {
+  try {
+    await runCliJson(["daemon", "stop", "--cwd", repo, "--json"], {
+      expectFailure: true,
+    });
+    // Give daemon brief moment to finish shutdown & unlock
+    await new Promise((r) => setTimeout(r, 120));
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+afterEach(async () => {
+  while (tempRepos.length > 0) {
+    const repo = tempRepos.pop()!;
+    await stopDaemonQuietly(repo);
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+describe("@issueq/cli cross-process E2E", () => {
+  it("runs init -> task create -> async run spawn -> client exit -> run wait -> commit capture -> QA PASSED/FAILED -> event read", async () => {
+    const repo = await makeTempGitRepo();
+    const baseCommit = await getHeadCommit(repo);
+
+    // 1. init
+    const initRes = await runCliJson<WorkflowInitOutput>([
+      "init",
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(initRes.exitCode).toBe(0);
+    expect(initRes.body.ok).toBe(true);
+    if (!initRes.body.ok) return;
+    expect(initRes.body.data.alreadyInitialized).toBe(false);
+    expect(initRes.body.data.headCommit).toBe(baseCommit);
+
+    // 2. task create
+    const taskRes = await runCliJson<TaskRecord>([
+      "task",
+      "create",
+      "--cwd",
+      repo,
+      "--title",
+      "Add greeting module",
+      "--description",
+      "Create greet.txt and commit in isolated worktree",
+      "--criteria",
+      "greet.txt exists in output commit",
+      "--json",
+    ]);
+    expect(taskRes.body.ok).toBe(true);
+    if (!taskRes.body.ok) return;
+    const taskId = taskRes.body.data.id;
+    expect(taskRes.body.data.status).toBe("READY");
+
+    // 3. run spawn (auto-starts detached daemon and returns immediately while worker runs)
+    const spawnRes = await runCliJson<AgentRunRecord>([
+      "run",
+      "spawn",
+      "--cwd",
+      repo,
+      "--task",
+      taskId,
+      "--role",
+      "coding",
+      "--adapter",
+      "shell",
+      "--instructions",
+      'sleep 0.25 && echo "hello from worker" > greet.txt && git add greet.txt && git commit -m "feat: add greet.txt"',
+      "--json",
+    ]);
+    expect(spawnRes.body.ok).toBe(true);
+    if (!spawnRes.body.ok) return;
+    const codingRunId = spawnRes.body.data.id;
+    expect(spawnRes.body.data.status).toBe("RUNNING");
+    expect(spawnRes.body.data.worktreePath).not.toBe(repo);
+
+    // CLI process above has already exited; daemon & worker continue in background!
+    // 4. run wait
+    const waitRes = await runCliJson<AgentRunRecord>([
+      "run",
+      "wait",
+      codingRunId,
+      "--cwd",
+      repo,
+      "--timeout",
+      "10000",
+      "--json",
+    ]);
+    expect(waitRes.body.ok).toBe(true);
+    if (!waitRes.body.ok) return;
+    expect(waitRes.body.data.status).toBe("COMPLETED");
+    const outputCommit = waitRes.body.data.outputCommit;
+    expect(outputCommit).toMatch(/^[0-9a-f]{40}$/);
+    expect(outputCommit).not.toBe(baseCommit);
+
+    // Verify Git Ref anchoring
+    expect(await resolveRef(repo, `refs/issueq/runs/${codingRunId}`)).toBe(
+      outputCommit,
+    );
+    expect(await resolveRef(repo, `refs/issueq/tasks/${taskId}`)).toBe(
+      outputCommit,
+    );
+
+    // 5. task get -> QA_PENDING with captured headCommit
+    const taskAfterCoding = await runCliJson<TaskRecord>([
+      "task",
+      "get",
+      taskId,
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(taskAfterCoding.body.ok).toBe(true);
+    if (!taskAfterCoding.body.ok) return;
+    expect(taskAfterCoding.body.data.status).toBe("QA_PENDING");
+    expect(taskAfterCoding.body.data.headCommit).toBe(outputCommit);
+
+    // 6. qa submit -> PASSED via structured QA report
+    const qaPassSubmit = await runCliJson<QaSubmitOutput>([
+      "qa",
+      "submit",
+      taskId,
+      "--cwd",
+      repo,
+      "--adapter",
+      "shell",
+      "--instructions",
+      'test -f greet.txt && node -e \'const fs=require("node:fs"); fs.writeFileSync(process.env.ISSUEQ_QA_REPORT_PATH, JSON.stringify({ verdict: "PASSED", summary: "greet.txt present and valid" }));\'',
+      "--json",
+    ]);
+    expect(qaPassSubmit.body.ok).toBe(true);
+    if (!qaPassSubmit.body.ok) return;
+    const qaPassId = qaPassSubmit.body.data.qaRun.id;
+    const qaPassAgentRunId = qaPassSubmit.body.data.agentRun.id;
+
+    await runCliJson<AgentRunRecord>([
+      "run",
+      "wait",
+      qaPassAgentRunId,
+      "--cwd",
+      repo,
+      "--timeout",
+      "10000",
+      "--json",
+    ]);
+
+    const qaPassStatus = await runCliJson<QARunRecord>([
+      "qa",
+      "status",
+      qaPassId,
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(qaPassStatus.body.ok).toBe(true);
+    if (!qaPassStatus.body.ok) return;
+    expect(qaPassStatus.body.data.status).toBe("PASSED");
+
+    const taskAfterQaPass = await runCliJson<TaskRecord>([
+      "task",
+      "get",
+      taskId,
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(taskAfterQaPass.body.ok).toBe(true);
+    if (!taskAfterQaPass.body.ok) return;
+    expect(taskAfterQaPass.body.data.status).toBe("QA_PASSED");
+
+    // 7. Second task to verify QA FAILED path
+    const task2Res = await runCliJson<TaskRecord>([
+      "task",
+      "create",
+      "--cwd",
+      repo,
+      "--title",
+      "Task with failing QA",
+      "--json",
+    ]);
+    expect(task2Res.body.ok).toBe(true);
+    if (!task2Res.body.ok) return;
+    const task2Id = task2Res.body.data.id;
+
+    const spawn2 = await runCliJson<AgentRunRecord>([
+      "run",
+      "spawn",
+      "--cwd",
+      repo,
+      "--task",
+      task2Id,
+      "--adapter",
+      "shell",
+      "--instructions",
+      'echo "buggy" > buggy.txt && git add buggy.txt && git commit -m "feat: buggy"',
+      "--json",
+    ]);
+    expect(spawn2.body.ok).toBe(true);
+    if (!spawn2.body.ok) return;
+    await runCliJson<AgentRunRecord>([
+      "run",
+      "wait",
+      spawn2.body.data.id,
+      "--cwd",
+      repo,
+      "--timeout",
+      "10000",
+      "--json",
+    ]);
+
+    const qaFailSubmit = await runCliJson<QaSubmitOutput>([
+      "qa",
+      "submit",
+      task2Id,
+      "--cwd",
+      repo,
+      "--adapter",
+      "shell",
+      "--instructions",
+      "echo 'tests failed' >&2 && exit 1",
+      "--json",
+    ]);
+    expect(qaFailSubmit.body.ok).toBe(true);
+    if (!qaFailSubmit.body.ok) return;
+
+    await runCliJson<AgentRunRecord>([
+      "run",
+      "wait",
+      qaFailSubmit.body.data.agentRun.id,
+      "--cwd",
+      repo,
+      "--timeout",
+      "10000",
+      "--json",
+    ]);
+
+    const qaFailStatus = await runCliJson<QARunRecord>([
+      "qa",
+      "status",
+      qaFailSubmit.body.data.qaRun.id,
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(qaFailStatus.body.ok).toBe(true);
+    if (!qaFailStatus.body.ok) return;
+    expect(qaFailStatus.body.data.status).toBe("FAILED");
+
+    const task2AfterQa = await runCliJson<TaskRecord>([
+      "task",
+      "get",
+      task2Id,
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(task2AfterQa.body.ok).toBe(true);
+    if (!task2AfterQa.body.ok) return;
+    expect(task2AfterQa.body.data.status).toBe("QA_FAILED");
+
+    // 8. event read with named cursor captures full lifecycle
+    const eventsRes = await runCliJson<EventReadOutput>([
+      "event",
+      "read",
+      "--cwd",
+      repo,
+      "--cursor",
+      "e2e-consumer",
+      "--limit",
+      "100",
+      "--json",
+    ]);
+    expect(eventsRes.body.ok).toBe(true);
+    if (!eventsRes.body.ok) return;
+    const types = eventsRes.body.data.events.map((e) => e.type);
+    expect(types).toContain("WORKFLOW_INITIALIZED");
+    expect(types).toContain("TASK_CREATED");
+    expect(types).toContain("RUN_CREATED");
+    expect(types).toContain("RUN_STARTED");
+    expect(types).toContain("RUN_COMPLETED");
+    expect(types).toContain("QA_SCHEDULED");
+    expect(types).toContain("QA_STARTED");
+    expect(types).toContain("QA_PASSED");
+    expect(types).toContain("QA_FAILED");
+  }, 25_000);
+
+  it("recovers cleanly after SIGKILL of Supervisor: kills orphan workers, marks AgentRun FAILED and QARun INCONCLUSIVE, prevents duplicate daemons", async () => {
+    const repo = await makeTempGitRepo();
+    await runCliJson(["init", "--cwd", repo, "--json"]);
+
+    const startRes = await runCliJson<DaemonStatusOutput>([
+      "daemon",
+      "start",
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(startRes.body.ok).toBe(true);
+    if (!startRes.body.ok) return;
+    const originalDaemonPid = startRes.body.data.pid!;
+    expect(isProcessAlive(originalDaemonPid)).toBe(true);
+
+    // Attempting to launch a second foreground daemon must fail with ALREADY_EXISTS (exit code 3)
+    const dupRes = await runCliJson(
+      ["daemon", "run", "--cwd", repo, "--json"],
+      { expectFailure: true },
+    );
+    expect(dupRes.exitCode).toBe(3);
+    expect(dupRes.body.ok).toBe(false);
+    if (!dupRes.body.ok) {
+      expect(dupRes.body.error.code).toBe("ALREADY_EXISTS");
+    }
+
+    // Create two tasks: one with a long-running coding worker, one with a long-running QA worker
+    const t1Res = await runCliJson<TaskRecord>([
+      "task",
+      "create",
+      "--cwd",
+      repo,
+      "--title",
+      "In-flight coding task",
+      "--json",
+    ]);
+    if (!t1Res.body.ok) throw new Error("Failed to create t1");
+    const t1Id = t1Res.body.data.id;
+
+    const t2Res = await runCliJson<TaskRecord>([
+      "task",
+      "create",
+      "--cwd",
+      repo,
+      "--title",
+      "In-flight QA task",
+      "--json",
+    ]);
+    if (!t2Res.body.ok) throw new Error("Failed to create t2");
+    const t2Id = t2Res.body.data.id;
+
+    const codingRunRes = await runCliJson<AgentRunRecord>([
+      "run",
+      "spawn",
+      "--cwd",
+      repo,
+      "--task",
+      t1Id,
+      "--adapter",
+      "shell",
+      "--instructions",
+      "sleep 30",
+      "--json",
+    ]);
+    if (!codingRunRes.body.ok) throw new Error("Failed to spawn coding run");
+    const codingRunId = codingRunRes.body.data.id;
+    const codingWorkerPid = codingRunRes.body.data.pid!;
+    expect(isProcessAlive(codingWorkerPid)).toBe(true);
+
+    const qaSubmitRes = await runCliJson<QaSubmitOutput>([
+      "qa",
+      "submit",
+      t2Id,
+      "--cwd",
+      repo,
+      "--adapter",
+      "shell",
+      "--instructions",
+      "sleep 30",
+      "--json",
+    ]);
+    if (!qaSubmitRes.body.ok) throw new Error("Failed to submit qa");
+    const qaRunId = qaSubmitRes.body.data.qaRun.id;
+    const qaAgentRunId = qaSubmitRes.body.data.agentRun.id;
+    const qaWorkerPid = qaSubmitRes.body.data.agentRun.pid!;
+    expect(isProcessAlive(qaWorkerPid)).toBe(true);
+
+    // Force SIGKILL Supervisor daemon!
+    process.kill(originalDaemonPid, "SIGKILL");
+    const killDeadline = Date.now() + 2000;
+    while (isProcessAlive(originalDaemonPid) && Date.now() < killDeadline) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    expect(isProcessAlive(originalDaemonPid)).toBe(false);
+
+    // Restart Supervisor daemon
+    const restartRes = await runCliJson<DaemonStatusOutput>([
+      "daemon",
+      "start",
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(restartRes.body.ok).toBe(true);
+    if (!restartRes.body.ok) return;
+    expect(restartRes.body.data.running).toBe(true);
+    expect(restartRes.body.data.pid).not.toBe(originalDaemonPid);
+
+    // Orphan workers should have been terminated during startup recovery
+    expect(isProcessAlive(codingWorkerPid)).toBe(false);
+    expect(isProcessAlive(qaWorkerPid)).toBe(false);
+
+    // Unfinished AgentRuns should be marked FAILED
+    const codingAfter = await runCliJson<AgentRunRecord>([
+      "run",
+      "status",
+      codingRunId,
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(codingAfter.body.ok).toBe(true);
+    if (codingAfter.body.ok) {
+      expect(codingAfter.body.data.status).toBe("FAILED");
+      expect(codingAfter.body.data.summary).toContain("supervisor_crash_recovery");
+    }
+
+    const qaAgentAfter = await runCliJson<AgentRunRecord>([
+      "run",
+      "status",
+      qaAgentRunId,
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(qaAgentAfter.body.ok).toBe(true);
+    if (qaAgentAfter.body.ok) {
+      expect(qaAgentAfter.body.data.status).toBe("FAILED");
+    }
+
+    // Unfinished QARun should be marked INCONCLUSIVE
+    const qaAfter = await runCliJson<QARunRecord>([
+      "qa",
+      "status",
+      qaRunId,
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(qaAfter.body.ok).toBe(true);
+    if (qaAfter.body.ok) {
+      expect(qaAfter.body.data.status).toBe("INCONCLUSIVE");
+    }
+
+    // Coding task should have been rolled back from EXECUTING to ACTION_READY
+    const t1After = await runCliJson<TaskRecord>([
+      "task",
+      "get",
+      t1Id,
+      "--cwd",
+      repo,
+      "--json",
+    ]);
+    expect(t1After.body.ok).toBe(true);
+    if (t1After.body.ok) {
+      expect(t1After.body.data.status).toBe("ACTION_READY");
+      expect(t1After.body.data.retryCount).toBe(1);
+    }
+  }, 25_000);
+});

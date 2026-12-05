@@ -11,6 +11,20 @@ const TERMINAL_TASK_STATES = new Set<TaskStatus>([
   "SPECULATIVE_DISCARDED",
 ]);
 
+const TERMINAL_AGENT_RUN_STATES = new Set<AgentRunStatus>([
+  "COMPLETED",
+  "FAILED",
+  "CANCELLED",
+  "TIMEOUT",
+]);
+
+const TERMINAL_QA_RUN_STATES = new Set<QARunStatus>([
+  "PASSED",
+  "FAILED",
+  "INCONCLUSIVE",
+  "STALE",
+]);
+
 export const TASK_TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
   BACKLOG: ["READY", "PREPARING", "BLOCKED", "CANCELLED"],
   READY: ["PREPARING", "ACTION_READY", "BLOCKED", "CANCELLED"],
@@ -74,6 +88,14 @@ export const QA_RUN_TRANSITIONS: Record<QARunStatus, readonly QARunStatus[]> = {
 
 export function isTerminalTaskStatus(status: TaskStatus): boolean {
   return TERMINAL_TASK_STATES.has(status);
+}
+
+export function isTerminalAgentRunStatus(status: AgentRunStatus): boolean {
+  return TERMINAL_AGENT_RUN_STATES.has(status);
+}
+
+export function isTerminalQARunStatus(status: QARunStatus): boolean {
+  return TERMINAL_QA_RUN_STATES.has(status);
 }
 
 export function canTransitionTask(from: TaskStatus, to: TaskStatus): boolean {

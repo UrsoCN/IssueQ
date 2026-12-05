@@ -1,17 +1,29 @@
 import { Command } from "commander";
-import { IssueQService, resolveIssueQPaths } from "@issueq/core";
+import {
+  IssueQService,
+  isTerminalAgentRunStatus,
+  resolveActiveSocketPath,
+} from "@issueq/core";
 import { getHeadCommit, isGitRepo } from "@issueq/git";
 import {
   AgentRoleSchema,
+  IssueQError,
+  RunWaitInputSchema,
   TaskStatusSchema,
   type AgentRunRecord,
   type DaemonStatusOutput,
   type EventReadOutput,
+  type QARunRecord,
+  type QaSubmitOutput,
   type TaskRecord,
   type WorkflowInitOutput,
 } from "@issueq/protocol";
 import { DaemonClient, SupervisorDaemon } from "@issueq/runtime";
-import { detectWorkspaceRoot, ensureDaemonRunning } from "./daemon-launcher.js";
+import {
+  detectWorkspaceRoot,
+  ensureDaemonRunning,
+  getRunningDaemonClient,
+} from "./daemon-launcher.js";
 import { printError, printSuccess, type OutputOptions } from "./output.js";
 
 function collectList(value: string, prev: string[]): string[] {
@@ -91,7 +103,12 @@ export function createProgram(): Command {
         const globals = getGlobalOpts();
         const repoRoot = await detectWorkspaceRoot(globals.cwd);
         const supervisor = new SupervisorDaemon({ repoRoot });
-        await supervisor.start();
+        try {
+          await supervisor.start();
+        } catch (err) {
+          await supervisor.stop().catch(() => {});
+          throw err;
+        }
 
         const shutdown = () => {
           void supervisor.stop().finally(() => process.exit(0));
@@ -123,8 +140,8 @@ export function createProgram(): Command {
       runAction(async () => {
         const globals = getGlobalOpts();
         const repoRoot = await detectWorkspaceRoot(globals.cwd);
-        const paths = resolveIssueQPaths(repoRoot);
-        const client = new DaemonClient(paths.socketPath);
+        const socketPath = resolveActiveSocketPath(repoRoot);
+        const client = new DaemonClient(socketPath);
         let status: DaemonStatusOutput;
         if (await client.isReachable()) {
           status = await client.call<DaemonStatusOutput>("daemon.status");
@@ -132,7 +149,7 @@ export function createProgram(): Command {
           status = {
             running: false,
             pid: null,
-            socketPath: paths.socketPath,
+            socketPath,
             startedAt: null,
             activeRuns: 0,
           };
@@ -152,14 +169,21 @@ export function createProgram(): Command {
       runAction(async () => {
         const globals = getGlobalOpts();
         const repoRoot = await detectWorkspaceRoot(globals.cwd);
-        const paths = resolveIssueQPaths(repoRoot);
-        const client = new DaemonClient(paths.socketPath);
-        if (!(await client.isReachable())) {
-          printSuccess({ stopped: true, wasRunning: false }, globals, () => "Daemon is not running");
+        const client = await getRunningDaemonClient(repoRoot);
+        if (!client) {
+          printSuccess(
+            { stopped: true, wasRunning: false },
+            globals,
+            () => "Daemon is not running",
+          );
           return;
         }
         await client.call("daemon.stop");
-        printSuccess({ stopped: true, wasRunning: true }, globals, () => "Daemon stop requested");
+        printSuccess(
+          { stopped: true, wasRunning: true },
+          globals,
+          () => "Daemon stop requested",
+        );
       }),
     );
 
@@ -189,21 +213,29 @@ export function createProgram(): Command {
         }) => {
           const globals = getGlobalOpts();
           const repoRoot = await detectWorkspaceRoot(globals.cwd);
-          const service = IssueQService.open(repoRoot);
-          try {
-            const created = service.createTask({
-              id: cmdOpts.id,
-              title: cmdOpts.title,
-              description: cmdOpts.description,
-              priority: cmdOpts.priority,
-              speculativeAllowed: cmdOpts.speculative,
-              acceptanceCriteria: cmdOpts.criteria,
-              initialStatus: cmdOpts.backlog ? "BACKLOG" : "READY",
-            });
-            printSuccess(created, globals, (t) => `${t.id} [${t.status}] ${t.title}`);
-          } finally {
-            service.close();
+          const payload = {
+            id: cmdOpts.id,
+            title: cmdOpts.title,
+            description: cmdOpts.description,
+            priority: cmdOpts.priority,
+            speculativeAllowed: cmdOpts.speculative,
+            acceptanceCriteria: cmdOpts.criteria,
+            initialStatus: cmdOpts.backlog ? ("BACKLOG" as const) : ("READY" as const),
+          };
+
+          const client = await getRunningDaemonClient(repoRoot);
+          let created: TaskRecord;
+          if (client) {
+            created = await client.call<TaskRecord>("task.create", payload);
+          } else {
+            const service = IssueQService.open(repoRoot);
+            try {
+              created = service.createTask(payload);
+            } finally {
+              service.close();
+            }
           }
+          printSuccess(created, globals, (t) => `${t.id} [${t.status}] ${t.title}`);
         },
       ),
     );
@@ -271,20 +303,28 @@ export function createProgram(): Command {
         ) => {
           const globals = getGlobalOpts();
           const repoRoot = await detectWorkspaceRoot(globals.cwd);
-          const service = IssueQService.open(repoRoot);
-          try {
-            const updated = service.updateTask({
-              taskId,
-              status: cmdOpts.status
-                ? TaskStatusSchema.parse(cmdOpts.status)
-                : undefined,
-              title: cmdOpts.title,
-              priority: cmdOpts.priority,
-            });
-            printSuccess(updated, globals, (t) => `${t.id} [${t.status}] ${t.title}`);
-          } finally {
-            service.close();
+          const payload = {
+            taskId,
+            status: cmdOpts.status
+              ? TaskStatusSchema.parse(cmdOpts.status)
+              : undefined,
+            title: cmdOpts.title,
+            priority: cmdOpts.priority,
+          };
+
+          const client = await getRunningDaemonClient(repoRoot);
+          let updated: TaskRecord;
+          if (client) {
+            updated = await client.call<TaskRecord>("task.update", payload);
+          } else {
+            const service = IssueQService.open(repoRoot);
+            try {
+              updated = service.updateTask(payload);
+            } finally {
+              service.close();
+            }
           }
+          printSuccess(updated, globals, (t) => `${t.id} [${t.status}] ${t.title}`);
         },
       ),
     );
@@ -299,6 +339,7 @@ export function createProgram(): Command {
     .option("-r, --role <role>", "Agent role", "coding")
     .option("-a, --adapter <name>", "Adapter name", "mock")
     .option("-i, --instructions <text>", "Instructions or shell command", "")
+    .option("--timeout <ms>", "Run timeout in milliseconds", (v) => Number(v))
     .option("--no-worktree", "Run directly in repo root instead of isolated worktree")
     .action(
       runAction(
@@ -307,6 +348,7 @@ export function createProgram(): Command {
           role: string;
           adapter: string;
           instructions: string;
+          timeout?: number;
           worktree: boolean;
         }) => {
           const globals = getGlobalOpts();
@@ -317,9 +359,16 @@ export function createProgram(): Command {
             role: AgentRoleSchema.parse(cmdOpts.role),
             adapter: cmdOpts.adapter,
             instructions: cmdOpts.instructions,
+            ...(cmdOpts.timeout !== undefined
+              ? { timeoutMs: cmdOpts.timeout }
+              : {}),
             createWorktree: cmdOpts.worktree,
           });
-          printSuccess(record, globals, (r) => `${r.id} [${r.status}] task=${r.taskId} adapter=${r.adapter}`);
+          printSuccess(
+            record,
+            globals,
+            (r) => `${r.id} [${r.status}] task=${r.taskId} adapter=${r.adapter}`,
+          );
         },
       ),
     );
@@ -335,11 +384,82 @@ export function createProgram(): Command {
         const service = IssueQService.open(repoRoot, { readonly: true });
         try {
           const record = service.getRun(runId);
-          printSuccess(record, globals, (r) => `${r.id} [${r.status}] task=${r.taskId} ${r.summary ?? ""}`.trim());
+          printSuccess(
+            record,
+            globals,
+            (r) => `${r.id} [${r.status}] task=${r.taskId} ${r.summary ?? ""}`.trim(),
+          );
         } finally {
           service.close();
         }
       }),
+    );
+
+  run
+    .command("wait")
+    .argument("<runId>", "Run ID")
+    .description("Block until an Agent run reaches a terminal status")
+    .option("--timeout <ms>", "Maximum wait time in milliseconds", (v) => Number(v))
+    .option(
+      "--interval <ms>",
+      "Polling interval in milliseconds",
+      (v) => Number(v),
+      150,
+    )
+    .action(
+      runAction(
+        async (
+          runId: string,
+          cmdOpts: { timeout?: number; interval: number },
+        ) => {
+          const globals = getGlobalOpts();
+          const repoRoot = await detectWorkspaceRoot(globals.cwd);
+          const input = RunWaitInputSchema.parse({
+            runId,
+            ...(cmdOpts.timeout !== undefined
+              ? { timeoutMs: cmdOpts.timeout }
+              : {}),
+            pollIntervalMs: cmdOpts.interval,
+          });
+
+          const deadline =
+            input.timeoutMs !== undefined ? Date.now() + input.timeoutMs : null;
+
+          const fetchRun = async (): Promise<AgentRunRecord> => {
+            const client = await getRunningDaemonClient(repoRoot);
+            if (client) {
+              return client.call<AgentRunRecord>("run.status", {
+                runId: input.runId,
+              });
+            }
+            const service = IssueQService.open(repoRoot, { readonly: true });
+            try {
+              return service.getRun(input.runId);
+            } finally {
+              service.close();
+            }
+          };
+
+          let record = await fetchRun();
+          while (!isTerminalAgentRunStatus(record.status)) {
+            if (deadline !== null && Date.now() >= deadline) {
+              throw new IssueQError(
+                "TIMEOUT",
+                `Timed out after ${input.timeoutMs}ms waiting for run ${input.runId} (status=${record.status})`,
+                { runId: input.runId, status: record.status },
+              );
+            }
+            await new Promise((r) => setTimeout(r, input.pollIntervalMs));
+            record = await fetchRun();
+          }
+
+          printSuccess(
+            record,
+            globals,
+            (r) => `${r.id} [${r.status}] task=${r.taskId} ${r.summary ?? ""}`.trim(),
+          );
+        },
+      ),
     );
 
   run
@@ -365,24 +485,90 @@ export function createProgram(): Command {
     .option("-a, --adapter <name>", "Adapter name", "mock")
     .option("-i, --instructions <text>", "QA instructions", "")
     .option("--commit <sha>", "Target commit SHA")
+    .option("--timeout <ms>", "QA timeout in milliseconds", (v) => Number(v))
     .action(
       runAction(
         async (
           taskId: string,
-          cmdOpts: { adapter: string; instructions: string; commit?: string },
+          cmdOpts: {
+            adapter: string;
+            instructions: string;
+            commit?: string;
+            timeout?: number;
+          },
         ) => {
           const globals = getGlobalOpts();
           const repoRoot = await detectWorkspaceRoot(globals.cwd);
           const client = await ensureDaemonRunning(repoRoot);
-          const result = await client.call("qa.submit", {
+          const result = await client.call<QaSubmitOutput>("qa.submit", {
             taskId,
             adapter: cmdOpts.adapter,
             instructions: cmdOpts.instructions,
             targetCommit: cmdOpts.commit,
+            ...(cmdOpts.timeout !== undefined
+              ? { timeoutMs: cmdOpts.timeout }
+              : {}),
           });
-          printSuccess(result, globals);
+          printSuccess(
+            result,
+            globals,
+            (res) =>
+              `${res.qaRun.id} [${res.qaRun.status}] task=${res.qaRun.taskId} agentRun=${res.agentRun.id}`,
+          );
         },
       ),
+    );
+
+  qa.command("status")
+    .argument("<qaRunId>", "QA Run ID")
+    .description("Get status of a QA run")
+    .action(
+      runAction(async (qaRunId: string) => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const service = IssueQService.open(repoRoot, { readonly: true });
+        try {
+          const record = service.getQARun(qaRunId);
+          printSuccess(
+            record,
+            globals,
+            (q) =>
+              `${q.id} [${q.status}] task=${q.taskId} commit=${q.targetCommit} ${q.summary ?? ""}`.trim(),
+          );
+        } finally {
+          service.close();
+        }
+      }),
+    );
+
+  qa.command("list")
+    .description("List QA verification runs")
+    .option("--task <taskId>", "Filter by task ID")
+    .option("-l, --limit <n>", "Max results", (v) => Number(v), 50)
+    .action(
+      runAction(async (cmdOpts: { task?: string; limit: number }) => {
+        const globals = getGlobalOpts();
+        const repoRoot = await detectWorkspaceRoot(globals.cwd);
+        const service = IssueQService.open(repoRoot, { readonly: true });
+        try {
+          const runs = service.listQARuns({
+            taskId: cmdOpts.task,
+            limit: cmdOpts.limit,
+          });
+          printSuccess(runs, globals, (list: QARunRecord[]) =>
+            list.length === 0
+              ? "No QA runs found."
+              : list
+                  .map(
+                    (q) =>
+                      `${q.id}\t${q.status}\t${q.taskId}\t${q.targetCommit.slice(0, 10)}`,
+                  )
+                  .join("\n"),
+          );
+        } finally {
+          service.close();
+        }
+      }),
     );
 
   // --- issueq event ---
@@ -405,25 +591,38 @@ export function createProgram(): Command {
         }) => {
           const globals = getGlobalOpts();
           const repoRoot = await detectWorkspaceRoot(globals.cwd);
-          const readonly = !cmdOpts.cursor || !cmdOpts.advance;
-          const service = IssueQService.open(repoRoot, { readonly });
-          try {
-            const output: EventReadOutput = service.readEvents({
-              since: cmdOpts.since,
-              cursor: cmdOpts.cursor,
-              advanceCursor: cmdOpts.advance,
-              limit: cmdOpts.limit,
-            });
-            printSuccess(output, globals, (o) =>
-              o.events.length === 0
-                ? `No new events (lastSeq=${o.lastSeq})`
-                : o.events
-                    .map((e) => `#${e.seq} ${e.type} ${e.entityType}:${e.entityId}`)
-                    .join("\n"),
-            );
-          } finally {
-            service.close();
+          const payload = {
+            since: cmdOpts.since,
+            cursor: cmdOpts.cursor,
+            advanceCursor: cmdOpts.advance,
+            limit: cmdOpts.limit,
+          };
+
+          const shouldRouteWrite = Boolean(cmdOpts.cursor && cmdOpts.advance);
+          const client = shouldRouteWrite
+            ? await getRunningDaemonClient(repoRoot)
+            : null;
+
+          let output: EventReadOutput;
+          if (client) {
+            output = await client.call<EventReadOutput>("event.read", payload);
+          } else {
+            const readonly = !shouldRouteWrite;
+            const service = IssueQService.open(repoRoot, { readonly });
+            try {
+              output = service.readEvents(payload);
+            } finally {
+              service.close();
+            }
           }
+
+          printSuccess(output, globals, (o) =>
+            o.events.length === 0
+              ? `No new events (lastSeq=${o.lastSeq})`
+              : o.events
+                  .map((e) => `#${e.seq} ${e.type} ${e.entityType}:${e.entityId}`)
+                  .join("\n"),
+          );
         },
       ),
     );

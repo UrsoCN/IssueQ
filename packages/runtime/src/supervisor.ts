@@ -1,12 +1,26 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { IssueQService } from "@issueq/core";
-import { getHeadCommit, isGitRepo, WorktreeManager } from "@issueq/git";
+import {
+  IssueQService,
+  isTerminalAgentRunStatus,
+  isTerminalQARunStatus,
+} from "@issueq/core";
+import {
+  WorktreeManager,
+  anchorRunCommit,
+  captureWorktreeResult,
+  getHeadCommit,
+  isGitRepo,
+} from "@issueq/git";
 import {
   EventReadInputSchema,
   IssueQError,
   JsonRpcRequestSchema,
+  QAReportSchema,
+  QaGetInputSchema,
+  QaListInputSchema,
   QaSubmitInputSchema,
   RunCancelInputSchema,
   RunSpawnInputSchema,
@@ -16,37 +30,91 @@ import {
   TaskListInputSchema,
   TaskUpdateInputSchema,
   toIssueQError,
+  type AgentRole,
   type AgentRunRecord,
+  type AgentRunStatus,
   type DaemonStatusOutput,
   type JsonRpcResponse,
+  type QaSubmitOutput,
+  type QAReport,
+  type QAVerdict,
 } from "@issueq/protocol";
 import {
   AdapterRegistry,
+  CliAgentAdapter,
   MockAdapter,
   ShellAdapter,
   type AgentRunHandle,
+  type AgentRunResult,
 } from "./adapter.js";
+import {
+  acquireSingletonLock,
+  isIssueQWorkerProcess,
+  isProcessAlive,
+  releaseSingletonLock,
+  terminateProcessTree,
+} from "./process-utils.js";
 
 export interface SupervisorOptions {
   repoRoot: string;
   adapters?: AdapterRegistry;
+  leaseMs?: number;
+  heartbeatIntervalMs?: number;
+  leaseCheckIntervalMs?: number;
+  killGraceMs?: number;
+}
+
+interface ActiveRunEntry {
+  runId: string;
+  taskId: string;
+  role: AgentRole;
+  handle: AgentRunHandle;
+  workspace: string;
+  createdWorktree: boolean;
+  qaRunId?: string;
+  qaReportPath?: string;
+  startedAtMs: number;
+  timeoutMs: number;
 }
 
 export class SupervisorDaemon {
   private readonly service: IssueQService;
   private readonly adapters: AdapterRegistry;
-  private readonly activeHandles = new Map<string, AgentRunHandle>();
+  private readonly activeRuns = new Map<string, ActiveRunEntry>();
+  private readonly instanceId = crypto.randomBytes(6).toString("hex");
+  private readonly leaseMs: number;
+  private readonly heartbeatIntervalMs: number;
+  private readonly leaseCheckIntervalMs: number;
+  private readonly killGraceMs: number;
+
   private server: net.Server | null = null;
   private startedAt: string | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private watchdogTimer: NodeJS.Timeout | null = null;
+  private lockAcquired = false;
+  private stopping = false;
 
   constructor(options: SupervisorOptions) {
     this.service = IssueQService.open(options.repoRoot);
+    const config = this.service.loadConfig();
+
+    this.leaseMs = options.leaseMs ?? config.leaseMs;
+    this.heartbeatIntervalMs =
+      options.heartbeatIntervalMs ?? config.heartbeatIntervalMs;
+    this.leaseCheckIntervalMs =
+      options.leaseCheckIntervalMs ??
+      Math.max(200, Math.min(this.heartbeatIntervalMs, 5000));
+    this.killGraceMs = options.killGraceMs ?? 1500;
+
     if (options.adapters) {
       this.adapters = options.adapters;
     } else {
       this.adapters = new AdapterRegistry();
       this.adapters.register(new MockAdapter());
-      this.adapters.register(new ShellAdapter());
+      this.adapters.register(new ShellAdapter({ killGraceMs: this.killGraceMs }));
+      for (const tpl of config.cliAdapters) {
+        this.adapters.register(new CliAgentAdapter(tpl));
+      }
     }
   }
 
@@ -55,75 +123,281 @@ export class SupervisorDaemon {
   }
 
   async start(): Promise<void> {
-    this.recoverOrphanRuns();
-
-    if (fs.existsSync(this.socketPath)) {
-      fs.rmSync(this.socketPath, { force: true });
-    }
-
+    this.stopping = false;
     this.startedAt = new Date().toISOString();
-    fs.writeFileSync(
-      this.service.paths.pidPath,
-      JSON.stringify(
-        { pid: process.pid, startedAt: this.startedAt, socketPath: this.socketPath },
-        null,
-        2,
-      ) + "\n",
-      "utf8",
-    );
 
-    this.server = net.createServer((socket) => {
-      let buffer = "";
-      socket.on("data", (chunk) => {
-        buffer += chunk.toString("utf8");
-        let newlineIdx = buffer.indexOf("\n");
-        while (newlineIdx !== -1) {
-          const line = buffer.slice(0, newlineIdx).trim();
-          buffer = buffer.slice(newlineIdx + 1);
-          if (line) {
-            void this.handleLine(line).then((resp) => {
-              if (!socket.destroyed) {
-                socket.write(JSON.stringify(resp) + "\n");
-              }
-            });
+    acquireSingletonLock(this.service.paths.lockPath, {
+      pid: process.pid,
+      instanceId: this.instanceId,
+      startedAt: this.startedAt,
+      socketPath: this.socketPath,
+    });
+    this.lockAcquired = true;
+
+    try {
+      await this.recoverOrphanRuns();
+
+      // Safe to remove stale socket ONLY after acquiring the singleton lock
+      if (fs.existsSync(this.socketPath)) {
+        fs.rmSync(this.socketPath, { force: true });
+      }
+
+      fs.mkdirSync(path.dirname(this.socketPath), { recursive: true });
+      fs.writeFileSync(
+        this.service.paths.pidPath,
+        JSON.stringify(
+          {
+            pid: process.pid,
+            startedAt: this.startedAt,
+            socketPath: this.socketPath,
+          },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+
+      this.server = net.createServer((socket) => {
+        let buffer = "";
+        socket.on("data", (chunk) => {
+          buffer += chunk.toString("utf8");
+          let newlineIdx = buffer.indexOf("\n");
+          while (newlineIdx !== -1) {
+            const line = buffer.slice(0, newlineIdx).trim();
+            buffer = buffer.slice(newlineIdx + 1);
+            if (line) {
+              void this.handleLine(line).then((resp) => {
+                if (!socket.destroyed) {
+                  socket.write(JSON.stringify(resp) + "\n");
+                }
+              });
+            }
+            newlineIdx = buffer.indexOf("\n");
           }
-          newlineIdx = buffer.indexOf("\n");
-        }
+        });
       });
-    });
 
-    await new Promise<void>((resolve, reject) => {
-      this.server!.once("error", reject);
-      this.server!.listen(this.socketPath, () => resolve());
-    });
+      await new Promise<void>((resolve, reject) => {
+        this.server!.once("error", reject);
+        this.server!.listen(this.socketPath, () => resolve());
+      });
+
+      this.startBackgroundLoops();
+    } catch (err) {
+      if (fs.existsSync(this.service.paths.pidPath)) {
+        fs.rmSync(this.service.paths.pidPath, { force: true });
+      }
+      if (this.lockAcquired) {
+        releaseSingletonLock(this.service.paths.lockPath, this.instanceId);
+        this.lockAcquired = false;
+      }
+      throw err;
+    }
   }
 
   async stop(): Promise<void> {
-    for (const handle of this.activeHandles.values()) {
-      await handle.cancel();
+    if (this.stopping) return;
+    this.stopping = true;
+
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
     }
-    this.activeHandles.clear();
+    if (this.watchdogTimer) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+
+    const entries = [...this.activeRuns.values()];
+    this.activeRuns.clear();
+    await Promise.allSettled(entries.map((entry) => entry.handle.cancel()));
 
     if (this.server) {
       await new Promise<void>((resolve) => this.server!.close(() => resolve()));
       this.server = null;
     }
-    if (fs.existsSync(this.socketPath)) {
-      fs.rmSync(this.socketPath, { force: true });
-    }
-    if (fs.existsSync(this.service.paths.pidPath)) {
-      fs.rmSync(this.service.paths.pidPath, { force: true });
+    if (this.lockAcquired) {
+      if (fs.existsSync(this.socketPath)) {
+        fs.rmSync(this.socketPath, { force: true });
+      }
+      if (fs.existsSync(this.service.paths.pidPath)) {
+        fs.rmSync(this.service.paths.pidPath, { force: true });
+      }
+      releaseSingletonLock(this.service.paths.lockPath, this.instanceId);
+      this.lockAcquired = false;
     }
     this.service.close();
   }
 
-  private recoverOrphanRuns(): void {
-    const stale = this.service.listActiveRuns();
-    for (const run of stale) {
+  private startBackgroundLoops(): void {
+    this.heartbeatTimer = setInterval(() => {
+      if (this.stopping) return;
+      for (const entry of this.activeRuns.values()) {
+        if (entry.handle.pid && !isProcessAlive(entry.handle.pid)) {
+          continue;
+        }
+        try {
+          this.service.heartbeatRun(entry.runId, this.leaseMs);
+        } catch {
+          // Ignore transient DB or already-finished run errors
+        }
+      }
+    }, this.heartbeatIntervalMs);
+    this.heartbeatTimer.unref();
+
+    this.watchdogTimer = setInterval(() => {
+      if (this.stopping) return;
+      void this.checkExpiredLeases();
+    }, this.leaseCheckIntervalMs);
+    this.watchdogTimer.unref();
+  }
+
+  private async checkExpiredLeases(): Promise<void> {
+    if (this.stopping) return;
+
+    const expired = this.service.listExpiredLeaseRuns();
+    for (const run of expired) {
+      if (this.stopping) return;
+      const entry = this.activeRuns.get(run.id);
+      if (entry) {
+        this.activeRuns.delete(run.id);
+      }
+
+      if (run.pid && isIssueQWorkerProcess(run.pid, run.id, run.worktreePath)) {
+        await terminateProcessTree(run.pid, { graceMs: this.killGraceMs });
+      }
+      if (entry) {
+        await entry.handle.cancel().catch(() => {});
+      }
+
+      if (this.stopping) return;
+      const latest = this.service.getRun(run.id);
+      if (isTerminalAgentRunStatus(latest.status)) continue;
+
+      this.service.transitionRun(run.id, "TIMEOUT", {
+        summary: "Worker lease expired without heartbeat",
+      });
+
+      this.handleTaskAfterFailedRun(latest.taskId, latest.role, run.id, "lease_expired");
+
+      const qaRun =
+        (entry?.qaRunId ? this.service.getQARun(entry.qaRunId) : null) ??
+        this.service.getQARunByAgentRunId(run.id);
+      if (qaRun && !isTerminalQARunStatus(qaRun.status)) {
+        this.service.transitionQARun(qaRun.id, "INCONCLUSIVE", {
+          summary: "QA worker lease expired",
+        });
+      }
+
+      if (entry?.role === "qa" && entry.createdWorktree) {
+        await this.cleanupWorktreeBestEffort(entry.workspace);
+      }
+    }
+  }
+
+  private async recoverOrphanRuns(): Promise<void> {
+    const staleRuns = this.service.listActiveRuns();
+    for (const run of staleRuns) {
+      if (run.pid && isIssueQWorkerProcess(run.pid, run.id, run.worktreePath)) {
+        await terminateProcessTree(run.pid, { graceMs: this.killGraceMs });
+      }
+
       this.service.transitionRun(run.id, "FAILED", {
-        summary: "Marked FAILED during supervisor startup recovery",
+        summary: "Marked FAILED during supervisor startup recovery (supervisor_crash_recovery)",
+      });
+
+      this.handleTaskAfterFailedRun(
+        run.taskId,
+        run.role,
+        run.id,
+        "supervisor_crash_recovery",
+      );
+    }
+
+    const staleQARuns = this.service.listActiveQARuns();
+    for (const qaRun of staleQARuns) {
+      this.service.transitionQARun(qaRun.id, "INCONCLUSIVE", {
+        summary:
+          "Marked INCONCLUSIVE during supervisor startup recovery (supervisor_crash_recovery)",
       });
     }
+  }
+
+  private handleTaskAfterFailedRun(
+    taskId: string,
+    role: AgentRole,
+    runId: string,
+    reason: string,
+  ): void {
+    try {
+      const task = this.service.getTask(taskId);
+      const maxRetries = this.service.loadConfig().maxRetries;
+
+      if (role === "coding" && task.status === "EXECUTING") {
+        if (task.retryCount + 1 > maxRetries) {
+          this.service.transitionTask(task.id, "BLOCKED", {
+            incrementRetry: true,
+            reason: `${reason}:max_retries_exceeded`,
+            extraPayload: { runId },
+          });
+        } else {
+          this.service.transitionTask(task.id, "ACTION_READY", {
+            incrementRetry: true,
+            reason,
+            extraPayload: { runId },
+          });
+        }
+      } else if (role === "repair" && task.status === "REPAIRING") {
+        if (task.retryCount + 1 > maxRetries) {
+          this.service.transitionTask(task.id, "BLOCKED", {
+            incrementRetry: true,
+            reason: `${reason}:max_retries_exceeded`,
+            extraPayload: { runId },
+          });
+        } else {
+          this.service.transitionTask(task.id, "QA_FAILED", {
+            incrementRetry: true,
+            reason,
+            extraPayload: { runId },
+          });
+        }
+      }
+    } catch {
+      // Ignore if task was deleted or already transitioned manually
+    }
+  }
+
+  private async cleanupWorktreeBestEffort(worktreePath: string): Promise<void> {
+    try {
+      const wtManager = new WorktreeManager(
+        this.service.paths.repoRoot,
+        this.service.paths.worktreesDir,
+      );
+      await wtManager.remove(worktreePath, { force: true });
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+
+  private buildWorkerEnv(params: {
+    runId: string;
+    taskId: string;
+    role: AgentRole;
+    workspace: string;
+    baseCommit: string | null;
+    extra?: Record<string, string>;
+  }): Record<string, string> {
+    return {
+      ISSUEQ_REPO_ROOT: this.service.paths.repoRoot,
+      ISSUEQ_STATE_DIR: this.service.paths.stateDir,
+      ISSUEQ_ARTIFACTS_DIR: this.service.paths.artifactsDir,
+      ISSUEQ_TASK_ID: params.taskId,
+      ISSUEQ_RUN_ID: params.runId,
+      ISSUEQ_ROLE: params.role,
+      ISSUEQ_WORKSPACE: params.workspace,
+      ...(params.baseCommit ? { ISSUEQ_BASE_COMMIT: params.baseCommit } : {}),
+      ...(params.extra ?? {}),
+    };
   }
 
   private async handleLine(line: string): Promise<JsonRpcResponse> {
@@ -159,7 +433,7 @@ export class SupervisorDaemon {
           pid: process.pid,
           socketPath: this.socketPath,
           startedAt: this.startedAt,
-          activeRuns: this.activeHandles.size,
+          activeRuns: this.activeRuns.size,
         };
         return status;
       }
@@ -191,6 +465,12 @@ export class SupervisorDaemon {
       }
       case "qa.submit":
         return this.submitQa(QaSubmitInputSchema.parse(params));
+      case "qa.get": {
+        const { qaRunId } = QaGetInputSchema.parse(params);
+        return this.service.getQARun(qaRunId);
+      }
+      case "qa.list":
+        return this.service.listQARuns(QaListInputSchema.parse(params ?? {}));
       case "event.read":
         return this.service.readEvents(EventReadInputSchema.parse(params ?? {}));
       default:
@@ -202,11 +482,36 @@ export class SupervisorDaemon {
     input: ReturnType<typeof RunSpawnInputSchema.parse>,
   ): Promise<AgentRunRecord> {
     const adapter = this.adapters.get(input.adapter);
-    this.service.getTask(input.taskId);
+    const task = this.service.getTask(input.taskId);
+
+    if (
+      input.role === "coding" &&
+      task.status !== "READY" &&
+      task.status !== "ACTION_READY"
+    ) {
+      throw new IssueQError(
+        "INVALID_STATE_TRANSITION",
+        `Cannot spawn coding run for task ${task.id} in state ${task.status} (expected READY or ACTION_READY)`,
+        { taskId: task.id, status: task.status },
+      );
+    }
+
+    if (input.role === "repair" && task.status !== "QA_FAILED") {
+      throw new IssueQError(
+        "INVALID_STATE_TRANSITION",
+        `Cannot spawn repair run for task ${task.id} in state ${task.status} (expected QA_FAILED)`,
+        { taskId: task.id, status: task.status },
+      );
+    }
 
     const repoRoot = this.service.paths.repoRoot;
     const gitRepo = await isGitRepo(repoRoot);
-    const baseCommit = gitRepo ? await getHeadCommit(repoRoot) : null;
+    const baseCommit =
+      input.role === "repair" && task.headCommit
+        ? task.headCommit
+        : gitRepo
+          ? await getHeadCommit(repoRoot)
+          : null;
 
     const run = this.service.createRunRecord({
       taskId: input.taskId,
@@ -217,103 +522,430 @@ export class SupervisorDaemon {
 
     const logPath = path.join(this.service.paths.logsDir, `${run.id}.log`);
     let workspace = repoRoot;
+    let createdWorktree = false;
 
-    if (input.createWorktree && gitRepo && baseCommit) {
-      const wtManager = new WorktreeManager(
-        repoRoot,
-        this.service.paths.worktreesDir,
-      );
-      const wt = await wtManager.create({
-        name: `${input.taskId}-${run.id}`,
-        baseRef: baseCommit,
-      });
-      workspace = wt.path;
-    }
-
-    this.service.transitionRun(run.id, "STARTING", {
-      worktreePath: workspace,
-      logPath,
-    });
-
-    const handle = await adapter.start({
-      runId: run.id,
-      taskId: input.taskId,
-      role: input.role,
-      workspace,
-      baseCommit,
-      instructions: input.instructions,
-      timeoutMs: input.timeoutMs,
-      logPath,
-    });
-
-    this.activeHandles.set(run.id, handle);
-    const runningRecord = this.service.transitionRun(run.id, "RUNNING", {
-      pid: handle.pid ?? null,
-    });
-
-    void handle.done
-      .then((res) => {
-        this.activeHandles.delete(run.id);
-        const current = this.service.getRun(run.id);
-        if (current.status !== "RUNNING") return;
-        this.service.transitionRun(
-          run.id,
-          res.exitCode === 0 ? "COMPLETED" : "FAILED",
-          {
-            exitCode: res.exitCode,
-            outputCommit: res.outputCommit ?? null,
-            summary: res.summary,
-          },
+    try {
+      if (input.createWorktree && gitRepo && baseCommit) {
+        const wtManager = new WorktreeManager(
+          repoRoot,
+          this.service.paths.worktreesDir,
         );
-      })
-      .catch((err) => {
-        this.activeHandles.delete(run.id);
-        const current = this.service.getRun(run.id);
-        if (current.status !== "RUNNING") return;
+        const wt = await wtManager.create({
+          name: `${input.taskId}-${run.id}`,
+          baseRef: baseCommit,
+        });
+        workspace = wt.path;
+        createdWorktree = true;
+      }
+
+      this.service.transitionRun(run.id, "STARTING", {
+        worktreePath: workspace,
+        logPath,
+      });
+
+      const env = this.buildWorkerEnv({
+        runId: run.id,
+        taskId: input.taskId,
+        role: input.role,
+        workspace,
+        baseCommit,
+      });
+
+      const handle = await adapter.start({
+        runId: run.id,
+        taskId: input.taskId,
+        role: input.role,
+        workspace,
+        baseCommit,
+        instructions: input.instructions,
+        timeoutMs: input.timeoutMs,
+        logPath,
+        env,
+      });
+
+      const leaseExpiresAt = new Date(Date.now() + this.leaseMs).toISOString();
+      const runningRecord = this.service.transitionRun(run.id, "RUNNING", {
+        pid: handle.pid ?? null,
+        leaseExpiresAt,
+      });
+
+      // Drive Task state on successful worker startup
+      if (input.role === "coding") {
+        if (task.status === "READY") {
+          this.service.transitionTask(task.id, "ACTION_READY", {
+            reason: "coding_run_started",
+            extraPayload: { runId: run.id },
+          });
+        }
+        this.service.transitionTask(task.id, "EXECUTING", {
+          assignedWorktree: workspace,
+          reason: "coding_run_started",
+          extraPayload: { runId: run.id },
+        });
+      } else if (input.role === "repair") {
+        this.service.transitionTask(task.id, "REPAIRING", {
+          assignedWorktree: workspace,
+          reason: "repair_run_started",
+          extraPayload: { runId: run.id },
+        });
+      }
+
+      const entry: ActiveRunEntry = {
+        runId: run.id,
+        taskId: input.taskId,
+        role: input.role,
+        handle,
+        workspace,
+        createdWorktree,
+        startedAtMs: Date.now(),
+        timeoutMs: input.timeoutMs,
+      };
+      this.activeRuns.set(run.id, entry);
+
+      this.attachCompletionHandler(entry);
+
+      return runningRecord;
+    } catch (err) {
+      const currentRun = this.service.getRun(run.id);
+      if (!isTerminalAgentRunStatus(currentRun.status)) {
         this.service.transitionRun(run.id, "FAILED", {
           summary: err instanceof Error ? err.message : String(err),
         });
+      }
+      if (createdWorktree) {
+        await this.cleanupWorktreeBestEffort(workspace);
+      }
+      throw err;
+    }
+  }
+
+  private attachCompletionHandler(entry: ActiveRunEntry): void {
+    void entry.handle.done
+      .then(async (res) => {
+        await this.handleRunCompletion(entry, res);
+      })
+      .catch(async (err) => {
+        await this.handleRunError(entry, err);
+      });
+  }
+
+  private readStructuredQAReport(reportPath?: string): QAReport | null {
+    if (!reportPath || !fs.existsSync(reportPath)) {
+      return null;
+    }
+    try {
+      const raw = JSON.parse(fs.readFileSync(reportPath, "utf8")) as unknown;
+      return QAReportSchema.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  private async handleRunCompletion(
+    entry: ActiveRunEntry,
+    res: AgentRunResult,
+  ): Promise<void> {
+    this.activeRuns.delete(entry.runId);
+    if (this.stopping) {
+      if (entry.role === "qa" && entry.createdWorktree) {
+        await this.cleanupWorktreeBestEffort(entry.workspace);
+      }
+      return;
+    }
+
+    try {
+      const current = this.service.getRun(entry.runId);
+      if (isTerminalAgentRunStatus(current.status)) {
+        return;
+      }
+
+      const finalStatus: AgentRunStatus = res.timedOut
+        ? "TIMEOUT"
+        : res.exitCode === 0
+          ? "COMPLETED"
+          : "FAILED";
+
+      let outputCommit: string | null = null;
+      let captureMeta: Record<string, unknown> | null = null;
+
+      if (entry.role === "coding" || entry.role === "repair") {
+        const isRepo = await isGitRepo(entry.workspace);
+        if (isRepo) {
+          const capture = await captureWorktreeResult(
+            entry.workspace,
+            current.baseCommit,
+          );
+          captureMeta = {
+            hasNewCommit: capture.hasNewCommit,
+            isDirty: capture.isDirty,
+            changedFiles: capture.changedFiles,
+            diffStat: capture.diffStat,
+          };
+          if (capture.hasNewCommit && capture.headCommit) {
+            outputCommit = capture.headCommit;
+            await anchorRunCommit(
+              this.service.paths.repoRoot,
+              entry.runId,
+              outputCommit,
+              entry.taskId,
+            );
+          }
+        }
+        if (
+          !outputCommit &&
+          res.outputCommit &&
+          res.outputCommit !== current.baseCommit
+        ) {
+          outputCommit = res.outputCommit;
+          if (await isGitRepo(this.service.paths.repoRoot)) {
+            await anchorRunCommit(
+              this.service.paths.repoRoot,
+              entry.runId,
+              outputCommit,
+              entry.taskId,
+            ).catch(() => {});
+          }
+        }
+      }
+
+      this.service.transitionRun(entry.runId, finalStatus, {
+        exitCode: res.exitCode,
+        outputCommit,
+        summary: res.summary,
+        resultJson: {
+          ...(captureMeta ? { git: captureMeta } : {}),
+          ...(res.artifacts ? { artifacts: res.artifacts } : {}),
+          ...(res.tokenUsage ? { tokenUsage: res.tokenUsage } : {}),
+        },
       });
 
-    return runningRecord;
+      if (entry.role === "coding") {
+        const task = this.service.getTask(entry.taskId);
+        if (task.status === "EXECUTING") {
+          if (finalStatus === "COMPLETED" && outputCommit) {
+            this.service.transitionTask(task.id, "QA_PENDING", {
+              headCommit: outputCommit,
+              reason: "commit_created",
+              extraPayload: { runId: entry.runId },
+            });
+          } else {
+            const failureReason =
+              finalStatus === "TIMEOUT"
+                ? "coding_run_timeout"
+                : finalStatus === "FAILED"
+                  ? "coding_run_failed"
+                  : "no_commit_created";
+            this.handleTaskAfterFailedRun(
+              task.id,
+              "coding",
+              entry.runId,
+              failureReason,
+            );
+          }
+        }
+      } else if (entry.role === "repair") {
+        const task = this.service.getTask(entry.taskId);
+        if (task.status === "REPAIRING") {
+          if (finalStatus === "COMPLETED" && outputCommit) {
+            this.service.markTaskQARunsStale(task.id);
+            this.service.transitionTask(task.id, "QA_PENDING", {
+              headCommit: outputCommit,
+              reason: "repair_commit_created",
+              extraPayload: { runId: entry.runId },
+            });
+          } else {
+            const failureReason =
+              finalStatus === "TIMEOUT"
+                ? "repair_run_timeout"
+                : finalStatus === "FAILED"
+                  ? "repair_run_failed"
+                  : "no_repair_commit_created";
+            this.handleTaskAfterFailedRun(
+              task.id,
+              "repair",
+              entry.runId,
+              failureReason,
+            );
+          }
+        }
+      } else if (entry.role === "qa" && entry.qaRunId) {
+        const qaRun = this.service.getQARun(entry.qaRunId);
+        if (!isTerminalQARunStatus(qaRun.status)) {
+          if (finalStatus === "TIMEOUT") {
+            this.service.transitionQARun(qaRun.id, "INCONCLUSIVE", {
+              summary: res.summary,
+            });
+          } else {
+            const report = this.readStructuredQAReport(entry.qaReportPath);
+            let verdict: QAVerdict;
+            let summary: string;
+            let reportPath: string | null = null;
+
+            if (report) {
+              verdict = report.verdict;
+              summary = report.summary || res.summary;
+              reportPath = entry.qaReportPath ?? null;
+            } else {
+              verdict = res.exitCode === 0 ? "PASSED" : "FAILED";
+              summary = res.summary;
+            }
+
+            this.service.transitionQARun(qaRun.id, verdict, {
+              summary,
+              reportPath,
+            });
+
+            const task = this.service.getTask(entry.taskId);
+            if (task.status === "QA_PENDING") {
+              if (verdict === "PASSED") {
+                this.service.transitionTask(task.id, "QA_PASSED", {
+                  reason: "qa_passed",
+                  extraPayload: { qaRunId: qaRun.id, runId: entry.runId },
+                });
+              } else if (verdict === "FAILED") {
+                this.service.transitionTask(task.id, "QA_FAILED", {
+                  reason: "qa_failed",
+                  extraPayload: { qaRunId: qaRun.id, runId: entry.runId },
+                });
+              }
+              // INCONCLUSIVE leaves task in QA_PENDING
+            }
+          }
+        }
+      }
+    } finally {
+      if (entry.role === "qa" && entry.createdWorktree) {
+        await this.cleanupWorktreeBestEffort(entry.workspace);
+      }
+    }
+  }
+
+  private async handleRunError(
+    entry: ActiveRunEntry,
+    err: unknown,
+  ): Promise<void> {
+    this.activeRuns.delete(entry.runId);
+    if (this.stopping) {
+      if (entry.role === "qa" && entry.createdWorktree) {
+        await this.cleanupWorktreeBestEffort(entry.workspace);
+      }
+      return;
+    }
+
+    try {
+      const message = err instanceof Error ? err.message : String(err);
+      const current = this.service.getRun(entry.runId);
+      if (!isTerminalAgentRunStatus(current.status)) {
+        this.service.transitionRun(entry.runId, "FAILED", {
+          summary: message,
+        });
+      }
+
+      if (entry.role === "qa" && entry.qaRunId) {
+        const qaRun = this.service.getQARun(entry.qaRunId);
+        if (!isTerminalQARunStatus(qaRun.status)) {
+          this.service.transitionQARun(qaRun.id, "INCONCLUSIVE", {
+            summary: `QA worker error: ${message}`,
+          });
+        }
+      } else {
+        this.handleTaskAfterFailedRun(
+          entry.taskId,
+          entry.role,
+          entry.runId,
+          "worker_runtime_error",
+        );
+      }
+    } finally {
+      if (entry.role === "qa" && entry.createdWorktree) {
+        await this.cleanupWorktreeBestEffort(entry.workspace);
+      }
+    }
   }
 
   private async cancelRun(runId: string): Promise<AgentRunRecord> {
-    const handle = this.activeHandles.get(runId);
-    if (handle) {
-      await handle.cancel();
-      this.activeHandles.delete(runId);
+    const entry = this.activeRuns.get(runId);
+    if (entry) {
+      this.activeRuns.delete(runId);
     }
+
     const current = this.service.getRun(runId);
-    if (
-      current.status === "CREATED" ||
-      current.status === "STARTING" ||
-      current.status === "RUNNING"
-    ) {
-      return this.service.transitionRun(runId, "CANCELLED", {
+    let updated = current;
+
+    if (!isTerminalAgentRunStatus(current.status)) {
+      updated = this.service.transitionRun(runId, "CANCELLED", {
         summary: "Cancelled by user request",
       });
     }
-    return current;
+
+    if (entry) {
+      await entry.handle.cancel();
+    } else if (
+      current.pid &&
+      isIssueQWorkerProcess(current.pid, current.id, current.worktreePath)
+    ) {
+      await terminateProcessTree(current.pid, { graceMs: this.killGraceMs });
+    }
+
+    if (current.role === "coding") {
+      try {
+        const task = this.service.getTask(current.taskId);
+        if (task.status === "EXECUTING") {
+          this.service.transitionTask(task.id, "ACTION_READY", {
+            reason: "run_cancelled",
+            extraPayload: { runId },
+          });
+        }
+      } catch {
+        // Ignore if task no longer exists or already changed
+      }
+    } else if (current.role === "repair") {
+      try {
+        const task = this.service.getTask(current.taskId);
+        if (task.status === "REPAIRING") {
+          this.service.transitionTask(task.id, "QA_FAILED", {
+            reason: "run_cancelled",
+            extraPayload: { runId },
+          });
+        }
+      } catch {
+        // Ignore
+      }
+    } else if (current.role === "qa") {
+      const qaRun =
+        (entry?.qaRunId ? this.service.getQARun(entry.qaRunId) : null) ??
+        this.service.getQARunByAgentRunId(runId);
+      if (qaRun && !isTerminalQARunStatus(qaRun.status)) {
+        this.service.transitionQARun(qaRun.id, "INCONCLUSIVE", {
+          summary: "QA run cancelled by user request",
+        });
+      }
+      if (entry?.createdWorktree) {
+        await this.cleanupWorktreeBestEffort(entry.workspace);
+      }
+    }
+
+    return updated;
   }
 
   private async submitQa(
     input: ReturnType<typeof QaSubmitInputSchema.parse>,
-  ) {
+  ): Promise<QaSubmitOutput> {
+    const adapter = this.adapters.get(input.adapter);
     const task = this.service.getTask(input.taskId);
+    const repoRoot = this.service.paths.repoRoot;
+    const gitRepo = await isGitRepo(repoRoot);
     const targetCommit =
       input.targetCommit ??
       task.headCommit ??
-      (await getHeadCommit(this.service.paths.repoRoot)) ??
+      (gitRepo ? await getHeadCommit(repoRoot) : null) ??
       "HEAD";
 
-    const run = await this.spawnRun({
+    const run = this.service.createRunRecord({
       taskId: input.taskId,
       role: "qa",
-      adapter: input.adapter,
-      instructions: input.instructions,
-      timeoutMs: 300_000,
-      createWorktree: false,
+      adapter: adapter.name,
+      baseCommit: targetCommit,
     });
 
     const qaRun = this.service.createQARun({
@@ -322,6 +954,114 @@ export class SupervisorDaemon {
       targetCommit,
     });
 
-    return { qaRun, agentRun: run };
+    const logPath = path.join(this.service.paths.logsDir, `${run.id}.log`);
+    const qaReportPath = path.join(
+      this.service.paths.artifactsDir,
+      `${run.id}.qa.json`,
+    );
+
+    let qaWorkspace = repoRoot;
+    let createdWorktree = false;
+
+    if (gitRepo) {
+      try {
+        const wtManager = new WorktreeManager(
+          repoRoot,
+          this.service.paths.worktreesDir,
+        );
+        const wt = await wtManager.create({
+          name: `qa-${task.id}-${qaRun.id}`,
+          baseRef: targetCommit,
+        });
+        qaWorkspace = wt.path;
+        createdWorktree = true;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const failedRun = this.service.transitionRun(run.id, "FAILED", {
+          logPath,
+          summary: `Failed to checkout QA worktree for ${targetCommit}: ${message}`,
+        });
+        const inconclusiveQa = this.service.transitionQARun(
+          qaRun.id,
+          "INCONCLUSIVE",
+          {
+            summary: `Failed to checkout QA worktree for ${targetCommit}: ${message}`,
+          },
+        );
+        return { qaRun: inconclusiveQa, agentRun: failedRun };
+      }
+    }
+
+    try {
+      this.service.transitionRun(run.id, "STARTING", {
+        worktreePath: qaWorkspace,
+        logPath,
+      });
+
+      const env = this.buildWorkerEnv({
+        runId: run.id,
+        taskId: input.taskId,
+        role: "qa",
+        workspace: qaWorkspace,
+        baseCommit: targetCommit,
+        extra: {
+          ISSUEQ_QA_REPORT_PATH: qaReportPath,
+          ISSUEQ_QA_RUN_ID: qaRun.id,
+          ISSUEQ_TARGET_COMMIT: targetCommit,
+        },
+      });
+
+      const handle = await adapter.start({
+        runId: run.id,
+        taskId: input.taskId,
+        role: "qa",
+        workspace: qaWorkspace,
+        baseCommit: targetCommit,
+        instructions: input.instructions,
+        timeoutMs: input.timeoutMs,
+        logPath,
+        env,
+      });
+
+      const leaseExpiresAt = new Date(Date.now() + this.leaseMs).toISOString();
+      const runningAgentRun = this.service.transitionRun(run.id, "RUNNING", {
+        pid: handle.pid ?? null,
+        leaseExpiresAt,
+      });
+      const runningQaRun = this.service.transitionQARun(qaRun.id, "RUNNING");
+
+      const entry: ActiveRunEntry = {
+        runId: run.id,
+        taskId: input.taskId,
+        role: "qa",
+        handle,
+        workspace: qaWorkspace,
+        createdWorktree,
+        qaRunId: qaRun.id,
+        qaReportPath,
+        startedAtMs: Date.now(),
+        timeoutMs: input.timeoutMs,
+      };
+      this.activeRuns.set(run.id, entry);
+      this.attachCompletionHandler(entry);
+
+      return { qaRun: runningQaRun, agentRun: runningAgentRun };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (createdWorktree) {
+        await this.cleanupWorktreeBestEffort(qaWorkspace);
+      }
+      const currentRun = this.service.getRun(run.id);
+      const failedRun = !isTerminalAgentRunStatus(currentRun.status)
+        ? this.service.transitionRun(run.id, "FAILED", { summary: message })
+        : currentRun;
+      const currentQa = this.service.getQARun(qaRun.id);
+      const inconclusiveQa = !isTerminalQARunStatus(currentQa.status)
+        ? this.service.transitionQARun(qaRun.id, "INCONCLUSIVE", {
+            summary: message,
+          })
+        : currentQa;
+      return { qaRun: inconclusiveQa, agentRun: failedRun };
+    }
   }
 }

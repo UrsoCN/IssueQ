@@ -1,7 +1,6 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveIssueQPaths } from "@issueq/core";
 import { getRepoRoot, isGitRepo } from "@issueq/git";
 import { IssueQError } from "@issueq/protocol";
 import { DaemonClient } from "@issueq/runtime";
@@ -14,11 +13,20 @@ export async function detectWorkspaceRoot(cwd?: string): Promise<string> {
   return dir;
 }
 
-export async function ensureDaemonRunning(repoRoot: string): Promise<DaemonClient> {
-  const paths = resolveIssueQPaths(repoRoot);
-  const client = new DaemonClient(paths.socketPath);
+export async function getRunningDaemonClient(
+  repoRoot: string,
+): Promise<DaemonClient | null> {
+  const client = DaemonClient.forRepo(repoRoot);
   if (await client.isReachable()) {
     return client;
+  }
+  return null;
+}
+
+export async function ensureDaemonRunning(repoRoot: string): Promise<DaemonClient> {
+  const existing = await getRunningDaemonClient(repoRoot);
+  if (existing) {
+    return existing;
   }
 
   const binPath = path.resolve(
@@ -36,8 +44,9 @@ export async function ensureDaemonRunning(repoRoot: string): Promise<DaemonClien
   );
   child.unref();
 
-  const deadline = Date.now() + 5000;
+  const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
+    const client = DaemonClient.forRepo(repoRoot);
     if (await client.isReachable()) {
       return client;
     }

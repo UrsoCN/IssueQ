@@ -1,16 +1,20 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import {
+  CliAdapterTemplateSchema,
   EventReadInputSchema,
   IssueQError,
+  QaListInputSchema,
   TaskCreateInputSchema,
   TaskListInputSchema,
   TaskUpdateInputSchema,
   type AgentRole,
   type AgentRunRecord,
   type AgentRunStatus,
+  type CliAdapterTemplate,
   type EventReadInput,
   type EventReadOutput,
+  type QaListInput,
   type QARunRecord,
   type QARunStatus,
   type TaskCreateInput,
@@ -26,6 +30,7 @@ import {
   assertAgentRunTransition,
   assertQARunTransition,
   assertTaskTransition,
+  isTerminalAgentRunStatus,
 } from "./state-machine.js";
 
 interface TaskRow {
@@ -53,6 +58,8 @@ interface AgentRunRow {
   base_commit: string | null;
   output_commit: string | null;
   pid: number | null;
+  lease_expires_at: string | null;
+  heartbeat_at: string | null;
   exit_code: number | null;
   log_path: string | null;
   summary: string | null;
@@ -101,6 +108,8 @@ function rowToAgentRun(row: AgentRunRow): AgentRunRecord {
     baseCommit: row.base_commit,
     outputCommit: row.output_commit,
     pid: row.pid,
+    leaseExpiresAt: row.lease_expires_at,
+    heartbeatAt: row.heartbeat_at,
     exitCode: row.exit_code,
     logPath: row.log_path,
     summary: row.summary,
@@ -137,6 +146,10 @@ export interface IssueQConfig {
     repair: number;
   };
   defaultAdapter: string;
+  maxRetries: number;
+  leaseMs: number;
+  heartbeatIntervalMs: number;
+  cliAdapters: CliAdapterTemplate[];
 }
 
 export const DEFAULT_CONFIG: IssueQConfig = {
@@ -148,6 +161,10 @@ export const DEFAULT_CONFIG: IssueQConfig = {
     repair: 2,
   },
   defaultAdapter: "mock",
+  maxRetries: 2,
+  leaseMs: 30_000,
+  heartbeatIntervalMs: 5_000,
+  cliAdapters: [],
 };
 
 export class IssueQService {
@@ -214,6 +231,46 @@ export class IssueQService {
 
   close(): void {
     this.db.close();
+  }
+
+  loadConfig(): IssueQConfig {
+    try {
+      if (!fs.existsSync(this.paths.configPath)) {
+        return { ...DEFAULT_CONFIG, concurrency: { ...DEFAULT_CONFIG.concurrency }, cliAdapters: [] };
+      }
+      const raw = JSON.parse(
+        fs.readFileSync(this.paths.configPath, "utf8"),
+      ) as Partial<IssueQConfig>;
+      const cliAdapters: CliAdapterTemplate[] = Array.isArray(raw.cliAdapters)
+        ? raw.cliAdapters.map((tpl) => CliAdapterTemplateSchema.parse(tpl))
+        : [];
+      return {
+        version: typeof raw.version === "number" ? raw.version : DEFAULT_CONFIG.version,
+        concurrency: {
+          ...DEFAULT_CONFIG.concurrency,
+          ...(raw.concurrency ?? {}),
+        },
+        defaultAdapter:
+          typeof raw.defaultAdapter === "string"
+            ? raw.defaultAdapter
+            : DEFAULT_CONFIG.defaultAdapter,
+        maxRetries:
+          typeof raw.maxRetries === "number" && raw.maxRetries >= 0
+            ? raw.maxRetries
+            : DEFAULT_CONFIG.maxRetries,
+        leaseMs:
+          typeof raw.leaseMs === "number" && raw.leaseMs >= 500
+            ? raw.leaseMs
+            : DEFAULT_CONFIG.leaseMs,
+        heartbeatIntervalMs:
+          typeof raw.heartbeatIntervalMs === "number" && raw.heartbeatIntervalMs >= 100
+            ? raw.heartbeatIntervalMs
+            : DEFAULT_CONFIG.heartbeatIntervalMs,
+        cliAdapters,
+      };
+    } catch {
+      return { ...DEFAULT_CONFIG, concurrency: { ...DEFAULT_CONFIG.concurrency }, cliAdapters: [] };
+    }
   }
 
   // --- Tasks ---
@@ -361,6 +418,69 @@ export class IssueQService {
     return tx();
   }
 
+  transitionTask(
+    taskId: string,
+    to: TaskStatus,
+    options: {
+      headCommit?: string | null;
+      assignedWorktree?: string | null;
+      incrementRetry?: boolean;
+      reason?: string;
+      extraPayload?: Record<string, unknown>;
+    } = {},
+  ): TaskRecord {
+    const tx = this.db.transaction(() => {
+      const current = this.getTask(taskId);
+      assertTaskTransition(current.status, to);
+
+      const now = new Date().toISOString();
+      const nextRetry = options.incrementRetry
+        ? current.retryCount + 1
+        : current.retryCount;
+
+      this.db
+        .prepare(
+          `UPDATE tasks
+           SET status = ?,
+               head_commit = ?,
+               assigned_worktree = ?,
+               retry_count = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          to,
+          options.headCommit !== undefined ? options.headCommit : current.headCommit,
+          options.assignedWorktree !== undefined
+            ? options.assignedWorktree
+            : current.assignedWorktree,
+          nextRetry,
+          now,
+          current.id,
+        );
+
+      if (to !== current.status || options.incrementRetry || options.reason) {
+        this.events.append({
+          type: "TASK_STATE_CHANGED",
+          entityType: "task",
+          entityId: current.id,
+          payload: {
+            from: current.status,
+            to,
+            ...(options.reason ? { reason: options.reason } : {}),
+            ...(options.incrementRetry ? { retryCount: nextRetry } : {}),
+            ...(options.headCommit ? { headCommit: options.headCommit } : {}),
+            ...(options.extraPayload ?? {}),
+          },
+        });
+      }
+
+      return this.getTask(current.id);
+    });
+
+    return tx();
+  }
+
   // --- Agent Runs ---
 
   createRunRecord(params: {
@@ -443,12 +563,19 @@ export class IssueQService {
       summary?: string | null;
       worktreePath?: string | null;
       logPath?: string | null;
+      leaseExpiresAt?: string | null;
+      resultJson?: Record<string, unknown> | null;
     } = {},
   ): AgentRunRecord {
     const tx = this.db.transaction(() => {
       const current = this.getRun(runId);
       assertAgentRunTransition(current.status, to);
       const now = new Date().toISOString();
+      const nextLeaseExpiresAt = isTerminalAgentRunStatus(to)
+        ? null
+        : patch.leaseExpiresAt !== undefined
+          ? patch.leaseExpiresAt
+          : current.leaseExpiresAt;
 
       this.db
         .prepare(
@@ -460,7 +587,9 @@ export class IssueQService {
                summary = ?,
                worktree_path = ?,
                log_path = ?,
+               lease_expires_at = ?,
                heartbeat_at = ?,
+               result_json = COALESCE(?, result_json),
                updated_at = ?
            WHERE id = ?`,
         )
@@ -476,12 +605,23 @@ export class IssueQService {
             ? patch.worktreePath
             : current.worktreePath,
           patch.logPath !== undefined ? patch.logPath : current.logPath,
+          nextLeaseExpiresAt,
           now,
+          patch.resultJson !== undefined
+            ? patch.resultJson === null
+              ? null
+              : JSON.stringify(patch.resultJson)
+            : null,
           now,
           runId,
         );
 
-      const eventTypeMap: Partial<Record<AgentRunStatus, "RUN_STARTED" | "RUN_COMPLETED" | "RUN_FAILED" | "RUN_CANCELLED" | "RUN_TIMEOUT">> = {
+      const eventTypeMap: Partial<
+        Record<
+          AgentRunStatus,
+          "RUN_STARTED" | "RUN_COMPLETED" | "RUN_FAILED" | "RUN_CANCELLED" | "RUN_TIMEOUT"
+        >
+      > = {
         RUNNING: "RUN_STARTED",
         COMPLETED: "RUN_COMPLETED",
         FAILED: "RUN_FAILED",
@@ -496,9 +636,11 @@ export class IssueQService {
           entityId: runId,
           payload: {
             taskId: current.taskId,
+            role: current.role,
             from: current.status,
             to,
             ...(patch.exitCode !== undefined ? { exitCode: patch.exitCode } : {}),
+            ...(patch.outputCommit ? { outputCommit: patch.outputCommit } : {}),
             ...(patch.summary ? { summary: patch.summary } : {}),
           },
         });
@@ -508,6 +650,40 @@ export class IssueQService {
     });
 
     return tx();
+  }
+
+  heartbeatRun(runId: string, leaseMs: number): AgentRunRecord {
+    const tx = this.db.transaction(() => {
+      const current = this.getRun(runId);
+      if (current.status !== "STARTING" && current.status !== "RUNNING") {
+        return current;
+      }
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const leaseExpiresAt = new Date(nowMs + leaseMs).toISOString();
+      this.db
+        .prepare(
+          `UPDATE agent_runs
+           SET heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(now, leaseExpiresAt, now, runId);
+      return this.getRun(runId);
+    });
+    return tx();
+  }
+
+  listExpiredLeaseRuns(nowIso: string = new Date().toISOString()): AgentRunRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM agent_runs
+         WHERE status IN ('STARTING', 'RUNNING')
+           AND lease_expires_at IS NOT NULL
+           AND lease_expires_at <= ?
+         ORDER BY created_at ASC`,
+      )
+      .all(nowIso) as AgentRunRow[];
+    return rows.map(rowToAgentRun);
   }
 
   // --- QA Runs ---
@@ -569,6 +745,56 @@ export class IssueQService {
     return rowToQARun(row);
   }
 
+  getQARunByAgentRunId(agentRunId: string): QARunRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM qa_runs WHERE agent_run_id = ?")
+      .get(agentRunId) as QARunRow | undefined;
+    return row ? rowToQARun(row) : null;
+  }
+
+  listActiveQARuns(): QARunRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM qa_runs WHERE status IN ('QUEUED', 'RUNNING') ORDER BY created_at ASC`,
+      )
+      .all() as QARunRow[];
+    return rows.map(rowToQARun);
+  }
+
+  listQARuns(rawInput: Partial<QaListInput> = {}): QARunRecord[] {
+    const input = QaListInputSchema.parse(rawInput);
+    if (input.taskId) {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM qa_runs WHERE task_id = ? ORDER BY created_at DESC LIMIT ?`,
+        )
+        .all(input.taskId, input.limit) as QARunRow[];
+      return rows.map(rowToQARun);
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM qa_runs ORDER BY created_at DESC LIMIT ?`)
+      .all(input.limit) as QARunRow[];
+    return rows.map(rowToQARun);
+  }
+
+  markTaskQARunsStale(taskId: string, excludeQaRunId?: string): QARunRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM qa_runs WHERE task_id = ? AND status != 'STALE' ORDER BY created_at ASC`,
+      )
+      .all(taskId) as QARunRow[];
+    const updated: QARunRecord[] = [];
+    for (const row of rows) {
+      if (excludeQaRunId && row.id === excludeQaRunId) continue;
+      updated.push(
+        this.transitionQARun(row.id, "STALE", {
+          summary: "Superseded by newer task commit",
+        }),
+      );
+    }
+    return updated;
+  }
+
   transitionQARun(
     qaRunId: string,
     to: QARunStatus,
@@ -595,10 +821,16 @@ export class IssueQService {
           qaRunId,
         );
 
-      const eventMap: Partial<Record<QARunStatus, "QA_STARTED" | "QA_PASSED" | "QA_FAILED" | "QA_STALE">> = {
+      const eventMap: Partial<
+        Record<
+          QARunStatus,
+          "QA_STARTED" | "QA_PASSED" | "QA_FAILED" | "QA_INCONCLUSIVE" | "QA_STALE"
+        >
+      > = {
         RUNNING: "QA_STARTED",
         PASSED: "QA_PASSED",
         FAILED: "QA_FAILED",
+        INCONCLUSIVE: "QA_INCONCLUSIVE",
         STALE: "QA_STALE",
       };
       const eventType = eventMap[to];
@@ -611,6 +843,7 @@ export class IssueQService {
             taskId: current.taskId,
             targetCommit: current.targetCommit,
             ...(patch.summary ? { summary: patch.summary } : {}),
+            ...(patch.reportPath ? { reportPath: patch.reportPath } : {}),
           },
         });
       }

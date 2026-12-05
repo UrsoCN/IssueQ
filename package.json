@@ -10,6 +10,7 @@
   "scripts": {
     "build": "tsc -b packages/protocol packages/core packages/git packages/runtime packages/cli",
     "typecheck": "tsc -b --noEmit packages/protocol packages/core packages/git packages/runtime packages/cli",
+    "lint": "node scripts/lint.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "clean": "tsc -b --clean packages/protocol packages/core packages/git packages/runtime packages/cli",

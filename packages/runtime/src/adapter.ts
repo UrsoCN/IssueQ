@@ -1,7 +1,15 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { IssueQError, type AgentRole } from "@issueq/protocol";
+import {
+  CliAdapterTemplateSchema,
+  IssueQError,
+  QAVerdictSchema,
+  type AgentRole,
+  type CliAdapterTemplateInput,
+  type QAVerdict,
+} from "@issueq/protocol";
+import { signalProcess } from "./process-utils.js";
 
 export interface AgentRequest {
   runId: string;
@@ -9,6 +17,7 @@ export interface AgentRequest {
   role: AgentRole;
   workspace: string;
   baseCommit: string | null;
+  snapshotId?: string;
   instructions: string;
   timeoutMs: number;
   logPath: string;
@@ -17,8 +26,11 @@ export interface AgentRequest {
 
 export interface AgentRunResult {
   exitCode: number;
+  timedOut?: boolean;
   summary: string;
   outputCommit?: string | null;
+  artifacts?: Array<{ kind: string; path: string }>;
+  tokenUsage?: { input: number; output: number };
   rawLogPath: string;
 }
 
@@ -60,6 +72,9 @@ export class AdapterRegistry {
 export interface MockAdapterOptions {
   delayMs?: number;
   shouldFail?: boolean;
+  simulateTimeout?: boolean;
+  qaVerdict?: QAVerdict;
+  onStart?: (req: AgentRequest) => Promise<void> | void;
 }
 
 export class MockAdapter implements AgentAdapter {
@@ -75,10 +90,16 @@ export class MockAdapter implements AgentAdapter {
 
   private readonly delayMs: number;
   private readonly shouldFail: boolean;
+  private readonly simulateTimeout: boolean;
+  private readonly qaVerdict?: QAVerdict;
+  private readonly onStart?: (req: AgentRequest) => Promise<void> | void;
 
   constructor(options: MockAdapterOptions = {}) {
     this.delayMs = options.delayMs ?? 50;
     this.shouldFail = options.shouldFail ?? false;
+    this.simulateTimeout = options.simulateTimeout ?? false;
+    this.qaVerdict = options.qaVerdict;
+    this.onStart = options.onStart;
   }
 
   async start(req: AgentRequest): Promise<AgentRunHandle> {
@@ -90,6 +111,7 @@ export class MockAdapter implements AgentAdapter {
     );
 
     let cancelled = false;
+    let settled = false;
     let timer: NodeJS.Timeout | undefined;
     let resolveDone!: (res: AgentRunResult) => void;
 
@@ -97,29 +119,92 @@ export class MockAdapter implements AgentAdapter {
       resolveDone = resolve;
     });
 
+    const settle = (res: AgentRunResult) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolveDone(res);
+    };
+
+    const effectiveDelay = this.simulateTimeout
+      ? Math.min(this.delayMs, req.timeoutMs)
+      : this.delayMs;
+
     timer = setTimeout(() => {
-      if (cancelled) return;
-      const exitCode = this.shouldFail ? 1 : 0;
-      const summary = this.shouldFail
-        ? `Mock ${req.role} failed for ${req.taskId}`
-        : `Mock ${req.role} completed for ${req.taskId}`;
-      fs.appendFileSync(req.logPath, `[mock] ${summary}\n`, "utf8");
-      resolveDone({
-        exitCode,
-        summary,
-        outputCommit: req.baseCommit,
-        rawLogPath: req.logPath,
-      });
-    }, this.delayMs);
+      if (cancelled || settled) return;
+      void (async () => {
+        try {
+          if (this.onStart) {
+            await this.onStart(req);
+          }
+
+          if (this.simulateTimeout) {
+            const summary = `Mock ${req.role} timed out for ${req.taskId}`;
+            fs.appendFileSync(req.logPath, `[mock] ${summary}\n`, "utf8");
+            settle({
+              exitCode: 124,
+              timedOut: true,
+              summary,
+              rawLogPath: req.logPath,
+            });
+            return;
+          }
+
+          if (
+            req.role === "qa" &&
+            this.qaVerdict &&
+            req.env?.["ISSUEQ_QA_REPORT_PATH"]
+          ) {
+            const reportPath = req.env["ISSUEQ_QA_REPORT_PATH"];
+            fs.mkdirSync(path.dirname(reportPath), { recursive: true });
+            fs.writeFileSync(
+              reportPath,
+              JSON.stringify(
+                {
+                  verdict: this.qaVerdict,
+                  summary: `Mock QA verdict=${this.qaVerdict} for ${req.taskId}`,
+                },
+                null,
+                2,
+              ) + "\n",
+              "utf8",
+            );
+          }
+
+          const exitCode = this.shouldFail ? 1 : 0;
+          const summary = this.shouldFail
+            ? `Mock ${req.role} failed for ${req.taskId}`
+            : `Mock ${req.role} completed for ${req.taskId}`;
+          fs.appendFileSync(req.logPath, `[mock] ${summary}\n`, "utf8");
+          settle({
+            exitCode,
+            summary,
+            outputCommit: null,
+            rawLogPath: req.logPath,
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          fs.appendFileSync(req.logPath, `[mock-error] ${message}\n`, "utf8");
+          settle({
+            exitCode: 1,
+            summary: `Mock ${req.role} error: ${message}`,
+            rawLogPath: req.logPath,
+          });
+        }
+      })();
+    }, effectiveDelay);
 
     return {
       done,
       async cancel() {
-        if (cancelled) return;
+        if (cancelled || settled) return;
         cancelled = true;
-        if (timer) clearTimeout(timer);
-        fs.appendFileSync(req.logPath, `[mock] cancelled run=${req.runId}\n`, "utf8");
-        resolveDone({
+        fs.appendFileSync(
+          req.logPath,
+          `[mock] cancelled run=${req.runId}\n`,
+          "utf8",
+        );
+        settle({
           exitCode: 130,
           summary: `Mock run ${req.runId} cancelled`,
           rawLogPath: req.logPath,
@@ -127,6 +212,34 @@ export class MockAdapter implements AgentAdapter {
       },
     };
   }
+}
+
+export interface ProcessTerminationOptions {
+  killGraceMs?: number;
+}
+
+function killChildWithEscalation(
+  child: ChildProcess,
+  killGraceMs: number,
+  isSettled: () => boolean,
+): NodeJS.Timeout | undefined {
+  const pid = child.pid;
+  if (pid) {
+    signalProcess(pid, "SIGTERM", true);
+  } else {
+    child.kill("SIGTERM");
+  }
+
+  const killTimer = setTimeout(() => {
+    if (isSettled()) return;
+    if (pid) {
+      signalProcess(pid, "SIGKILL", true);
+    } else {
+      child.kill("SIGKILL");
+    }
+  }, killGraceMs);
+  killTimer.unref();
+  return killTimer;
 }
 
 export class ShellAdapter implements AgentAdapter {
@@ -137,6 +250,12 @@ export class ShellAdapter implements AgentAdapter {
     "repair",
     "integrator",
   ];
+
+  private readonly killGraceMs: number;
+
+  constructor(options: ProcessTerminationOptions = {}) {
+    this.killGraceMs = options.killGraceMs ?? 1500;
+  }
 
   async start(req: AgentRequest): Promise<AgentRunHandle> {
     if (!req.instructions.trim()) {
@@ -152,6 +271,7 @@ export class ShellAdapter implements AgentAdapter {
     const child: ChildProcess = spawn("sh", ["-lc", req.instructions], {
       cwd: req.workspace,
       env: { ...process.env, ...req.env },
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
 
@@ -159,36 +279,51 @@ export class ShellAdapter implements AgentAdapter {
     child.stderr?.pipe(logStream);
 
     let settled = false;
+    let timedOut = false;
+    let killTimer: NodeJS.Timeout | undefined;
+
     const done = new Promise<AgentRunResult>((resolve) => {
       const timeout = setTimeout(() => {
-        if (!settled) {
-          child.kill("SIGTERM");
-        }
+        if (settled) return;
+        timedOut = true;
+        logStream.write(
+          `\n[shell-timeout] run=${req.runId} exceeded ${req.timeoutMs}ms, sending SIGTERM\n`,
+        );
+        killTimer = killChildWithEscalation(
+          child,
+          this.killGraceMs,
+          () => settled,
+        );
       }, req.timeoutMs);
+      timeout.unref();
 
-      child.on("close", (code, signal) => {
+      const finish = (result: AgentRunResult) => {
         clearTimeout(timeout);
+        if (killTimer) clearTimeout(killTimer);
         if (settled) return;
         settled = true;
         logStream.end();
-        const exitCode = code ?? (signal ? 128 : 1);
-        resolve({
+        resolve(result);
+      };
+
+      child.on("close", (code, signal) => {
+        const exitCode = code ?? (timedOut ? 124 : signal ? 128 : 1);
+        const summary = timedOut
+          ? `Shell command timed out after ${req.timeoutMs}ms${signal ? ` (signal=${signal})` : ""}`
+          : exitCode === 0
+            ? "Shell command succeeded (exit 0)"
+            : `Shell command exited with code=${exitCode}${signal ? ` signal=${signal}` : ""}`;
+        finish({
           exitCode,
-          summary:
-            exitCode === 0
-              ? `Shell command succeeded (exit 0)`
-              : `Shell command exited with code=${exitCode}${signal ? ` signal=${signal}` : ""}`,
+          ...(timedOut ? { timedOut: true } : {}),
+          summary,
           rawLogPath: req.logPath,
         });
       });
 
       child.on("error", (err) => {
-        clearTimeout(timeout);
-        if (settled) return;
-        settled = true;
         logStream.write(`\n[shell-error] ${err.message}\n`);
-        logStream.end();
-        resolve({
+        finish({
           exitCode: 1,
           summary: `Shell spawn failed: ${err.message}`,
           rawLogPath: req.logPath,
@@ -199,9 +334,314 @@ export class ShellAdapter implements AgentAdapter {
     return {
       pid: child.pid,
       done,
-      async cancel() {
+      cancel: async () => {
         if (settled) return;
-        child.kill("SIGTERM");
+        logStream.write(`\n[shell-cancel] cancelling run=${req.runId}\n`);
+        const cancelKillTimer = killChildWithEscalation(
+          child,
+          this.killGraceMs,
+          () => settled,
+        );
+        await Promise.race([
+          done,
+          new Promise<void>((resolve) => {
+            const cap = setTimeout(resolve, this.killGraceMs + 500);
+            cap.unref();
+          }),
+        ]);
+        if (cancelKillTimer) clearTimeout(cancelKillTimer);
+      },
+    };
+  }
+}
+
+interface ParsedCliOutput {
+  summary?: string;
+  verdict?: QAVerdict;
+  outputCommit?: string | null;
+  artifacts?: Array<{ kind: string; path: string }>;
+  tokenUsage?: { input: number; output: number };
+}
+
+function tryParseJsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseStructuredCliOutput(stdout: string): ParsedCliOutput | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+
+  let obj = tryParseJsonObject(trimmed);
+  if (!obj) {
+    const lines = trimmed.split("\n").reverse();
+    for (const line of lines) {
+      const candidate = line.trim();
+      if (candidate.startsWith("{") && candidate.endsWith("}")) {
+        obj = tryParseJsonObject(candidate);
+        if (obj) break;
+      }
+    }
+  }
+  if (!obj) return null;
+
+  const result: ParsedCliOutput = {};
+  if (typeof obj["summary"] === "string") {
+    result.summary = obj["summary"];
+  }
+  if (typeof obj["outputCommit"] === "string") {
+    result.outputCommit = obj["outputCommit"];
+  }
+  if (typeof obj["verdict"] === "string") {
+    const parsedVerdict = QAVerdictSchema.safeParse(obj["verdict"]);
+    if (parsedVerdict.success) {
+      result.verdict = parsedVerdict.data;
+    }
+  }
+  if (Array.isArray(obj["artifacts"])) {
+    const validArtifacts: Array<{ kind: string; path: string }> = [];
+    for (const item of obj["artifacts"]) {
+      if (
+        item &&
+        typeof item === "object" &&
+        typeof (item as Record<string, unknown>)["kind"] === "string" &&
+        typeof (item as Record<string, unknown>)["path"] === "string"
+      ) {
+        validArtifacts.push({
+          kind: (item as Record<string, unknown>)["kind"] as string,
+          path: (item as Record<string, unknown>)["path"] as string,
+        });
+      }
+    }
+    if (validArtifacts.length > 0) {
+      result.artifacts = validArtifacts;
+    }
+  }
+  const usage = obj["tokenUsage"];
+  if (usage && typeof usage === "object" && !Array.isArray(usage)) {
+    const u = usage as Record<string, unknown>;
+    if (typeof u["input"] === "number" && typeof u["output"] === "number") {
+      result.tokenUsage = { input: u["input"], output: u["output"] };
+    }
+  }
+
+  return result;
+}
+
+const DEFAULT_CLI_CAPABILITIES: readonly AgentRole[] = [
+  "planner",
+  "prep",
+  "coding",
+  "qa",
+  "repair",
+  "integrator",
+];
+
+const MAX_STDOUT_CAPTURE_BYTES = 256 * 1024;
+
+export class CliAgentAdapter implements AgentAdapter {
+  readonly name: string;
+  readonly capabilities: readonly AgentRole[];
+
+  private readonly command: string;
+  private readonly argsTemplate: readonly string[];
+  private readonly stdinMode: "instructions" | "none";
+  private readonly extraEnv: Record<string, string>;
+  private readonly outputFormat: "text" | "json";
+  private readonly killGraceMs: number;
+
+  constructor(rawConfig: CliAdapterTemplateInput) {
+    const config = CliAdapterTemplateSchema.parse(rawConfig);
+    this.name = config.name;
+    this.command = config.command;
+    this.argsTemplate = config.args;
+    const hasInstructionsArg = config.args.some((arg) =>
+      arg.includes("{{instructions}}"),
+    );
+    this.stdinMode =
+      config.stdinMode ?? (hasInstructionsArg ? "none" : "instructions");
+    this.capabilities = config.capabilities ?? DEFAULT_CLI_CAPABILITIES;
+    this.extraEnv = config.env ?? {};
+    this.outputFormat = config.outputFormat;
+    this.killGraceMs = config.killGraceMs ?? 2000;
+  }
+
+  private renderArgs(req: AgentRequest): string[] {
+    const replacements: Record<string, string> = {
+      "{{instructions}}": req.instructions,
+      "{{workspace}}": req.workspace,
+      "{{taskId}}": req.taskId,
+      "{{runId}}": req.runId,
+      "{{role}}": req.role,
+      "{{logPath}}": req.logPath,
+      "{{baseCommit}}": req.baseCommit ?? "",
+      "{{qaReportPath}}": req.env?.["ISSUEQ_QA_REPORT_PATH"] ?? "",
+    };
+
+    return this.argsTemplate.map((arg) => {
+      let rendered = arg;
+      for (const [token, value] of Object.entries(replacements)) {
+        if (rendered.includes(token)) {
+          rendered = rendered.split(token).join(value);
+        }
+      }
+      return rendered;
+    });
+  }
+
+  async start(req: AgentRequest): Promise<AgentRunHandle> {
+    fs.mkdirSync(path.dirname(req.logPath), { recursive: true });
+    const logStream = fs.createWriteStream(req.logPath, { flags: "a" });
+    const renderedArgs = this.renderArgs(req);
+
+    const child: ChildProcess = spawn(this.command, renderedArgs, {
+      cwd: req.workspace,
+      env: { ...process.env, ...this.extraEnv, ...req.env },
+      detached: process.platform !== "win32",
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    if (child.stdin) {
+      child.stdin.on("error", () => {
+        // Child may exit before consuming stdin
+      });
+      if (this.stdinMode === "instructions" && req.instructions) {
+        child.stdin.write(req.instructions);
+      }
+      child.stdin.end();
+    }
+
+    let capturedStdout = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      logStream.write(chunk);
+      if (capturedStdout.length < MAX_STDOUT_CAPTURE_BYTES) {
+        capturedStdout += chunk.toString("utf8");
+        if (capturedStdout.length > MAX_STDOUT_CAPTURE_BYTES) {
+          capturedStdout = capturedStdout.slice(-MAX_STDOUT_CAPTURE_BYTES);
+        }
+      }
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      logStream.write(chunk);
+    });
+
+    let settled = false;
+    let timedOut = false;
+    let killTimer: NodeJS.Timeout | undefined;
+
+    const done = new Promise<AgentRunResult>((resolve) => {
+      const timeout = setTimeout(() => {
+        if (settled) return;
+        timedOut = true;
+        logStream.write(
+          `\n[cli-timeout] adapter=${this.name} run=${req.runId} exceeded ${req.timeoutMs}ms, sending SIGTERM\n`,
+        );
+        killTimer = killChildWithEscalation(
+          child,
+          this.killGraceMs,
+          () => settled,
+        );
+      }, req.timeoutMs);
+      timeout.unref();
+
+      const finish = (result: AgentRunResult) => {
+        clearTimeout(timeout);
+        if (killTimer) clearTimeout(killTimer);
+        if (settled) return;
+        settled = true;
+        logStream.end();
+        resolve(result);
+      };
+
+      child.on("close", (code, signal) => {
+        const exitCode = code ?? (timedOut ? 124 : signal ? 128 : 1);
+        const parsed =
+          this.outputFormat === "json" || capturedStdout.includes("{")
+            ? parseStructuredCliOutput(capturedStdout)
+            : null;
+
+        // If structured output carries a QA verdict and report file does not yet exist, persist it
+        const qaReportPath = req.env?.["ISSUEQ_QA_REPORT_PATH"];
+        if (
+          req.role === "qa" &&
+          parsed?.verdict &&
+          qaReportPath &&
+          !fs.existsSync(qaReportPath)
+        ) {
+          fs.mkdirSync(path.dirname(qaReportPath), { recursive: true });
+          fs.writeFileSync(
+            qaReportPath,
+            JSON.stringify(
+              {
+                verdict: parsed.verdict,
+                summary: parsed.summary ?? `CLI QA verdict=${parsed.verdict}`,
+              },
+              null,
+              2,
+            ) + "\n",
+            "utf8",
+          );
+        }
+
+        const defaultSummary = timedOut
+          ? `CLI adapter "${this.name}" timed out after ${req.timeoutMs}ms`
+          : exitCode === 0
+            ? `CLI adapter "${this.name}" completed (exit 0)`
+            : `CLI adapter "${this.name}" exited with code=${exitCode}${signal ? ` signal=${signal}` : ""}`;
+
+        finish({
+          exitCode,
+          ...(timedOut ? { timedOut: true } : {}),
+          summary: parsed?.summary ?? defaultSummary,
+          ...(parsed?.outputCommit !== undefined
+            ? { outputCommit: parsed.outputCommit }
+            : {}),
+          ...(parsed?.artifacts ? { artifacts: parsed.artifacts } : {}),
+          ...(parsed?.tokenUsage ? { tokenUsage: parsed.tokenUsage } : {}),
+          rawLogPath: req.logPath,
+        });
+      });
+
+      child.on("error", (err) => {
+        logStream.write(`\n[cli-error] ${err.message}\n`);
+        finish({
+          exitCode: 1,
+          summary: `CLI adapter "${this.name}" spawn failed: ${err.message}`,
+          rawLogPath: req.logPath,
+        });
+      });
+    });
+
+    return {
+      pid: child.pid,
+      done,
+      cancel: async () => {
+        if (settled) return;
+        logStream.write(
+          `\n[cli-cancel] cancelling adapter=${this.name} run=${req.runId}\n`,
+        );
+        const cancelKillTimer = killChildWithEscalation(
+          child,
+          this.killGraceMs,
+          () => settled,
+        );
+        await Promise.race([
+          done,
+          new Promise<void>((resolve) => {
+            const cap = setTimeout(resolve, this.killGraceMs + 500);
+            cap.unref();
+          }),
+        ]);
+        if (cancelKillTimer) clearTimeout(cancelKillTimer);
       },
     };
   }

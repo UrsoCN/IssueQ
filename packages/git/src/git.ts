@@ -67,3 +67,162 @@ export async function getStatusPorcelain(cwd: string): Promise<string> {
   const { stdout } = await runGit(cwd, ["status", "--porcelain"]);
   return stdout;
 }
+
+export interface WorktreeCaptureResult {
+  baseCommit: string | null;
+  headCommit: string | null;
+  hasNewCommit: boolean;
+  isDirty: boolean;
+  dirtyFiles: string[];
+  changedFiles: string[];
+  diffStat: string;
+}
+
+export async function captureWorktreeResult(
+  worktreePath: string,
+  baseCommit: string | null,
+): Promise<WorktreeCaptureResult> {
+  const headCommit = await getHeadCommit(worktreePath);
+  const hasNewCommit = Boolean(headCommit && headCommit !== baseCommit);
+  const porcelain = await getStatusPorcelain(worktreePath);
+  const dirtyFiles = porcelain
+    ? porcelain
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean)
+    : [];
+  const isDirty = dirtyFiles.length > 0;
+
+  let changedFiles: string[] = [];
+  let diffStat = "";
+
+  if (hasNewCommit && baseCommit && headCommit) {
+    const range = `${baseCommit}..${headCommit}`;
+    const names = await runGit(worktreePath, ["diff", "--name-only", range]);
+    changedFiles = names.stdout
+      ? names.stdout
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean)
+      : [];
+    const stat = await runGit(worktreePath, ["diff", "--stat", range]);
+    diffStat = stat.stdout;
+  } else if (isDirty) {
+    const stat = await runGit(worktreePath, ["diff", "--stat"]);
+    diffStat = stat.stdout;
+  }
+
+  return {
+    baseCommit,
+    headCommit,
+    hasNewCommit,
+    isDirty,
+    dirtyFiles,
+    changedFiles,
+    diffStat,
+  };
+}
+
+function sanitizeRefSegment(segment: string): string {
+  const cleaned = segment
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .replace(/^\.+|\.+$/g, "");
+  if (!cleaned) {
+    throw new IssueQError(
+      "INVALID_INPUT",
+      `Invalid Git ref segment: ${segment}`,
+      { segment },
+    );
+  }
+  return cleaned;
+}
+
+export async function anchorCommitRef(
+  repoRoot: string,
+  refName: string,
+  commitSha: string,
+): Promise<void> {
+  if (!refName.startsWith("refs/issueq/")) {
+    throw new IssueQError(
+      "INVALID_INPUT",
+      `Ref name must start with "refs/issueq/": ${refName}`,
+      { refName },
+    );
+  }
+  const sha = commitSha.trim();
+  if (!sha) {
+    throw new IssueQError("INVALID_INPUT", "Commit SHA must not be empty");
+  }
+  await runGit(repoRoot, ["update-ref", refName, sha]);
+}
+
+export async function anchorRunCommit(
+  repoRoot: string,
+  runId: string,
+  commitSha: string,
+  taskId?: string,
+): Promise<{ runRef: string; taskRef?: string }> {
+  const runRef = `refs/issueq/runs/${sanitizeRefSegment(runId)}`;
+  await anchorCommitRef(repoRoot, runRef, commitSha);
+  if (taskId) {
+    const taskRef = `refs/issueq/tasks/${sanitizeRefSegment(taskId)}`;
+    await anchorCommitRef(repoRoot, taskRef, commitSha);
+    return { runRef, taskRef };
+  }
+  return { runRef };
+}
+
+export async function resolveRef(
+  repoRoot: string,
+  refName: string,
+): Promise<string | null> {
+  try {
+    const { stdout } = await runGit(repoRoot, [
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      refName,
+    ]);
+    return stdout || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteRef(
+  repoRoot: string,
+  refName: string,
+): Promise<void> {
+  if (!refName.startsWith("refs/issueq/")) {
+    throw new IssueQError(
+      "INVALID_INPUT",
+      `Ref name must start with "refs/issueq/": ${refName}`,
+      { refName },
+    );
+  }
+  await runGit(repoRoot, ["update-ref", "-d", refName]);
+}
+
+export async function listIssueQRefs(
+  repoRoot: string,
+  prefix = "refs/issueq/",
+): Promise<Array<{ ref: string; sha: string }>> {
+  const { stdout } = await runGit(repoRoot, [
+    "for-each-ref",
+    "--format=%(refname) %(objectname)",
+    prefix,
+  ]);
+  if (!stdout) return [];
+  const results: Array<{ ref: string; sha: string }> = [];
+  for (const line of stdout.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const spaceIdx = trimmed.indexOf(" ");
+    if (spaceIdx === -1) continue;
+    results.push({
+      ref: trimmed.slice(0, spaceIdx),
+      sha: trimmed.slice(spaceIdx + 1).trim(),
+    });
+  }
+  return results;
+}
