@@ -1,6 +1,7 @@
 import { createTestScope } from "../../../test/helpers.js";
 import { describe, expect, it } from "vitest";
 import { IssueQError } from "@issueq/protocol";
+import { IssueQService } from "@issueq/core";
 
 const scope = createTestScope();
 
@@ -9,6 +10,28 @@ function makeTempDir(): string {
 }
 
 describe("@issueq/core SnapshotManager, Artifacts & ReadSets", () => {
+  it("persists run ownership, idempotently releases pins, and protects live owners from anonymous releases", () => {
+    const dir = makeTempDir();
+    const { service } = scope.initWorkspace(dir);
+    const old = service.createSnapshot({ gitCommit: "1".repeat(40) });
+    const runs = ["A", "B"].map((id) => {
+      service.createTask({ id, title: id });
+      return service.createRunRecord({ taskId: id, role: "prep", adapter: "mock", baseSnapshotId: old.id });
+    });
+    for (const run of runs) service.pinSnapshot(old.id, run.id);
+    expect(service.pinSnapshot(old.id, runs[0]!.id).refCount).toBe(2);
+    service.createSnapshot({ gitCommit: "2".repeat(40) });
+    expect(service.releaseSnapshot(old.id).refCount).toBe(2);
+    service.close();
+    const reopened = IssueQService.open(dir);
+    scope.defer(() => reopened.close());
+    expect(reopened.releaseRunSnapshot(runs[0]!.id)).toBe(true);
+    expect(reopened.releaseRunSnapshot(runs[0]!.id)).toBe(false);
+    expect(reopened.getSnapshot(old.id)).toMatchObject({ refCount: 1, gcEligible: false });
+    expect(reopened.releaseRunSnapshot(runs[1]!.id)).toBe(true);
+    expect(reopened.getSnapshot(old.id)).toMatchObject({ refCount: 0, gcEligible: true });
+    expect(() => reopened.pinSnapshot(old.id, runs[0]!.id)).toThrowError(IssueQError);
+  });
   it("keeps a retired snapshot alive until all readers release it and never makes its ref_count negative", () => {
     const { service } = scope.initWorkspace(makeTempDir());
     const old = service.createSnapshot({ gitCommit: "1".repeat(40), files: { "src/a.ts": "old" } });

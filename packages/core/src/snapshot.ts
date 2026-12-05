@@ -240,7 +240,8 @@ export class SnapshotManager {
   releaseSnapshot(snapshotId: string): SnapshotRecord {
     const tx = this.db.transaction(() => {
       const current = this.getSnapshot(snapshotId);
-      const nextRefCount = Math.max(0, current.refCount - 1);
+      const livePins = (this.db.prepare("SELECT COUNT(*) AS count FROM snapshot_pins WHERE snapshot_id = ? AND released_at IS NULL").get(snapshotId) as { count: number }).count;
+      const nextRefCount = Math.max(livePins, current.refCount - 1);
       const latest = this.getLatestSnapshot();
       const isLatest = latest?.id === snapshotId;
       const gcEligible = nextRefCount === 0 && !isLatest ? 1 : 0;
@@ -270,6 +271,30 @@ export class SnapshotManager {
   }
 
   // --- Artifacts & Read Sets ---
+
+  pinSnapshot(snapshotId: string, runId: string): SnapshotRecord {
+    return this.db.transaction(() => {
+      const pin = this.db.prepare("SELECT snapshot_id, released_at FROM snapshot_pins WHERE run_id = ?").get(runId) as { snapshot_id: string; released_at: string | null } | undefined;
+      if (pin) {
+        if (pin.snapshot_id !== snapshotId || pin.released_at) throw new IssueQError("INVALID_STATE_TRANSITION", "Run cannot change or reacquire its Snapshot pin", { runId, snapshotId });
+        return this.getSnapshot(snapshotId);
+      }
+      this.db.prepare("INSERT INTO snapshot_pins(run_id, snapshot_id, acquired_at) VALUES (?, ?, ?)").run(runId, snapshotId, new Date().toISOString());
+      this.acquireSnapshot(snapshotId);
+      this.events.append({ type: "SNAPSHOT_PINNED", entityType: "agent_run", entityId: runId, payload: { runId, snapshotId } });
+      return this.getSnapshot(snapshotId);
+    })();
+  }
+
+  releaseRunSnapshot(runId: string): boolean {
+    return this.db.transaction(() => {
+      const pin = this.db.prepare("SELECT snapshot_id FROM snapshot_pins WHERE run_id = ? AND released_at IS NULL").get(runId) as { snapshot_id: string } | undefined;
+      if (!pin) return false;
+      this.db.prepare("UPDATE snapshot_pins SET released_at = ? WHERE run_id = ? AND released_at IS NULL").run(new Date().toISOString(), runId);
+      this.releaseSnapshot(pin.snapshot_id);
+      return true;
+    })();
+  }
 
   registerArtifact(rawInput: ArtifactRegisterInput): ArtifactRecord {
     const input = ArtifactRegisterInputSchema.parse(rawInput);

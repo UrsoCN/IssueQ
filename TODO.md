@@ -29,7 +29,10 @@
   - 建议：Scheduler 与手动 RPC 共用准入路径，先原子认领任务并预留角色 / Worktree / speculative 配额，再启动 Worker；核对 Adapter capabilities。添加适合角色阶段的数据库唯一约束与请求幂等键，启动失败时取消已创建进程并回滚认领和资源预留。
   - 验收：同任务并发启动、Scheduler 与手动 RPC 竞争、客户端超时重试均只产生一个有效 Worker；全部入口遵守配额，失败路径无孤儿进程或残留预留。
 
-- [ ] **R3：让取消、超时、完成与恢复共用一次性终结流程（已复现）**
+- [x] **R3：让取消、超时、完成与恢复共用一次性终结流程（已复现，已修复）**
+  - 落地：migration 006 按 runId 记录 Snapshot pin，释放可跨进程幂等重放，匿名释放也不能减掉活跃 owner。Runtime 共用一次性 finalizer，协调完成 / 取消 / 超时竞争；中断的 Run / Task / QA / Completion QA 状态在 Core 单事务更新，进程停止后归还 pin 和配额。
+  - 取消 Prep 后 Task 转 BLOCKED（不增加重试次数），显式 task update --status READY 后可重新准备；Graceful Stop 等待启动回滚和终结清理，启动恢复使用相同流程。临时 Prep / QA Worktree 统一清理，已完成 Coding 工作区保留策略仍属 R11。
+  - 回归：多读者取消、重复取消、超时晚到回调、完成竞争、正常停止、pin 持久化重开及匿名释放保护。
   - 现状：[cancelRun](packages/runtime/src/supervisor.ts#L1579) 与 [handleRunCompletion](packages/runtime/src/supervisor.ts#L1456) 都释放 Prep Snapshot；同一快照的两个 Prep 中取消一个后，引用数从 2 降到 0，另一 Worker 仍为 `RUNNING`，旧快照已被标记 `gcEligible`。取消的 Task 仍停在 `PREPARING`，不能继续调度。
   - 建议：以 runId 为所有者记录 Snapshot pin，幂等地终结一次；统一清理进程、Task / Run / QA 状态、Completion QA 状态、Worktree 与配额。明确用户取消 Prep 后 Task 的状态和可恢复方式；Graceful Stop 与重启也遵循相同规则。
   - 验收：同快照多个读者中取消一个仅减 1；重复取消、完成与取消竞争、超时后晚到回调不会多释放；无活跃读者时才允许 GC，Task 不遗留在无 Worker 的执行态。

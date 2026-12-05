@@ -57,6 +57,7 @@ import {
   assertQARunTransition,
   assertTaskTransition,
   isTerminalAgentRunStatus,
+  isTerminalQARunStatus,
 } from "./state-machine.js";
 import { SnapshotValidator } from "./validator.js";
 
@@ -1363,6 +1364,38 @@ export class IssueQService {
 
   releaseSnapshot(snapshotId: string): SnapshotRecord {
     return this.snapshots.releaseSnapshot(snapshotId);
+  }
+
+  pinSnapshot(snapshotId: string, runId: string): SnapshotRecord {
+    const run = this.getRun(runId);
+    if (isTerminalAgentRunStatus(run.status) || run.baseSnapshotId !== snapshotId) throw new IssueQError("INVALID_STATE_TRANSITION", "Only an active run can pin its bound input", { runId, snapshotId });
+    return this.snapshots.pinSnapshot(snapshotId, runId);
+  }
+
+  releaseRunSnapshot(runId: string): boolean {
+    return this.snapshots.releaseRunSnapshot(runId);
+  }
+
+  finishInterruptedRun(runId: string, status: "CANCELLED" | "TIMEOUT" | "FAILED", summary: string, reason: string): AgentRunRecord {
+    return this.db.transaction(() => {
+      const run = this.getRun(runId);
+      if (isTerminalAgentRunStatus(run.status)) return run;
+      const updated = this.transitionRun(runId, status, { summary });
+      const task = this.getTask(run.taskId);
+      const cancelled = status === "CANCELLED";
+      const exhausted = !cancelled && task.retryCount + 1 > this.loadConfig().maxRetries;
+      const nextStatus = run.role === "coding" && task.status === "EXECUTING" ? (exhausted ? "BLOCKED" : "ACTION_READY") :
+        run.role === "repair" && task.status === "REPAIRING" ? (exhausted ? "BLOCKED" : "QA_FAILED") :
+          run.role === "prep" && ["PREPARING", "REPREPARING"].includes(task.status) ? "BLOCKED" : null;
+      if (nextStatus) this.transitionTask(task.id, nextStatus, { reason, incrementRetry: !cancelled, extraPayload: { runId } });
+      const qa = this.getQARunByAgentRunId(runId);
+      if (qa && !isTerminalQARunStatus(qa.status)) {
+        this.transitionQARun(qa.id, "INCONCLUSIVE", { summary });
+        this.updateCompletionQaStatus(task.id, "INCONCLUSIVE", qa.targetCommit);
+      }
+      this.releaseRunSnapshot(runId);
+      return updated;
+    })();
   }
 
   registerArtifact(input: ArtifactRegisterInput): ArtifactRecord {

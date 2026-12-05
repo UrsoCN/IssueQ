@@ -45,7 +45,7 @@ describe("@issueq/runtime", () => {
     expect((await client.call<TaskRecord>("task.get", { taskId: task.id })).status).toBe("QA_PASSED");
     const state = await waitFor(
       () => client.call<WorkflowStatusOutput>("workflow.status"),
-      (status) => status.activeRuns.length === 0,
+      (status) => status.activeRuns.length === 0 && status.daemon.activeRuns === 0,
     );
     expect(state.scoreboard.roles.qa.active).toBe(0);
   });

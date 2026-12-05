@@ -241,6 +241,7 @@ Scheduler 以事件驱动 + 定时 Tick（例如每 1s）运行，完全确定�
 - **任务输入版本绑定（Review R1）**：`repository` 快照表示仓库发布版本，`task_result` 保存隔离任务产出，`dependency_input` 是特定任务的确定性输入；全局最新仓库快照不等于任意任务最新完成的结果。Runtime 从仓库 HEAD 按 action 依赖闭包拓扑顺序组合当前上游提交，以 Git merge-tree 检测冲突并锚定输入 Ref，不改主工作区。Preparation 与验证消费同一任务输入；通过后持久化 `validatedSnapshotId`，Action 从重验后的提交创建 Worktree 并持有 Snapshot 引用。排队期间依赖或 HEAD 变化必须重验，关键读取失效转 `REPREPARING`；Phase 0/1 直接 Action 也记录明确的输入 Snapshot。
 
 - **Snapshot 发布不阻塞旧 Reader**：Writer（某任务的 Action/Integration）生成新 Commit 与新 Snapshot `V2` 时，正在读取 `V1` 的 Preparation Worker 继续执行，不被中断。
+- **Reader 生命周期（Review R3）**：Prep / Action 通过持久化 `snapshot_pins` 按 runId 持有输入，重复释放是幂等操作，引用数不得低于活跃 pin 数。取消、超时、完成及恢复竞争同一个 finalizer，进程停止后释放读取引用，统一归还配额并删除临时 Prep / QA 工作区；正常停止等待未完成启动回滚后再关闭数据库。用户取消 Prep 将 Task 置 `BLOCKED`，不消耗重试次数；显式恢复 `READY` 后重新准备。
 - **Read Set 与 Artifact DAG**：Preparation 阶段的 Agent 通过 Skill 规范产出结构化 `PreparedManifest`，显式声明每个 Artifact 依赖的资源 URI、读取时的哈希与 `read_policy`（`eager / selective / deferred`）。
 - **防静默脏读（Read Set 完整性保护）**：
   - 仅依赖 LLM 自觉声明 `read_set` 存在漏报风险，可能导致 `VALIDATING` 误判为 `VALID`（Silent Stale Read）。

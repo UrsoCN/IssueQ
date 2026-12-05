@@ -4,6 +4,14 @@
 
 ---
 
+## Engineering Checkpoint (2026-12-05) — Review R3 一次性终结与 Snapshot pin
+
+- Snapshot pin 按 runId 持久化所有权并幂等释放；取消一个 Reader 不影响其他 Reader，也不能通过匿名释放减掉活跃引用。
+- 完成、取消、超时、正常停止与恢复共用 finalizer；中断状态及 Completion QA 在 Core 单事务更新，Prep 取消后可显式恢复重新准备。
+- 回归覆盖多读者、重复取消、晚到回调、完成竞争、Graceful Stop 与 pin 重开；`pnpm test:ci`、`pnpm release` 通过，20 个测试文件 / 83 个用例及覆盖率门槛通过，两个真实 Harness smoke 均通过。
+
+---
+
 ## Engineering Checkpoint (2026-12-05) — Review R2 启动准入
 
 - 所有启动入口共用原子 Run 认领和角色 / Worktree / speculative 配额预留；SQLite 唯一约束阻止重复阶段 Worker 和同提交 QA。

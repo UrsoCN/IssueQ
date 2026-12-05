@@ -218,6 +218,23 @@ const MIGRATIONS: readonly Migration[] = [
         WHERE role = 'qa' AND status IN ('CREATED', 'STARTING', 'RUNNING') AND base_commit IS NOT NULL AND admission_key IS NOT NULL;
     `,
   },
+  {
+    version: 6,
+    name: "006_run_owned_snapshot_pins",
+    sql: `
+      CREATE TABLE snapshot_pins (
+        run_id TEXT PRIMARY KEY REFERENCES agent_runs(id) ON DELETE CASCADE,
+        snapshot_id TEXT NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+        acquired_at TEXT NOT NULL,
+        released_at TEXT
+      );
+      INSERT INTO snapshot_pins(run_id, snapshot_id, acquired_at)
+        SELECT id, base_snapshot_id, created_at FROM agent_runs
+        WHERE base_snapshot_id IN (SELECT id FROM snapshots) AND status IN ('CREATED', 'STARTING', 'RUNNING');
+      UPDATE snapshots SET ref_count = MAX(ref_count, (SELECT COUNT(*) FROM snapshot_pins WHERE snapshot_id = snapshots.id)),
+        gc_eligible = CASE WHEN EXISTS(SELECT 1 FROM snapshot_pins WHERE snapshot_id = snapshots.id) THEN 0 ELSE gc_eligible END;
+    `,
+  },
 ];
 
 export type IssueQDatabase = Database.Database;

@@ -49,7 +49,8 @@ async function waitForRun(client, runId, taskId, expectedTaskStatus, label) {
   while (Date.now() < deadline) {
     const run = await client.call("run.status", { runId });
     const task = await client.call("task.get", { taskId });
-    if (run.status === "COMPLETED" && task.status === expectedTaskStatus) return run;
+    if (run.status === "COMPLETED" && task.status === expectedTaskStatus &&
+      (await client.call("workflow.status")).daemon.activeRuns === 0) return run;
     if (["FAILED", "TIMEOUT", "CANCELLED"].includes(run.status)) {
       throw new Error(`${run.status}: ${run.summary}\n${safeDiagnostics(run.logPath)}`);
     }
