@@ -10,7 +10,7 @@ Refer to `DESIGN.md` for the full architecture specification, `TODO.md` for curr
 
 ## Current Status (0.5 / Core Review Complete)
 
-The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order task scheduler)**, **Phase 2 (two-phase Preparation/Action & RCU Snapshot)**, opt-in automatic QA/Repair, safe local integration and immutable Artifact DAG / selective reprepare across 5 TypeScript workspace packages and 6 `SKILL.md` guides. Release Tag `0.5` includes Milestone 3–5, B1–B3 and Review H1–H6; 69 Vitest suites / 369 tests, coverage and live Harness release gates pass. Completed work is archived in `RELEASE_NOTE.md`; `TODO.md` contains only opt-in ecosystem adapters.
+The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order task scheduler)**, **Phase 2 (two-phase Preparation/Action & RCU Snapshot)**, opt-in automatic QA/Repair, safe local integration and immutable Artifact DAG / selective reprepare across 7 TypeScript workspace packages and 6 `SKILL.md` guides. Release Tag `0.5` includes Milestone 3–5, B1–B3 and Review H1–H6; its release baseline passed 69 Vitest suites / 369 tests, coverage and live Harness gates. Ecosystem completion adds opt-in MCP stdio, a DSH Cordis plugin and Harness Hooks without core state-machine or migration changes; see `docs/ECOSYSTEM.md`. Completed work is archived in `RELEASE_NOTE.md`; `TODO.md` has no remaining implementation items.
 
 - **Implemented (Milestone 0 — Tag `0.1`)**:
   - Zod protocol schemas, error/exit codes, QA report & CLI adapter config schemas (`@issueq/protocol`).
@@ -72,11 +72,11 @@ pnpm vitest run -t "spawns async mock worker"
 
 ## High-Level Architecture
 
-The repository is a strict-ESM TypeScript monorepo (`moduleResolution: "NodeNext"` — relative imports **must** include `.js` extensions; `strict: true`; `noUncheckedIndexedAccess: true`). Packages follow a strict downward dependency graph designed so CLI, and future `packages/mcp` / `packages/dsh-plugin` adapters, remain thin transports over the same core and daemon:
+The repository is a strict-ESM TypeScript monorepo (`moduleResolution: "NodeNext"` — relative imports **must** include `.js` extensions; `strict: true`; `noUncheckedIndexedAccess: true`). Packages follow a strict downward dependency graph so CLI, `packages/mcp` and `packages/dsh-plugin` remain thin transports over the same core and daemon:
 
 ```mermaid
 flowchart TB
-    cli["packages/cli<br/>(and future mcp / dsh-plugin)"]
+    cli["packages/cli · packages/mcp · packages/dsh-plugin<br/>thin transports"]
     runtime["packages/runtime<br/>SupervisorDaemon · DaemonClient · RPC · AgentAdapters"]
     core["packages/core<br/>IssueQService · SQLite EventStore · State Machines"]
     git["packages/git<br/>execFile git helpers · WorktreeManager"]
@@ -109,6 +109,7 @@ flowchart TB
   - Async RPCs (`run.spawn`, `qa.submit`) return immediately once the worker starts; completion callbacks asynchronously transition run state and append events.
   - Worker execution is abstracted behind `AgentAdapter` / `AdapterRegistry` (`adapter.ts`, handle-based `start(req) -> AgentRunHandle` with `MockAdapter` for deterministic tests and `ShellAdapter` for shell/CI commands).
 - **`@issueq/cli`** (`packages/cli/src/`): Thin Commander wrapper (`index.ts`, `bin.ts`, `daemon-launcher.ts`, `output.ts`) over `IssueQService` and `DaemonClient` (auto-spawning a detached `issueq daemon run` when invoking async daemon commands). Outputs structured JSON envelopes whenever `--json`, `ISSUEQ_OUTPUT=json`, or non-TTY stdout is detected. Never embed state-machine transitions, raw SQL, or Git commands inside CLI handlers.
+- **`@issueq/mcp` / `@issueq/dsh-plugin`**: Thin frontends over Runtime `createRpcTools` / `callRpcTool` and Protocol `rpcInputJsonSchema`. Default to readonly tools and expose writes only by explicit method configuration; never bypass user approval or import Core/Git/CLI directly. MCP uses standard SDK stdio and optional logging notifications; DSH uses Cordis-owned tool registration. Hooks in `examples/hooks` only read events and return context plus a host-managed seq. See `docs/ECOSYSTEM.md`.
 - **`skills/`**: Cross-harness `SKILL.md` workflow instructions (`issueq-planner`, `issueq-preparation`, `issueq-worker`, `issueq-review`, `issueq-repair`, `issueq-integrate`) that teach agents how to invoke the CLI and respect role boundaries.
 
 ### Per-Repository State Layout

@@ -14,9 +14,9 @@ IssueQ 解决单 Agent 串行开发和传统严格依赖 Workflow 的吞吐瓶�
 1. **Agent 负责智能决策，程序负责确定性控制**
    需求理解、任务拆解、代码编写、语义分析交给 LLM / Skills；状态机迁移、依赖检查、并发控制、Worktree 隔离、事件持久化、集成门禁全部由确定性程序执行。
 2. **Core + Daemon 与交互层彻底解耦**
-   核心引擎与后台常驻 Supervisor 独立于任何特定前端。**第一阶段形态为 `CLI (--json) + Skills`**；后续封装 `MCP Server` 或 `dsh-plugin` 时，仅新增薄适配层，不重写业务逻辑。
+   核心引擎与后台常驻 Supervisor 独立于任何特定前端。**第一阶段形态为 `CLI (--json) + Skills`**；生态入口 `MCP Server`、`dsh-plugin` 与 Hooks 仅做薄适配，不重写业务逻辑。
 3. **Schema 驱动多端契约**
-   所有动作的入参、出参、事件载荷和 Artifact 格式由统一的 Zod / JSON Schema（`packages/protocol`）定义，同时服务于 CLI 参数校验、IPC 通信、Skills 输出规范，以及未来 MCP 的 `inputSchema` 与插件接口。
+   所有动作的入参、出参、事件载荷和 Artifact 格式由统一的 Zod / JSON Schema（`packages/protocol`）定义，同时服务于 CLI 参数校验、IPC 通信、Skills 输出规范，以及 MCP 的 `inputSchema` 与插件接口。
 4. **本地优先、事件溯源、崩溃可恢复**
    使用 **Append-only Event Log + SQLite 投影表** 记录全量状态，结合任务租约（Lease）和心跳机制，确保任何客户端退出或进程崩溃后均可无损恢复。
 
@@ -31,8 +31,8 @@ flowchart TD
         CLI["CLI (@issueq/cli)<br/>首发：人类可读 + --json"]
         SKILLS["Skills (skills/)<br/>工作方法与契约规范"]
         HOOKS["Harness Hooks<br/>空闲/事件注入"]
-        MCP["MCP Server (@issueq/mcp)<br/>后续封装"]
-        DSH["dsh-plugin<br/>后续封装"]
+        MCP["MCP Server (@issueq/mcp)<br/>stdio 薄封装"]
+        DSH["dsh-plugin<br/>Cordis 工具薄封装"]
     end
 
     subgraph RUNTIME["运行时与隔离层 (@issueq/runtime + @issueq/git)"]
@@ -111,7 +111,7 @@ flowchart TD
    - **崩溃恢复策略（Review R6，不强行 reattach）**：启动时先根据 Run PID / bootstrap journal 清理孤儿进程；重放持久化 `run_finalizations`（含待 Git 捕获和待事务应用两阶段），也可从未中断的 Worker 退出证据恢复结果。没有可信完成证据的活跃 Run 以 `supervisor_crash_recovery` 失败并按重试策略恢复 Task，QA 为 INCONCLUSIVE / STALE；旧版终态 Run 也核对并修复缺失的 Completion / Snapshot / Task 效果，但绝不把主工作区后续提交归给无输出的旧 Run，亦不覆盖更新的 attempt。清理失败 / 临时 Worktree 与 owner pin，按当前 Task.headCommit 修复 Task Ref，并重新验证待就绪 Prep。
    - 收到 `SIGTERM` 或空闲超时（可配置）时优雅取消/等待活跃 Worker 并清理 PID/Socket 文件后退出。
 
-2. **薄客户端（CLI / 未来的 MCP / dsh-plugin）**
+2. **薄客户端（CLI / MCP / dsh-plugin）**
    - 通过 `@issueq/runtime` 提供的 `DaemonClient` 经由 Unix Socket 调用 `SupervisorDaemon`。
    - **读写路径约定**：
      - **写操作与异步触发操作**（`task.create/update/dep`、`run.spawn/cancel`、`qa.submit`、`integration.*` 等）统一以走 `DaemonClient -> SupervisorDaemon` 为目标架构，保证内存态调度器、并发记分板与状态变更一致；写操作与异步触发操作默认**立即返回**（如 `{ runId, taskId, status }`），绝不阻塞等待 Agent 完成。
@@ -136,11 +136,11 @@ flowchart TD
 
 ### 3.2 拉/推事件衔接机制
 
-CLI 天然是拉模式，但为了同时兼容当前 CLI + Hooks 与未来的 MCP Notifications / 插件事件总线，引擎统一暴露**基于单调递增序号 `seq` 的事件流**：
+CLI 天然是拉模式，为了同时兼容 CLI + Hooks 与 MCP Notifications / 插件工具，引擎统一暴露**基于单调递增序号 `seq` 的事件流**：
 
 - **CLI / Hooks（拉模式）**：`issueq event read --cursor <name> --limit 50 --json` 支持持久化命名游标，默认推进读取位置，消费失败时须考虑重放；Harness 可将 `QA_FAILED` / `INTEGRATION_CONFLICT` 注入上下文。CLI `run wait` 已使用只读 `event.wait`，在线等待 Run 终结事件，离线读持久化状态，不自动启动 daemon。
 - **共用等待底座（Review H6）**：Unix Socket RPC `event.wait({ since, cursor, types, entityType, entityId, limit, timeoutMs })` 以不超过 30 秒的长轮询返回事件 / 高水位；首读前注册，通知后重读已提交数据，100ms 兜底其他 SQLite Writer。过滤分页不跳过后续匹配，cursor 只采样、不推进；断连 / 停机取消，不进入 RPC 写屏障，最多 256 个等待。完整语义见 `docs/RPC.md`。
-- **MCP / dsh-plugin（未来薄封装）**：循环调用同一 `event.wait` 后转换为 notification / 插件回调；首版并未提供独立的 `events.subscribe` 流式 RPC，消费端自管 seq / 重放和授权边界。
+- **MCP / dsh-plugin（生态薄封装）**：MCP 可选循环调用同一 `event.wait` 转换为 logging notification；插件直接暴露事件等待工具。Hooks 在空闲 / 工具调用后即时查询并交给宿主注入上下文。未提供独立 `events.subscribe` RPC，消费端自管 seq / 重放和授权边界，见 `docs/ECOSYSTEM.md`。
 
 ### 3.3 仓库本地工作区布局
 
@@ -350,13 +350,13 @@ export interface AgentAdapter {
 
 ---
 
-## 6. 统一接口契约：CLI / Skills / 未来 MCP 与插件
+## 6. 统一接口契约：CLI / Skills / MCP 与插件
 
 ### 6.1 1:1 动作映射表
 
-所有核心能力均定义在 `IssueQService` 上，CLI 命令与未来 MCP Tool 严格保持 1:1 语义对应：
+业务语义由 Core / Runtime 提供，CLI 与外围工具共享契约。下表为概念映射；已实现 MCP / dsh 工具仅从 `RPC_METHODS` 生成，命名为 `issueq_` + RPC 名中句点替换为下划线，默认仅查询，写工具显式开放。`init`、daemon 启动及 CLI 便捷命令保留 CLI 入口，完整使用见 `docs/ECOSYSTEM.md`。
 
-| Service 方法 | CLI 命令 | 未来 MCP Tool | 同步/异步 |
+| Service 方法 | CLI 命令 | 概念 Tool 映射 | 同步/异步 |
 | --- | --- | --- | --- |
 | `workflow.init` | `issueq init` | `workflow_init` | 同步 |
 | `daemon.status` | `issueq daemon status` | `daemon_status` | 同步 |
@@ -414,7 +414,7 @@ export interface AgentAdapter {
 - **语言与运行时**：TypeScript（strict, ESM）+ Node.js >= 22
 - **包管理**：pnpm workspace
 - **持久化**：SQLite（`better-sqlite3`，同步事务 + WAL 模式，极适合本地状态机与 Event Store 的原子提交；纯 SQL 版本化 migration，零 ORM 黑盒）
-- **Schema 校验**：Zod（同时可导出 JSON Schema 供 Skills 和未来 MCP 使用）
+- **Schema 校验**：Zod（同时导出 JSON Schema 供 Skills 和 MCP 使用）
 - **CLI 框架**：Commander
 - **测试框架**：Vitest（单测 + 基于临时 Git 仓库与 `MockAdapter` 的端到端集成测试）
 
@@ -434,8 +434,8 @@ IssueQ/
 │   ├── git/                    # Git Worktree、Snapshot、Diff、Merge Candidate
 │   ├── runtime/                # Supervisor Daemon、Unix Socket IPC、AgentManager、Adapters、Recovery
 │   ├── cli/                    # `issueq` 可执行入口、命令映射、JSON/TTY 输出
-│   ├── mcp/                    # [后续] 薄适配层：将 protocol + DaemonClient 暴露为 MCP Server
-│   └── dsh-plugin/             # [后续] 薄适配层：接入 dsh 插件宿主
+│   ├── mcp/                    # 薄适配层：protocol + DaemonClient 的 MCP stdio Server
+│   └── dsh-plugin/             # 薄适配层：dsh Cordis 工具注册
 ├── skills/
 │   ├── issueq-planner/SKILL.md
 │   ├── issueq-preparation/SKILL.md

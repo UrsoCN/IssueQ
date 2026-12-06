@@ -1,20 +1,22 @@
 # IssueQ 近期实施计划（TODO）
 
-> 架构与接口约定见 `DESIGN.md`，已完成记录见 `RELEASE_NOTE.md`（Milestone 0–2 / Tags `0.1`–`0.3`；P1 / P2 Review 与运维补强 / Tag `0.4`；Milestone 3–5、B1–B3 与 Review H1–H6 / Tag `0.5`）。
-> 策略：优先以 **Core + Supervisor Daemon + CLI (`--json`) + Skills** 跑通最小闭环，严格保持交互层薄封装，为后续 MCP / dsh-plugin 留出平滑扩展面。
+> 架构与接口约定见 `DESIGN.md`，已完成记录见 `RELEASE_NOTE.md`。生态入口使用说明见 `docs/ECOSYSTEM.md`。
+> 策略：以 **Core + Supervisor Daemon** 为基座，CLI、MCP、dsh-plugin 与 Hooks 保持薄封装。
 
 ---
 
 ## 实施范围与验收
 
-以 `0.5` 为基线，待办只保留按需生态封装；核心交付与 Review 记录均归档到 `RELEASE_NOTE.md`。下一轮按实际宿主需求选择一个入口，不自动同时推进所有外围包。每项先固化行为回归，通过全量测试、覆盖率与 release 门禁后提交。
+以 `0.5` 为基线，本轮按用户要求收尾三项生态入口，分别按需启用。每项先固化行为回归，通过全量测试、覆盖率与 release 门禁后提交。
 
 外围入口复用 `RPC_METHODS`、Runtime daemon discovery 与只读 `event.wait`（见 `docs/RPC.md`），不得重新实现业务状态机或隐式扩大写操作 / 审批授权。
 
 ---
 
-## 生态封装（按需启动）
+## 生态封装（已完成）
 
-- [ ] **Harness Hooks 模板**：提供事件游标注入脚本示例（在 Coding Agent 空闲或工具调用后提示 `QA_FAILED` / `WAITING_APPROVAL`）
-- [ ] **`packages/mcp`（MCP Server 薄适配层）**：直接复用 `packages/protocol` 的 Zod Schema 与 `DaemonClient` 注册 MCP Tools 与事件通知
-- [ ] **`packages/dsh-plugin`**：复用同一套 `DaemonClient` 与 Schema 接入插件宿主
+- [x] **Harness Hooks 模板**：`examples/hooks/issueq-events.mjs` 提供只读事件查询与可重放 seq，提示 `QA_FAILED` / 当前 `WAITING_APPROVAL`。
+- [x] **`packages/mcp`**：标准 MCP stdio Tools、显式写方法开放与可选事件通知，复用 Protocol Schema、Runtime 发现及 typed Client。
+- [x] **`packages/dsh-plugin`**：对接 dsh `0.2.2-rc.5` 的实际 Cordis / ToolsService，复用同一工具映射与 Schema，随插件卸载注销。
+
+当前无剩余实施待办；新的宿主适配仅在实际需要时追加。

@@ -4,7 +4,7 @@
 
 **核心原则：Agent 负责智能决策，确定性程序负责状态机、调度、隔离与集成。**
 
-IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU-inspired Snapshot** 与 **Speculative Execution（推测执行）**，将传统的串行单 Agent 开发升级为多 Worker 异步并行协作系统：核心引擎与后台常驻 Supervisor 独立运行，交互层以 **`CLI (--json)` + `Skills`** 首发，并为后续 MCP Server / 插件宿主保持薄适配扩展面。
+IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU-inspired Snapshot** 与 **Speculative Execution（推测执行）**，将传统的串行单 Agent 开发升级为多 Worker 异步并行协作系统：核心引擎与后台常驻 Supervisor 独立运行，交互层提供 **`CLI (--json)` + `Skills`**，以及按需启用的 MCP Server、DeepSeek Harness 插件与 Hooks 薄封装。
 
 ---
 
@@ -26,7 +26,9 @@ IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU
 
 **0.5** 覆盖 Milestone 3–5、B1–B3 与 Review H1–H6：默认关闭的自动 QA/Repair 和结果版本保护；独立 Integration 队列、隔离候选 CI、精确审批与 receipt-backed CAS 交付；不可变 Artifact DAG 和实际局部重准备；工作流指标、内容校验的四组子进程对照及可选有界推测。推测不承诺普遍提速或真实 LLM 收益。配置见 `docs/CONFIGURATION.md`，交付见 `docs/INTEGRATION.md`，产物见 `docs/ARTIFACTS.md`，测量与策略见 `docs/METRICS.md`、`docs/SPECULATION.md` 和 `benchmarks/README.md`。
 
-本版本同时完成输出 / 恢复 / 写屏障加固、热路径与启动新鲜性、强类型 RPC / 共享发现，以及不推进游标的 `event.wait` 与高效 `run wait`（见 `docs/RPC.md`）。69 个测试文件 / 369 个用例、覆盖率与 OpenCode / DeepSeek Harness 真实 release 门禁通过。`TODO.md` 仅保留按需生态封装。
+本版本同时完成输出 / 恢复 / 写屏障加固、热路径与启动新鲜性、强类型 RPC / 共享发现，以及不推进游标的 `event.wait` 与高效 `run wait`（见 `docs/RPC.md`）。0.5 发布时 69 个测试文件 / 369 个用例、覆盖率与 OpenCode / DeepSeek Harness 真实 release 门禁通过。
+
+生态收尾已提供 `@issueq/mcp` stdio Tools / 可选事件通知、`@issueq/dsh-plugin` 的实际 Cordis 工具接入，以及可重放的 Hooks 提示模板。默认查询、显式开放写方法；复用同一个 daemon 和协议，不增加核心状态机或数据库迁移。接入配置见 [生态接入](docs/ECOSYSTEM.md)，当前无剩余实施待办。
 
 ---
 
@@ -38,7 +40,7 @@ flowchart TB
         direction LR
         CLI["@issueq/cli<br/>status · task dep/prepare/validate<br/>scheduler · snapshot · artifact · TTY / --json"]
         Skills["skills/*/SKILL.md<br/>Planner · Preparation · Worker · Review · Repair · Integrate"]
-        Future["后续规划扩展<br/>@issueq/mcp · @issueq/dsh-plugin · Harness Hooks"]
+        Ecosystem["生态薄封装<br/>@issueq/mcp · @issueq/dsh-plugin · Harness Hooks"]
     end
 
     subgraph L2["运行时与隔离层"]
@@ -62,7 +64,7 @@ flowchart TB
     Skills -.->|"指导调用"| CLI
     CLI -->|"Unix Socket JSON-RPC 2.0"| Runtime
     CLI -.->|"init / 只读查询"| Service
-    Future -.->|"复用 Client 与契约"| Runtime
+    Ecosystem -->|"复用 Client 与契约"| Runtime
 
     Runtime --> Git
     Runtime --> Service
@@ -77,7 +79,6 @@ flowchart TB
     Store --> Protocol
     Git --> Protocol
 
-    style Future stroke-dasharray: 5 5
 ```
 
 ### 包结构与职责
@@ -89,6 +90,9 @@ flowchart TB
 | `packages/git` (`@issueq/git`) | 无 shell 拼接的 Git 基础操作与独立 Worktree 管理（`.issueq/worktrees/`） |
 | `packages/runtime` (`@issueq/runtime`) | 后台常驻 `SupervisorDaemon`、Unix Socket JSON-RPC Server、`DaemonClient` 与 `AgentAdapter` 体系 |
 | `packages/cli` (`@issueq/cli`) | `issueq` 命令行入口、后台 Daemon 自动拉起、TTY 与 `--json` 输出渲染 |
+| `packages/mcp` (`@issueq/mcp`) | MCP stdio 工具、明确开放写方法、可选只读事件通知 |
+| `packages/dsh-plugin` (`@issueq/dsh-plugin`) | dsh `0.2.2-rc.5` Cordis 工具注册，复用 RPC Schema 与客户端 |
+| `examples/hooks` | 空闲 / 工具调用后的 QA 与审批提示模板，宿主管理消费 seq |
 | `skills/` | 跨 Harness 工作方法规范（`issueq-planner`、`issueq-preparation`、`issueq-worker`、`issueq-review`、`issueq-repair`、`issueq-integrate`） |
 
 ### 目标仓库状态目录（`.issueq/`）

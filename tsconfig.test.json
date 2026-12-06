@@ -11,7 +11,9 @@
       "@issueq/core": ["./packages/core/src/index.ts"],
       "@issueq/git": ["./packages/git/src/index.ts"],
       "@issueq/runtime": ["./packages/runtime/src/index.ts"],
-      "@issueq/cli": ["./packages/cli/src/index.ts"]
+      "@issueq/cli": ["./packages/cli/src/index.ts"],
+      "@issueq/mcp": ["./packages/mcp/src/index.ts"],
+      "@issueq/dsh-plugin": ["./packages/dsh-plugin/src/index.ts"]
     }
   },
   "include": ["packages/*/test/**/*.ts", "test/**/*.ts", "vitest.config.ts"]

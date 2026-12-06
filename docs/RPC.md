@@ -34,7 +34,7 @@ const client = await ensureDaemonRunning(repoRoot, {
 
 失败 / 超时后移除共享尝试，允许重试。超时会 abort 启动信号，launcher 应协作停止后续启动步骤；不能强行取消任意 Promise，也不会杀死已启动或晚到的 daemon。后续尝试先探测现有 daemon；不配合 signal 的 launcher 仍可能晚到，singleton lock 保证只有一个 owner。Client 退出 / RPC 超时不撤销已认领的 Worker。
 
-后续 MCP / Hooks / 插件仅做薄封装。Catalog 的 readonly 是内部写屏障分类，不是用户授权策略；自动注册 Tool 仍须显式限制写操作，不能把查询能力或审批审计标签当作额外执行授权。
+MCP / Hooks / 插件使用同一薄封装（见 `docs/ECOSYSTEM.md`）。Protocol 的 `rpcInputJsonSchema` 负责 JSON Schema 转换，Runtime 的 `createRpcTools(writeMethods)` 默认只暴露查询并按显式列表开放写工具；`callRpcTool` 只转发已注册名称到 typed Client。Catalog 的 readonly 是内部写屏障分类，不是用户授权策略；开放 Tool 不替代实际调用的用户授权。
 
 ## 只读事件等待与 Run 等待
 

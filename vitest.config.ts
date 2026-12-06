@@ -2,7 +2,7 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
 const sourceAliases = Object.fromEntries(
-  ["protocol", "core", "git", "runtime", "cli"].map((name) => [
+  ["protocol", "core", "git", "runtime", "cli", "mcp", "dsh-plugin"].map((name) => [
     `@issueq/${name}`,
     fileURLToPath(new URL(`./packages/${name}/src/index.ts`, import.meta.url)),
   ]),

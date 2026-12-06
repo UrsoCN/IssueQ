@@ -2,6 +2,16 @@
 
 本文档归档已完成的里程碑；未完成工作仅保留在 `TODO.md`。版本与 Tag 规则见 `README.md` 与 `AGENTS.md`。
 
+## 未发布 — 生态薄封装（以 0.5 为基线）
+
+- **MCP stdio**：新增 `@issueq/mcp`，标准 SDK 工具发现 / 调用、领域错误回传、显式写方法开放和可选 `issueq.events` logging notifications。关闭 MCP 不停止 daemon 或取消 Worker。
+- **DeepSeek Harness 插件**：新增 `@issueq/dsh-plugin`，对接 dsh `0.2.2-rc.5` / Cordis `4.1` 的实际 ToolsService，按宿主生命周期注册 / 注销工具。宿主依赖仅作类型导入和 peer 声明。
+- **Hooks 模板**：空闲 / 工具调用后的即时只读事件查询，输出宿主可注入的 QA / 当前待审批提示与可重放 seq；处理失败不返回成功游标。
+- **统一薄转换**：Protocol 负责 Zod→JSON Schema，Runtime 共用工具名称映射和 typed Client 转发。只读工具默认开放，写方法逐项配置；配置不替代实际审批 / 执行的用户授权。未新增业务状态机、数据库迁移、调度线程或插件事件总线。
+- **接入文档与门禁**：`docs/ECOSYSTEM.md`、Hooks README 和项目状态同步更新；两个新包纳入 build、typecheck、lint 和各层测试。74 个测试文件 / 381 个用例、覆盖率与 release 门禁通过，OpenCode `2.4.5` / DeepSeek Harness `0.2.2-rc.5` 的真实 Coding→独立 QA smoke 均通过。release 脚本将新增包同步为 `0.5.261206`；现有 `0.5` Tag 保持为原发布基线。
+
+使用边界：先初始化并启动目标工作区 daemon；事件通知是提示，消费方保存成功处理的 seq，必要时重放。接入配置见 [生态接入](docs/ECOSYSTEM.md)。
+
 ## 0.5 (2026-12-06) — 自动工程闭环、安全交付与核心加固
 
 **Release Tag**：`0.5`；发布时根目录与 5 个包版本：`0.5.261206`。完成 Milestone 3–5、B1–B3 与 Review H1–H6。

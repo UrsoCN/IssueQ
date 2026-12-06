@@ -7,3 +7,4 @@ export * from "./maintenance.js";
 export * from "./daemon-discovery.js";
 export * from "./event-wait.js";
 export * from "./run-wait.js";
+export * from "./rpc-tools.js";

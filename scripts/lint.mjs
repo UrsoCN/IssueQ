@@ -55,7 +55,14 @@ const LAYER_FORBIDDEN = {
     /^better-sqlite3$/,
     /^node:net$/,
   ],
+  mcp: [/^@issueq\/(core|git|cli|dsh-plugin)$/, /^better-sqlite3$/, /^node:net$/],
+  "dsh-plugin": [/^@issueq\/(core|git|cli|mcp)$/, /^better-sqlite3$/, /^node:net$/],
 };
+
+// Frontends never become dependencies of the foundation.
+for (const layer of ["protocol", "core", "git", "runtime", "cli"]) {
+  LAYER_FORBIDDEN[layer].push(/^@issueq\/(mcp|dsh-plugin)$/);
+}
 
 for (const pkgName of fs.readdirSync(packagesDir)) {
   const pkgRoot = path.join(packagesDir, pkgName);

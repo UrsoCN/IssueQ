@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { zodToJsonSchema } from "zod-to-json-schema";
 import * as schemas from "./schemas.js";
 import { DependencyStageSchema } from "./enums.js";
 import { IssueQError, toIssueQError } from "./envelope.js";
@@ -68,6 +69,11 @@ export type RpcCallArgs<M extends RpcMethod> = {} extends RpcInput<M> ? [params?
 
 export function isRpcMethod(method: string): method is RpcMethod {
   return Object.prototype.hasOwnProperty.call(RPC_METHODS, method);
+}
+
+/** JSON projection for frontends; keep Zod and its version inside Protocol. */
+export function rpcInputJsonSchema(method: RpcMethod) {
+  return zodToJsonSchema(RPC_METHODS[method].inputSchema as z.ZodTypeAny, { $refStrategy: "none" });
 }
 export function parseRpcInput<M extends RpcMethod>(method: M, input: unknown): RpcParsedInput<M> {
   const result = RPC_METHODS[method].inputSchema.safeParse(input);

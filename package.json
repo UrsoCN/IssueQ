@@ -8,9 +8,9 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "build": "tsc -b packages/protocol packages/core packages/git packages/runtime packages/cli",
+    "build": "tsc -b packages/protocol packages/core packages/git packages/runtime packages/cli packages/mcp packages/dsh-plugin",
     "typecheck": "pnpm typecheck:src && pnpm typecheck:test",
-    "typecheck:src": "tsc -b --noEmit packages/protocol packages/core packages/git packages/runtime packages/cli",
+    "typecheck:src": "tsc -b --noEmit packages/protocol packages/core packages/git packages/runtime packages/cli packages/mcp packages/dsh-plugin",
     "typecheck:test": "tsc -p tsconfig.test.json",
     "lint": "node scripts/lint.mjs",
     "release": "node scripts/release.mjs",
@@ -21,8 +21,9 @@
     "test:watch": "vitest --project unit --project integration",
     "test:coverage": "vitest run --project unit --project integration --coverage",
     "test:ci": "pnpm build && pnpm typecheck && pnpm lint && vitest run --coverage",
-    "clean": "tsc -b --clean packages/protocol packages/core packages/git packages/runtime packages/cli",
-    "issueq": "node packages/cli/dist/bin.js"
+    "clean": "tsc -b --clean packages/protocol packages/core packages/git packages/runtime packages/cli packages/mcp packages/dsh-plugin",
+    "issueq": "node packages/cli/dist/bin.js",
+    "issueq:mcp": "node packages/mcp/dist/bin.js"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",
