@@ -19,6 +19,8 @@ queries are read-only and do not advance event cursors.
 - `integrations[].stageMs` covers queued, build, CI, approval wait and delivery
   intervals. Its `deliveredMs` starts at the Integration request. This is distinct
   from Task end-to-end delivery time and includes human approval waiting.
+  `INTEGRATION_VALIDATED` begins approval wait only for `WAITING_APPROVAL`;
+  failed/stale validation stops timing at that event, not at query time.
 
 ## Reported usage, not estimates
 

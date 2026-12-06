@@ -21,6 +21,28 @@ async function fixture(defaultAdapter = "mock") {
 }
 
 describe("diagnostics and maintenance", () => {
+  it.each([false, true])("protects a damaged checkout and continues GC (apply=%s) without preview diagnostics", async apply => {
+    const { service, client, adapter } = await fixture();
+    // Increase capacity for two independent retained results.
+    fs.writeFileSync(service.paths.configPath, JSON.stringify({ ...service.loadConfig(), maxWorktrees: 3 }));
+    for (const id of ["BAD", "GOOD"]) service.createTask({ id, title: id });
+    const bad = await client.call<AgentRunRecord>("run.spawn", { taskId: "BAD" });
+    await adapter.complete("BAD");
+    await waitFor(() => client.call<WorkflowStatusOutput>("workflow.status"), status => status.scoreboard.totalActiveRuns === 0);
+    const good = await client.call<AgentRunRecord>("run.spawn", { taskId: "GOOD" });
+    await adapter.complete("GOOD");
+    await waitFor(() => client.call<WorkflowStatusOutput>("workflow.status"), status => status.scoreboard.totalActiveRuns === 0);
+    fs.writeFileSync(path.join(bad.worktreePath!, ".git"), "gitdir: /missing/issueq-corrupt-gitdir\n");
+    const seq = service.events.getLatestSeq();
+    const result = await client.call<GcOutput>("gc", { apply });
+    expect(result.protected).toContainEqual(expect.objectContaining({ target: bad.worktreePath, reason: "git_status_unavailable" }));
+    expect(result.errors).toContainEqual(expect.objectContaining({ target: bad.worktreePath, message: expect.any(String) }));
+    expect(result.candidates).toContainEqual(expect.objectContaining({ target: good.worktreePath }));
+    expect(fs.existsSync(bad.worktreePath!)).toBe(true);
+    expect(fs.existsSync(good.worktreePath!)).toBe(!apply);
+    if (!apply) expect(service.events.getLatestSeq()).toBe(seq);
+  });
+
   it("protects artifact symlinks and commits made after captured completion", async () => {
     const { service, client, adapter } = await fixture(); service.createTask({ id: "A", title: "A" });
     const run = await client.call<AgentRunRecord>("run.spawn", { taskId: "A" });

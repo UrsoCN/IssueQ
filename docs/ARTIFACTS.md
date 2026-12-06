@@ -21,6 +21,8 @@ Preparation 可继续输出旧全量清单，也可为每个产物声明 `logica
 
 ## Worker 交付与竞争保护
 
+报告中的 `contentPath` 可以相对 Prep Worktree 或为绝对路径；归档前解析真实路径，源文件必须落在该 Worktree 或受管理的 `artifactsDir` 内。目录遍历及指向外部的文件 / 目录符号链接被拒绝，内部链接可用；这只是归档输入边界，不是 Worker 的操作系统沙箱。根目录 Read Set（`resourceKind: "directory", resourceUri: "."`）覆盖全库的目录成员与保守契约检查。
+
 进入 REPREPARING 后，Supervisor 基于实际输入重新计算子图，通过 `ISSUEQ_REPREPARE_INPUT_PATH` 提供目标 Snapshot、invalidKeys、完整 expectedHeads、执行输入版本及 SHA-256-verified retainedArtifacts 副本。Worker 只产出 invalidKeys 的新版本，以 `mode: "patch"` 和原 expectedHeads 写报告。只接受完整失效子图，不接受任意局部覆盖。
 
 启动 / 激活时重新检查上下文及保留字节；报告时核对仓库 HEAD 和输入版本，原子投影时再次验证 heads / 子图。过时报告失败关闭、保留原版本、终结 Run 并释放 pin；重复恢复不重复生成版本。老 Harness 可以全量重准备，但不会得到局部复用收益。

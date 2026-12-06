@@ -26,6 +26,40 @@ async function fixture(report?: (request: AgentRequest) => void, git = true) {
 }
 
 describe("Preparation input and report failures", () => {
+  it.each(["absolute", "traversal", "symlink-file", "symlink-directory"])("rejects %s artifact escape without archiving host bytes", async mode => {
+    const outside = scope.tempDir("issueq-prep-outside-");
+    const secret = path.join(outside, "host.txt"); fs.writeFileSync(secret, "host bytes must stay outside");
+    const { service, controlled, prepare } = await fixture(req => {
+      let contentPath = mode === "absolute" ? secret : path.relative(req.workspace, secret);
+      if (mode === "symlink-file") { fs.symlinkSync(secret, path.join(req.workspace, "escape.txt")); contentPath = "escape.txt"; }
+      if (mode === "symlink-directory") { fs.symlinkSync(outside, path.join(req.workspace, "escape")); contentPath = "escape/host.txt"; }
+      fs.writeFileSync(req.env!["ISSUEQ_PREP_MANIFEST_PATH"]!, JSON.stringify({ snapshotId: req.snapshotId,
+        artifacts: [{ kind: "plan", contentPath }], read_set: [] }));
+    });
+    const run = await prepare(); await controlled.complete("A", "prep");
+    await waitFor(() => service.getRun(run.id), record => record.status !== "RUNNING");
+    expect(service.getRun(run.id)).toMatchObject({ status: "FAILED", error: { code: "INVALID_INPUT" } });
+    expect(service.listArtifacts({ taskId: "A" })).toEqual([]);
+    const archive = path.join(service.paths.artifactsDir, run.id);
+    expect(fs.existsSync(archive) ? fs.readdirSync(archive) : []).toEqual([]);
+    await waitFor(() => service.getSnapshot(run.baseSnapshotId!).refCount, count => count === 0);
+  });
+
+  it.each(["archive", "internal-symlink"])("allows contained %s artifact sources", async mode => {
+    const { service, controlled, prepare } = await fixture(req => {
+      const source = mode === "archive" ? path.join(req.env!["ISSUEQ_ARTIFACTS_DIR"] ?? service.paths.artifactsDir, `${req.runId}-source.md`) : path.join(req.workspace, "source.md");
+      fs.writeFileSync(source, "contained bytes");
+      let contentPath = source;
+      if (mode === "internal-symlink") { fs.symlinkSync(source, path.join(req.workspace, "plan-link")); contentPath = "plan-link"; }
+      fs.writeFileSync(req.env!["ISSUEQ_PREP_MANIFEST_PATH"]!, JSON.stringify({ snapshotId: req.snapshotId,
+        artifacts: [{ kind: "plan", contentPath }], read_set: [] }));
+    });
+    const run = await prepare(); await controlled.complete("A", "prep");
+    await waitFor(() => service.getTask("A").status, status => status === "ACTION_READY");
+    expect(service.getRun(run.id).status).toBe("COMPLETED");
+    expect(fs.readFileSync(service.listArtifacts({ taskId: "A" })[0]!.contentPath, "utf8")).toBe("contained bytes");
+  });
+
   it.each(["missing", "malformed", "schema", "snapshot", "hash", "artifact"])("fails explicitly on %s output", async (mode) => {
     const { service, controlled, prepare } = await fixture((req) => {
       if (mode === "missing") return;

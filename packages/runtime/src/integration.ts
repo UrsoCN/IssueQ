@@ -9,23 +9,28 @@ interface IntegrationHooks {
   cleanupWorktree(worktreePath: string): Promise<void>;
   exclusive<T>(operation: () => Promise<T>): Promise<T>;
   stopping(): boolean;
+  suspended(): boolean;
 }
 
 /** Independent, persisted queue. Requests are explicit; task scheduler enablement is unrelated. */
 export class IntegrationCoordinator {
   private current: Promise<void> | null = null;
+  private building: Promise<void> | null = null;
   private notified = false;
   constructor(private readonly service: IssueQService, private readonly scoreboard: ResourceScoreboard, private readonly hooks: IntegrationHooks) {}
 
   drain(): Promise<void> {
-    if (this.hooks.stopping()) return Promise.resolve();
+    if (this.hooks.stopping() || this.hooks.suspended()) return Promise.resolve();
     if (this.current) { this.notified = true; return this.current; }
     this.current = Promise.resolve().then(async () => {
       do {
         this.notified = false;
         for (const record of this.service.integrations.pending()) {
-          if (this.hooks.stopping()) break;
-          if (record.status === "QUEUED") await this.build(record);
+          if (this.hooks.stopping() || this.hooks.suspended()) break;
+          if (record.status === "QUEUED") {
+            this.building = this.build(record);
+            try { await this.building; } finally { this.building = null; }
+          }
           else if (record.status === "APPROVED" || record.status === "DELIVERING") {
             try { await this.hooks.exclusive(() => this.deliver(record.id)); }
             catch (error) {
@@ -40,12 +45,15 @@ export class IntegrationCoordinator {
             }
           }
         }
-      } while (this.notified && !this.hooks.stopping());
+      } while (this.notified && !this.hooks.stopping() && !this.hooks.suspended());
     }).catch(error => { this.service.recordDiagnostic({ stage: "integration_queue" }, error); }).finally(() => { this.current = null; });
     return this.current;
   }
 
   wait(): Promise<void> { return this.current ?? Promise.resolve(); }
+
+  /** Delivery invokes the mutation barrier from inside drain(), so never wait for that drain itself. */
+  waitForBuild(): Promise<void> { return this.building ?? Promise.resolve(); }
 
   async assertTarget(record: IntegrationRecord): Promise<void> {
     if (!record.build || await resolveRef(this.service.paths.repoRoot, record.targetRef) !== record.build.targetCommit) {

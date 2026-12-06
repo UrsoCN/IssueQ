@@ -2,6 +2,14 @@
 
 本文档归档已完成的里程碑；未完成工作仅保留在 `TODO.md`。版本与 Tag 规则见 `README.md` 与 `AGENTS.md`。
 
+## 未发布 — Review H3 写屏障与边界正确性（2026-12-06）
+
+- **两阶段互斥**：暂停新准入，排空 tick / build / watchdog / 启动终结链后再冻结 Worker 投影、诊断与心跳；避免 finalizer 和 delivery 自等待，异常也解锁，恢复时为健康 Worker 续租。共用只读分类，依赖 / Completion 查询保持可用。
+- **失败关闭的边界**：Prep 归档真实路径限定于 Worktree / artifactsDir（拒绝路径和 symlink 外跳）；根目录成员与契约统一匹配。失败 / 过期 CI 停止等待计时；损坏 Worktree 受保护并返回错误，GC 继续其他候选，预览不写诊断。
+- **验收**：新增 19 个回归，60 文件 / 305 用例、build / typecheck / lint / 覆盖率与 release 门禁（OpenCode / DeepSeek Harness 真实 Coding → QA）通过；H3 从 TODO 移除，H4–H6 待完成，无新 Tag 或远程操作。
+
+---
+
 ## 未发布 — Review H2 定向恢复与数据库底座（2026-12-06）
 
 - **定向恢复**：只释放实际终态 live pins、清理磁盘/Git 残留临时 Worktree、修复不一致的已知 Task Ref；保留成功 Coding/Repair 及未知/被占用目录，消除无效删除与虚假诊断，真实清理失败仍可见。

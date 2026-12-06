@@ -97,13 +97,25 @@ export async function collectGarbage(service: IssueQService, apply = false): Pro
   // Retention never discards uncommitted work added after result capture.
   if (git) for (const item of [...result.candidates]) {
     if (item.kind !== "worktree" || !fs.existsSync(path.join(item.target, ".git"))) continue;
-    const { stdout } = await runGit(item.target, ["status", "--porcelain"]);
-    const { stdout: head } = await runGit(item.target, ["rev-parse", "HEAD"]);
-    const owners = inventory.runs.filter(run => run.worktreePath === item.target);
-    const unrecorded = !owners.some(run => head === (run.outputCommit ?? run.baseCommit));
-    if (stdout || unrecorded) {
+    try {
+      const { stdout } = await runGit(item.target, ["status", "--porcelain"]);
+      const { stdout: head } = await runGit(item.target, ["rev-parse", "HEAD"]);
+      const owners = inventory.runs.filter(run => run.worktreePath === item.target);
+      const unrecorded = !owners.some(run => head === (run.outputCommit ?? run.baseCommit));
+      if (stdout || unrecorded) {
+        result.candidates.splice(result.candidates.indexOf(item), 1);
+        result.protected.push({ ...item, reason: stdout ? "uncommitted_changes" : "unrecorded_commit" });
+      }
+    } catch (error) {
+      // Unknown local state is protected, not deleted; one damaged checkout must not block others.
       result.candidates.splice(result.candidates.indexOf(item), 1);
-      result.protected.push({ ...item, reason: stdout ? "uncommitted_changes" : "unrecorded_commit" });
+      result.protected.push({ ...item, reason: "git_status_unavailable" });
+      result.errors.push({ target: item.target, message: toIssueQError(error).message });
+      if (apply) {
+        const owner = inventory.runs.find(run => run.worktreePath === item.target);
+        try { service.recordDiagnostic({ stage: "gc", taskId: owner?.taskId, runId: owner?.id }, error); }
+        catch { /* The returned error remains visible if diagnostics cannot be persisted. */ }
+      }
     }
   }
   if (!apply) return result;
@@ -119,8 +131,9 @@ export async function collectGarbage(service: IssueQService, apply = false): Pro
     } catch (error) {
       const failure = toIssueQError(error);
       const owner = inventory.runs.find(run => run.worktreePath === item.target || item.target === `refs/issueq/runs/${run.id}`);
-      service.recordDiagnostic({ stage: "gc", taskId: owner?.taskId, runId: owner?.id }, error);
       result.errors.push({ target: item.target, message: failure.message });
+      try { service.recordDiagnostic({ stage: "gc", taskId: owner?.taskId, runId: owner?.id }, error); }
+      catch { /* Continue remaining candidates even if diagnostic persistence fails. */ }
     }
   }
   return result;

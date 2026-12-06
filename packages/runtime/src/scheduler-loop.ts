@@ -21,6 +21,7 @@ export interface SchedulerLoopOptions {
   needsWorktree?: boolean;
   validateReadyPreparations?: () => Promise<number> | number;
   refreshResources?: () => void;
+  suspended?: () => boolean;
   dispatch: (
     item: IssueQueueItem,
     reservationToken: string,
@@ -39,12 +40,14 @@ export class SchedulerLoop {
   private readonly speculativeBudget?: number;
   private readonly needsWorktree: boolean;
   private readonly refreshResources?: () => void;
+  private readonly suspended?: () => boolean;
 
   private enabled: boolean;
   private running = false;
   private tickIntervalMs: number;
   private timer: NodeJS.Timeout | null = null;
   private ticking = false;
+  private tickSettlement: Promise<void> | null = null;
   private pendingNotify = false;
   private lastTickAt: string | null = null;
   private dispatchedCount = 0;
@@ -64,6 +67,7 @@ export class SchedulerLoop {
     this.speculativeBudget = options.speculativeBudget;
     this.needsWorktree = options.needsWorktree ?? true;
     this.refreshResources = options.refreshResources;
+    this.suspended = options.suspended;
     this.lastSpeculationDecision = this.service.speculation.decide(this.speculativeBudget ?? this.service.loadConfig().scheduler.speculativeBudget);
   }
 
@@ -104,7 +108,7 @@ export class SchedulerLoop {
    */
   notify(): void {
     if (!this.running || this.disposed) return;
-    if (this.ticking) {
+    if (this.ticking || this.suspended?.()) {
       this.pendingNotify = true;
       return;
     }
@@ -134,8 +138,11 @@ export class SchedulerLoop {
     });
   }
 
+  /** Drain only the tick already admitted; future ticks are blocked by suspension. */
+  wait(): Promise<void> { return this.tickSettlement ?? Promise.resolve(); }
+
   async tick(options: { force?: boolean } = {}): Promise<AgentRunRecord[]> {
-    if (this.disposed) return [];
+    if (this.disposed || this.suspended?.()) return [];
     if (!options.force && !this.running) return [];
     if (this.ticking) {
       this.pendingNotify = true;
@@ -143,6 +150,9 @@ export class SchedulerLoop {
     }
 
     this.ticking = true;
+    this.pendingNotify = false;
+    let settle!: () => void;
+    this.tickSettlement = new Promise<void>(resolve => { settle = resolve; });
     const dispatched: AgentRunRecord[] = [];
 
     try {
@@ -182,7 +192,7 @@ export class SchedulerLoop {
       this.lastTickAt = new Date().toISOString();
 
       for (const item of queue) {
-        if (this.disposed) break;
+        if (this.disposed || this.suspended?.()) break;
         if (!options.force && !this.running) break;
 
         const isSpeculative =
@@ -241,6 +251,8 @@ export class SchedulerLoop {
       if (options.force) throw error;
     } finally {
       this.ticking = false;
+      this.tickSettlement = null;
+      settle();
       if (this.pendingNotify && this.running && !this.disposed) {
         this.pendingNotify = false;
         this.notify();

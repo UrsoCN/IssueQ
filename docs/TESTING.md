@@ -61,6 +61,10 @@ pnpm typecheck:test
 
 调度测试分别等待持久化 Completion 与异步 finalizer 释放槽位，不以 `activeRuns` 的数据库终态代替资源清理完成。
 
+## Review H3 写屏障与边界回归
+
+`mutation-barrier.integration` 用可控屏障验证后台 tick / 已认领 build / 在途 watchdog 排空、drain 中新建 finalizer、不自等待的真实 delivery、冻结期间只读查询与 Worker 成功 / 错误投影隔离、异常解锁及长维护后的健康租约续期。Prep 回归拒绝绝对 / 相对逃逸和文件 / 目录 symlink 外跳，并接受受管理归档与内部链接；validator 验证根目录契约文件 / 显式契约哈希变化，metrics 固定时钟验证失败 / 过期 CI 不累加审批等待，GC 对真实损坏 checkout 保护并继续其他候选。
+
 ## 覆盖率与 CI
 
 ```bash

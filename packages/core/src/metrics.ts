@@ -87,7 +87,9 @@ export class WorkflowMetrics {
         if (event.type === "INTEGRATION_DELIVERED" && typeof payload["taskId"] === "string" && taskIds.has(payload["taskId"]) && !delivered.has(payload["taskId"])) delivered.set(payload["taskId"], at);
         const integration = integrationLedgers.get(event.entity_id);
         if (event.entity_type === "integration" && integration && integrationStages[event.type]) {
-          advance(integration, at, integrationStages[event.type]!);
+          const stage = event.type === "INTEGRATION_VALIDATED" && payload["status"] !== "WAITING_APPROVAL"
+            ? "terminal" : integrationStages[event.type]!;
+          advance(integration, at, stage);
           if (event.type === "INTEGRATION_DELIVERED") integrationDelivery.set(event.entity_id, at);
         }
       }

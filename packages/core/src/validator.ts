@@ -123,7 +123,7 @@ export class SnapshotValidator {
     const readModuleDirs = new Set<string>();
     for (const rs of readSets) {
       const uri = normalizePath(rs.resourceUri);
-      const dir = rs.resourceKind === "directory" ? `${uri}/` : parentDir(uri);
+      const dir = rs.resourceKind === "directory" ? uri : parentDir(uri);
       if (dir) readModuleDirs.add(dir);
 
       const targetHash = snapshotResourceHash(targetSnapshot, uri, rs.resourceKind);
@@ -179,7 +179,7 @@ export class SnapshotValidator {
       }
       if (!isContractOrSharedTypePath(file)) continue;
       for (const moduleDir of readModuleDirs) {
-        if (file.startsWith(moduleDir)) {
+        if (matchesBoundary(file, moduleDir)) {
           boundaryViolationSet.add(file);
           boundaryViolations.push(file);
           reasons.push(
@@ -201,7 +201,7 @@ export class SnapshotValidator {
         matchesBoundary(contractKey, b),
       );
       const matchesModule = [...readModuleDirs].some((d) =>
-        contractKey.startsWith(d),
+        matchesBoundary(contractKey, d),
       );
       if ((matchesWatched || matchesModule) && !boundaryViolationSet.has(contractKey)) {
         boundaryViolationSet.add(contractKey);

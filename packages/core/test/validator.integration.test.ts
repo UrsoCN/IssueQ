@@ -8,6 +8,23 @@ function makeTempDir(): string {
 }
 
 describe("@issueq/core SnapshotValidator & anti-silent-stale-read", () => {
+  it.each(["file", "contractHash"])("checks root directory declarations against changed %s contracts", mode => {
+    const { service } = scope.initWorkspace(makeTempDir());
+    const files = { "types.ts": "old", "src/logic.ts": "same" };
+    const base = service.createSnapshot({ gitCommit: "1".repeat(40), files, contractHashes: { "src/api": "old" } });
+    service.createTask({ id: "ROOT", title: "root consumer" });
+    service.transitionTask("ROOT", "PREPARING");
+    service.recordPreparedManifest("ROOT", base.id, { artifacts: [],
+      read_set: [{ resourceUri: ".", resourceKind: "directory", readPolicy: "eager" }] });
+    service.transitionTask("ROOT", "PREPARED");
+    const target = service.createSnapshot({ gitCommit: "2".repeat(40),
+      files: mode === "file" ? { ...files, "types.ts": "new" } : files,
+      contractHashes: { "src/api": mode === "contractHash" ? "new" : "old" } });
+    const result = service.validateTaskPreparation("ROOT", target.id);
+    expect(result.valid).toBe(false);
+    expect(result.boundaryViolations).toContain(mode === "file" ? "types.ts" : "src/api");
+  });
+
   it("passes validation and transitions to ACTION_READY when only unrelated or deferred resources change", () => {
     const dir = makeTempDir();
     const { service } = scope.initWorkspace(dir);

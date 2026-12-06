@@ -4,6 +4,30 @@ import { createTestScope } from "../../../test/helpers.js";
 
 const scope = createTestScope();
 describe("durable workflow measurements", () => {
+  it.each(["FAILED", "STALE", "WAITING_APPROVAL"])("uses validation status %s to stop or continue approval timing", status => {
+    const { service } = scope.initWorkspace(scope.tempDir("issueq-metrics-ci-"));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-06T00:00:00Z"));
+      service.createTask({ id: "T", title: "T" });
+      // The metric projection consumes durable event/row evidence, not candidate creation.
+      service.db.prepare(`INSERT INTO integrations(id,task_id,target_ref,source_commit,status,request_hash,record_json,created_at,updated_at)
+        VALUES ('I','T','refs/heads/test','commit',?,'hash','{}',?,?)`).run(status, new Date().toISOString(), new Date().toISOString());
+      vi.setSystemTime(new Date("2026-12-06T00:00:00.010Z"));
+      service.events.append({ type: "INTEGRATION_CANDIDATE_PUBLISHED", entityType: "integration", entityId: "I", payload: {} });
+      vi.setSystemTime(new Date("2026-12-06T00:00:00.030Z"));
+      service.events.append({ type: "INTEGRATION_VALIDATED", entityType: "integration", entityId: "I", payload: { status } });
+      vi.setSystemTime(new Date("2026-12-06T00:00:01Z"));
+      const first = service.metrics.query().integrations[0]!;
+      expect(first.stageMs["ci"]).toBe(20);
+      expect(first.stageMs["approval_wait"] ?? 0).toBe(status === "WAITING_APPROVAL" ? 970 : 0);
+      vi.setSystemTime(new Date("2026-12-06T00:00:02Z"));
+      const second = service.metrics.query().integrations[0]!;
+      if (status !== "WAITING_APPROVAL") expect(second.stageMs).toEqual(first.stageMs);
+      else expect(second.stageMs["approval_wait"]).toBe(1970);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("reconstructs phase timings and reported usage without treating missing telemetry as zero", () => {
     const repo = scope.tempDir("issueq-metrics-"); const { service } = scope.initWorkspace(repo);
     vi.useFakeTimers({ toFake: ["Date"] });

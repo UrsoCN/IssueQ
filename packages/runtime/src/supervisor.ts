@@ -101,6 +101,15 @@ import { collectGarbage, getStorageStatus, refreshWorktreeAccounting } from "./m
 import { IntegrationCoordinator } from "./integration.js";
 import type { IntegrationRecord } from "@issueq/protocol";
 
+// Queries never participate in mutation drains. event.read is deliberately excluded:
+// its optional named cursor advances durable state (event.wait will remain read-only).
+const READONLY_RPC_METHODS = new Set([
+  "daemon.status", "workflow.status", "workflow.metrics", "config.show", "config.validate",
+  "run.status", "task.get", "task.list", "task.dep.list", "task.dep.check", "completion.list",
+  "qa.get", "qa.list", "snapshot.get", "snapshot.list", "artifact.list", "scheduler.status",
+  "integration.get", "integration.list",
+]);
+
 export interface SupervisorSchedulerOptions {
   enabled?: boolean;
   tickIntervalMs?: number;
@@ -166,6 +175,7 @@ export class SupervisorDaemon {
   private maintenanceRunning = false;
   private mutationBarrier: Promise<void> | null = null;
   private readonly rpcMutations = new Set<Promise<unknown>>();
+  private watchdogPromise: Promise<void> | null = null;
   private readonly integrationCoordinator: IntegrationCoordinator;
 
   constructor(options: SupervisorOptions) {
@@ -210,7 +220,7 @@ export class SupervisorDaemon {
 
     this.integrationCoordinator = new IntegrationCoordinator(this.service, this.scoreboard, {
       launchCi: record => this.launchIntegrationCi(record), cleanupWorktree: workspace => this.cleanupWorktreeBestEffort(workspace),
-      exclusive: operation => this.exclusiveMutation(operation), stopping: () => this.stopping || this.maintenanceRunning,
+      exclusive: operation => this.exclusiveMutation(operation), stopping: () => this.stopping, suspended: () => this.maintenanceRunning,
     });
 
     this.schedulerLoop = new SchedulerLoop({
@@ -226,6 +236,7 @@ export class SupervisorDaemon {
       speculativeBudget:
         options.scheduler?.speculativeBudget,
       needsWorktree: this.schedulerCreateWorktree,
+      suspended: () => this.maintenanceRunning,
       validateReadyPreparations: async () => {
         if (this.maintenanceRunning) return 0;
         this.service.reconcileResultValidity();
@@ -360,6 +371,8 @@ export class SupervisorDaemon {
       this.interruptRun(run.id, "CANCELLED", "Supervisor stopped gracefully", "supervisor_stop")));
     await Promise.allSettled([...this.launchPromises.values()]);
     await Promise.allSettled([...this.finalizations.values()]);
+    await this.schedulerLoop.wait();
+    await this.watchdogPromise;
     await this.integrationCoordinator.wait();
     this.activeRuns.clear();
     this.scoreboard.clear();
@@ -384,32 +397,32 @@ export class SupervisorDaemon {
   }
 
   private startBackgroundLoops(): void {
-    this.heartbeatTimer = setInterval(() => {
-      if (this.stopping) return;
-      for (const entry of this.activeRuns.values()) {
-        if (entry.handle.pid && !isProcessAlive(entry.handle.pid)) {
-          continue;
-        }
-        try {
-          this.service.heartbeatRun(entry.runId, this.leaseMs);
-        } catch {
-          // Ignore transient DB or already-finished run errors
-        }
-      }
-    }, this.heartbeatIntervalMs);
+    this.heartbeatTimer = setInterval(() => this.heartbeatActiveRuns(), this.heartbeatIntervalMs);
     this.heartbeatTimer.unref();
 
     this.watchdogTimer = setInterval(() => {
-      if (this.stopping) return;
-      void this.checkExpiredLeases().catch((error: unknown) => {
+      if (this.stopping || this.maintenanceRunning || this.watchdogPromise) return;
+      const current = this.checkExpiredLeases().catch((error: unknown) => {
         this.recordRuntimeError("watchdog", error);
-      });
+      }).finally(() => { if (this.watchdogPromise === current) this.watchdogPromise = null; });
+      this.watchdogPromise = current;
     }, this.leaseCheckIntervalMs);
     this.watchdogTimer.unref();
   }
 
+  private heartbeatActiveRuns(): void {
+    if (this.stopping || this.mutationBarrier) return;
+    for (const entry of this.activeRuns.values()) {
+      if (entry.handle.pid && !isProcessAlive(entry.handle.pid)) continue;
+      try { this.service.heartbeatRun(entry.runId, this.leaseMs); }
+      catch { /* Ignore transient DB or already-finished run errors. */ }
+    }
+  }
+
   /** Error reporting must not become a second unhandled failure (disk / DB / FD exhaustion). */
   private recordRuntimeError(stage: string, error: unknown, runId?: string, taskId?: string): void {
+    const barrier = this.mutationBarrier;
+    if (barrier) { void barrier.then(() => this.recordRuntimeError(stage, error, runId, taskId)); return; }
     try { this.service.recordDiagnostic({ stage, ...(runId ? { runId } : {}), ...(taskId ? { taskId } : {}) }, error); } catch { /* Best effort if persistence is unavailable. */ }
     try { fs.appendFileSync(path.join(this.service.paths.logsDir, "supervisor-errors.log"), `${toIssueQError(error).message}\n`); } catch { /* Best effort if logging is unavailable. */ }
   }
@@ -513,9 +526,14 @@ export class SupervisorDaemon {
     manifest.read_set = manifest.read_set.map(verifyRead);
     manifest.artifacts = manifest.artifacts.map(artifact => ({ ...artifact, ...(artifact.read_set ? { read_set: artifact.read_set.map(verifyRead) } : {}) }));
     // Archive validated files before the temporary Prep worktree is removed.
+    const roots = [fs.realpathSync(entry.workspace), fs.realpathSync(this.service.paths.artifactsDir)];
     const sources = manifest.artifacts.map((artifact) => {
-      const source = path.resolve(entry.workspace, artifact.contentPath);
+      let source = path.resolve(entry.workspace, artifact.contentPath);
       try {
+        source = fs.realpathSync(source);
+        if (!roots.some(root => source === root || source.startsWith(root + path.sep))) {
+          return fail("Preparation artifact escapes its workspace and artifact directory", { source });
+        }
         if (!fs.statSync(source).isFile()) return fail("Preparation artifact must be a regular file", { source });
         fs.accessSync(source, fs.constants.R_OK);
       } catch (error) { return fail("Preparation artifact is unreadable", { source, cause: toIssueQError(error).message }); }
@@ -736,7 +754,7 @@ export class SupervisorDaemon {
   }
 
   private dispatch(method: string, params: unknown): Promise<unknown> {
-    const readonly = ["daemon.status", "workflow.status", "workflow.metrics", "config.show", "config.validate", "run.status", "task.get", "task.list", "qa.get", "qa.list", "snapshot.get", "snapshot.list", "artifact.list", "scheduler.status", "integration.get", "integration.list"].includes(method);
+    const readonly = READONLY_RPC_METHODS.has(method);
     if (!readonly && this.maintenanceRunning) return Promise.reject(new IssueQError("RESOURCE_LIMIT", "Maintenance or delivery is applying; retry after mutation barrier"));
     const promise = this.dispatchMethod(method, params);
     if (!readonly) {
@@ -749,18 +767,31 @@ export class SupervisorDaemon {
   /** Existing operations drain; new RPC writes reject and new Worker projections wait for release. */
   private async exclusiveMutation<T>(operation: () => Promise<T>): Promise<T> {
     if (this.maintenanceRunning) throw new IssueQError("RESOURCE_LIMIT", "Another mutation barrier is active");
-    const existing = [...this.rpcMutations, ...this.launchPromises.values(), ...this.finalizations.values()];
+    const existing = [...this.rpcMutations]; // The initiating GC RPC is not registered until this call returns.
     this.maintenanceRunning = true;
-    let release!: () => void;
-    this.mutationBarrier = new Promise<void>(resolve => { release = resolve; });
-    try { await Promise.allSettled(existing); return await operation(); }
-    finally { this.mutationBarrier = null; this.maintenanceRunning = false; release(); refreshWorktreeAccounting(this.service, this.scoreboard, true); }
+    let release: (() => void) | undefined;
+    try {
+      // First stop new admissions, but let already admitted chains create/await finalizers.
+      // Installing the projection barrier earlier would deadlock tick/build -> finalizer -> barrier.
+      await Promise.allSettled([...existing, this.schedulerLoop.wait(), this.integrationCoordinator.waitForBuild(), this.watchdogPromise]);
+      while (this.launchPromises.size || this.finalizations.size) {
+        await Promise.allSettled([...this.launchPromises.values(), ...this.finalizations.values()]);
+      }
+      // No await between checking drained chains and freezing later worker projections.
+      this.mutationBarrier = new Promise<void>(resolve => { release = resolve; });
+      return await operation();
+    } finally {
+      this.mutationBarrier = null; this.maintenanceRunning = false; release?.();
+      // A healthy worker must not lose its lease solely because heartbeat writes were frozen.
+      this.heartbeatActiveRuns();
+      try { refreshWorktreeAccounting(this.service, this.scoreboard, true); }
+      catch (error) { this.recordRuntimeError("maintenance_resources", error); }
+      this.schedulerLoop.notify();
+      void this.integrationCoordinator.drain();
+    }
   }
 
   private async dispatchMethod(method: string, params: unknown): Promise<unknown> {
-    if (this.maintenanceRunning && !["daemon.status", "workflow.status", "workflow.metrics", "config.show", "config.validate", "run.status", "task.get", "task.list", "qa.get", "qa.list", "snapshot.get", "snapshot.list", "artifact.list", "scheduler.status", "integration.get", "integration.list"].includes(method)) {
-      throw new IssueQError("RESOURCE_LIMIT", "GC is applying; retry after maintenance");
-    }
     switch (method) {
       case "workflow.metrics": return this.service.metrics.query(WorkflowMetricsInputSchema.parse(params ?? {}));
       case "gc": {
@@ -1656,9 +1687,9 @@ export class SupervisorDaemon {
   }
 
   private handleRunError(entry: ActiveRunEntry, error: unknown): Promise<void> {
-    this.service.recordDiagnostic({ stage: "worker", taskId: entry.taskId, runId: entry.runId }, error);
     const failure = toIssueQError(error);
     return this.finalizeRun(entry.runId, () => {
+      this.recordRuntimeError("worker", error, entry.runId, entry.taskId);
       this.service.finishInterruptedRun(entry.runId, "FAILED", failure.message, "worker_runtime_error",
         { resultJson: { error: { code: failure.code, message: failure.message, details: failure.details } } });
     });

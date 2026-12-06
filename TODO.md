@@ -13,25 +13,15 @@
 
 新 Review 的方向与当前仓库相符，按以下依赖顺序推进；外围生态任务仍按需启动，不自动纳入本轮。
 
-1. **H3 写屏障与边界正确性**：覆盖 Integration build / Scheduler tick，统一只读分类；Prep 真实路径 containment（含 symlink）、根目录契约检查、失败集成耗时与损坏 Worktree GC。
-2. **H4 热路径与启动竞态**：Snapshot / Git 去重、批量有效性检查、缓存与轮询、claim 后状态重验、Prep 提示与单例退避。缓存须验证同进程及其他 SQLite 连接写入后的失效，不以缓存牺牲新鲜性。
-3. **H5 共用 RPC 与发现接口**：schema-first 强类型 Catalog、只读查询补全和 runtime daemon discovery；启动入口可由调用者提供，runtime 不依赖 CLI 包。
-4. **H6 事件等待与客户端接入**：有界长轮询、游标 / 过滤 / 超时 / 断连取消与无丢失唤醒，接入 CLI `run wait`；查询不隐式推进持久化游标。
+1. **H4 热路径与启动竞态**：Snapshot / Git 去重、批量有效性检查、缓存与轮询、claim 后状态重验、Prep 提示与单例退避。缓存须验证同进程及其他 SQLite 连接写入后的失效，不以缓存牺牲新鲜性。
+2. **H5 共用 RPC 与发现接口**：schema-first 强类型 Catalog、只读查询补全和 runtime daemon discovery；启动入口可由调用者提供，runtime 不依赖 CLI 包。
+3. **H6 事件等待与客户端接入**：有界长轮询、游标 / 过滤 / 超时 / 断连取消与无丢失唤醒，接入 CLI `run wait` 并消除每轮双 RPC 连接；查询不隐式推进持久化游标。
 
 每组先运行可复现目标问题的失败回归，再验证修复、全量覆盖率与 release 门禁并提交。写屏障等待必须避免把发起屏障的操作自身纳入等待而形成死锁；长轮询也不占用写屏障。
 
 ---
 
 ## 核心 Review 加固（外围封装前置）
-
-### P0：稳定性与正确性
-
-- [ ] **写屏障全覆盖与只读白名单收敛**：让 `exclusiveMutation()`（`packages/runtime/src/supervisor.ts`）同时等待进行中的 `IntegrationCoordinator.build()` 与 `SchedulerLoop.tick()`；消除重复的只读 RPC 白名单并补齐 `task.dep.list` / `task.dep.check` / `completion.list`
-- [ ] **边界正确性与安全收口**：
-  - `readStructuredPrepManifest()` 校验证实归档源路径位于 `entry.workspace` 或 `artifactsDir` 内，防止 Prep 清单路径穿越读取宿主机任意文件
-  - `SnapshotValidator`（`packages/core/src/validator.ts`）修复 `resourceKind === "directory"` 且 `resourceUri === "."` 时拼出 `"./"` 导致保守契约检查失效的问题（统一复用 `matchesBoundary`）
-  - `WorkflowMetrics`（`packages/core/src/metrics.ts`）根据 `INTEGRATION_VALIDATED` 的 `payload.status` 区分 `approval_wait` 与 `terminal`，防止失败/过期集成无限累计等待时长
-  - `collectGarbage()`（`packages/runtime/src/maintenance.ts`）对候选 worktree 的 Git 状态检查加 `try/catch`，防止单个损坏 worktree 阻断整个 GC
 
 ### P1：热路径效率与扩展性
 
@@ -41,7 +31,7 @@
   - `metrics.sampleResources()` 与 `speculation.record()` 内存缓存上次已落盘值，未变化时不再开启 `.immediate()` 写事务
   - `loadConfig()` 按 `(mtimeMs, size)` 缓存解析结果；按 `db` 实例 `WeakMap` 缓存 `PRAGMA table_info` / `sqlite_master` 元信息探测
   - `getStorageStatus()` 为递归目录体积统计增加短 TTL 缓存或按需选项，避免外围轮询 `workflow.status` 引发大量 `lstat` syscall
-- [ ] **运行期细节补强**：`acquireSingletonLock` 空锁重试增加短暂退避；为 `CliAgentAdapter` 与自动调度补充 `prep` / `reprepare`（`ISSUEQ_PREP_MANIFEST_PATH` / `ISSUEQ_REPREPARE_INPUT_PATH`）指令提示；`startPreparationRun` / `startActionRun` 在异步 `await` 后重读最新 `task.status`；优化 `issueq run wait` 避免每次轮询发起双 RPC 连接
+- [ ] **运行期细节补强**：`acquireSingletonLock` 空锁重试增加短暂退避；为 `CliAgentAdapter` 与自动调度补充 `prep` / `reprepare`（`ISSUEQ_PREP_MANIFEST_PATH` / `ISSUEQ_REPREPARE_INPUT_PATH`）指令提示；`startPreparationRun` / `startActionRun` 在异步 `await` 后重读最新 `task.status`
 
 ### P2：外围封装底座准备
 
