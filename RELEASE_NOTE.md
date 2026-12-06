@@ -2,6 +2,14 @@
 
 本文档归档已完成的里程碑；未完成工作仅保留在 `TODO.md`。版本与 Tag 规则见 `README.md` 与 `AGENTS.md`。
 
+## 未发布 — Review H1 输出与传输可靠性（2026-12-06）
+
+- **尾部证据保留**：CLI 与 managed Worker 共用按字节限制的 UTF-8 解码尾部窗口（256 KiB），durable stdout 原子替换，转发尊重管道背压并在退出前排空，完整原始日志仍保留；真实 SIGKILL 后恢复尾部 QA 缺陷、Token 与成本。
+- **可靠传输与错误隔离**：断连立即失败，响应 ID 校验，双向 UTF-8 解码；请求帧最多 1 MiB，超限连接关闭且不分发。停机主动关闭残留 Socket；日志失败终结 Worker，QA 报告写失败保留用量并返回失败，Server / watchdog / finalizer 的二次诊断或日志失败不变成未捕获异常。
+- **验收**：56 个测试文件 / 276 个用例、build / typecheck / lint / 覆盖率及 release 门禁（OpenCode / DeepSeek Harness 真实 Coding → QA）通过；新增 18 个行为回归并扩展真实崩溃恢复。按已有 Tag `0.5` 同步包版本 `0.5.261206`。已完成项目从 TODO 移除；后续 H2–H6 按依赖推进，不启动外围生态或创建新 Tag。
+
+---
+
 ## 未发布 — B3 有界预算与过时推测保护（2026-12-06）
 
 - **证据驱动准入**：默认 static，opt-in measured 以近期 Prep 跟踪耗时 / 保守失效估计在静态硬上限内调配新增推测；覆盖率不足回退，必需 Prep 不被限流，判定幂等归档。不承诺 LLM 收益或 Token / 美元预算，规则见 `docs/SPECULATION.md`。

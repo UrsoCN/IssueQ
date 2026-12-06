@@ -33,6 +33,7 @@ export class DaemonClient {
 
     return new Promise<TResult>((resolve, reject) => {
       const socket = net.createConnection({ path: this.socketPath });
+      socket.setEncoding("utf8");
       let buffer = "";
       let finished = false;
 
@@ -52,7 +53,7 @@ export class DaemonClient {
         if (finished) return;
         finished = true;
         clearTimeout(timer);
-        socket.end();
+        socket.destroy();
         if (err) reject(err);
         else resolve(value as TResult);
       };
@@ -62,12 +63,14 @@ export class DaemonClient {
       });
 
       socket.on("data", (chunk) => {
-        buffer += chunk.toString("utf8");
+        if (finished) return;
+        buffer += chunk;
         const idx = buffer.indexOf("\n");
         if (idx === -1) return;
         const line = buffer.slice(0, idx).trim();
         try {
           const parsed = JsonRpcResponseSchema.parse(JSON.parse(line));
+          if (parsed.id !== id) throw new Error("Response ID does not match request");
           if (parsed.error) {
             const code = parsed.error.data?.code ?? "INTERNAL_ERROR";
             finish(
@@ -94,6 +97,9 @@ export class DaemonClient {
           ),
         );
       });
+      const disconnected = () => finish(new IssueQError("DAEMON_UNAVAILABLE", `Daemon disconnected before responding on ${this.socketPath}`));
+      socket.on("end", disconnected);
+      socket.on("close", disconnected);
     });
   }
 

@@ -157,6 +157,7 @@ export class SupervisorDaemon {
   private readonly requireQaForDependencies: boolean;
 
   private server: net.Server | null = null;
+  private readonly sockets = new Set<net.Socket>();
   private startedAt: string | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private watchdogTimer: NodeJS.Timeout | null = null;
@@ -285,14 +286,21 @@ export class SupervisorDaemon {
       );
 
       this.server = net.createServer((socket) => {
+        if (this.stopping) { socket.destroy(); return; }
+        this.sockets.add(socket);
+        socket.on("close", () => this.sockets.delete(socket));
+        socket.setEncoding("utf8");
         // A client may time out after launch was accepted; its disconnect must not crash the daemon.
         socket.on("error", () => socket.destroy());
         let buffer = "";
         socket.on("data", (chunk) => {
-          buffer += chunk.toString("utf8");
+          if (this.stopping) { socket.destroy(); return; }
+          buffer += chunk;
           let newlineIdx = buffer.indexOf("\n");
           while (newlineIdx !== -1) {
-            const line = buffer.slice(0, newlineIdx).trim();
+            const frame = buffer.slice(0, newlineIdx);
+            if (Buffer.byteLength(frame, "utf8") > 1024 * 1024) { socket.destroy(); return; }
+            const line = frame.trim();
             buffer = buffer.slice(newlineIdx + 1);
             if (line) {
               void this.handleLine(line).then((resp) => {
@@ -303,12 +311,15 @@ export class SupervisorDaemon {
             }
             newlineIdx = buffer.indexOf("\n");
           }
+          if (Buffer.byteLength(buffer, "utf8") > 1024 * 1024) socket.destroy();
         });
       });
 
+      this.server.on("error", error => this.recordRuntimeError("rpc_server", error));
+
       await new Promise<void>((resolve, reject) => {
         this.server!.once("error", reject);
-        this.server!.listen(this.socketPath, () => resolve());
+        this.server!.listen(this.socketPath, () => { this.server!.removeListener("error", reject); resolve(); });
       });
 
       this.startBackgroundLoops();
@@ -354,6 +365,8 @@ export class SupervisorDaemon {
     this.scoreboard.clear();
 
     if (this.server) {
+      for (const socket of this.sockets) socket.destroy();
+      this.sockets.clear();
       await new Promise<void>((resolve) => this.server!.close(() => resolve()));
       this.server = null;
     }
@@ -389,11 +402,16 @@ export class SupervisorDaemon {
     this.watchdogTimer = setInterval(() => {
       if (this.stopping) return;
       void this.checkExpiredLeases().catch((error: unknown) => {
-        this.service.recordDiagnostic({ stage: "watchdog" }, error);
-        fs.appendFileSync(path.join(this.service.paths.logsDir, "supervisor-errors.log"), `${toIssueQError(error).message}\n`);
+        this.recordRuntimeError("watchdog", error);
       });
     }, this.leaseCheckIntervalMs);
     this.watchdogTimer.unref();
+  }
+
+  /** Error reporting must not become a second unhandled failure (disk / DB / FD exhaustion). */
+  private recordRuntimeError(stage: string, error: unknown, runId?: string, taskId?: string): void {
+    try { this.service.recordDiagnostic({ stage, ...(runId ? { runId } : {}), ...(taskId ? { taskId } : {}) }, error); } catch { /* Best effort if persistence is unavailable. */ }
+    try { fs.appendFileSync(path.join(this.service.paths.logsDir, "supervisor-errors.log"), `${toIssueQError(error).message}\n`); } catch { /* Best effort if logging is unavailable. */ }
   }
 
   private async checkExpiredLeases(): Promise<void> {
@@ -1521,8 +1539,7 @@ export class SupervisorDaemon {
       .catch(async (err) => {
         await this.handleRunError(entry, err);
       }).catch((error: unknown) => {
-        this.service.recordDiagnostic({ stage: "finalization", taskId: entry.taskId, runId: entry.runId }, error);
-        fs.appendFileSync(this.service.paths.logsDir + "/supervisor-errors.log", `${toIssueQError(error).message}\n`);
+        this.recordRuntimeError("finalization", error, entry.runId, entry.taskId);
       });
   }
 

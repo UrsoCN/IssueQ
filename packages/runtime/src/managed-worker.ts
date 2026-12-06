@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { AgentRequest } from "./adapter.js";
+import { createStdoutTail } from "./stdout-tail.js";
 
 /**
  * The wrapper owns the process group and IPC liveness. No command executes before
@@ -9,6 +10,8 @@ import type { AgentRequest } from "./adapter.js";
 const BOOTSTRAP = String.raw`
 const fs = require("node:fs");
 const { spawn } = require("node:child_process");
+const { StringDecoder } = require("node:string_decoder");
+const createStdoutTail = ${createStdoutTail.toString()};
 const env = process.env;
 let child;
 let stopping = false;
@@ -48,25 +51,29 @@ process.once("message", (message) => {
   persist();
   const durableStdout = env.ISSUEQ_DURABLE_STDOUT === "1";
   const stdoutPath = env.ISSUEQ_WORKER_JOURNAL + ".stdout";
-  let stdoutBytes = 0;
+  const stdoutTail = createStdoutTail(new StringDecoder("utf8"));
+  const persistStdout = () => {
+    fs.writeFileSync(stdoutPath + ".tmp", stdoutTail.bytes(), { mode: 0o600 });
+    fs.renameSync(stdoutPath + ".tmp", stdoutPath);
+  };
   if (durableStdout) fs.writeFileSync(stdoutPath, "", { mode: 0o600 });
   child = spawn(message.command, message.args, { stdio: ["inherit", durableStdout ? "pipe" : "inherit", "inherit"], shell: false });
   child.stdout?.on("data", (chunk) => {
-    if (stdoutBytes < 256 * 1024) {
-      const captured = chunk.subarray(0, 256 * 1024 - stdoutBytes);
-      fs.appendFileSync(stdoutPath, captured);
-      stdoutBytes += captured.length;
-    }
-    process.stdout.write(chunk);
+    stdoutTail.append(chunk);
+    persistStdout();
+    if (!process.stdout.write(chunk)) child.stdout.pause();
   });
+  process.stdout.on("drain", () => child.stdout?.resume());
   child.on("error", (error) => {
     process.stderr.write(error.message + "\n");
     journal.phase = "exited"; journal.exitCode = 1; persist(); process.exit(1);
   });
   child.on("close", (code, signal) => {
     if (stopping) return; // Keep the wrapper alive until group-wide SIGKILL escalation.
+    if (durableStdout) { stdoutTail.end(); persistStdout(); }
     journal.phase = "exited"; journal.exitCode = code ?? 128; journal.signal = signal;
-    persist(); process.exit(journal.exitCode);
+    persist();
+    process.stdout.write("", () => process.exit(journal.exitCode));
   });
 });
 `;

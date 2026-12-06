@@ -1,6 +1,7 @@
 import { type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import {
   CliAdapterTemplateSchema,
   CiCommandSchema,
@@ -18,6 +19,7 @@ import {
 } from "@issueq/protocol";
 import { spawnManagedWorker } from "./managed-worker.js";
 import { terminateProcessTree } from "./process-utils.js";
+import { createStdoutTail } from "./stdout-tail.js";
 
 export interface AgentRequest {
   runId: string;
@@ -302,6 +304,7 @@ export class ShellAdapter implements AgentAdapter {
     let settled = false;
     let timedOut = false;
     let termination: Promise<void> | undefined;
+    let logFailure: Error | undefined;
 
     const done = new Promise<AgentRunResult>((resolve) => {
       const timeout = setTimeout(() => {
@@ -321,10 +324,19 @@ export class ShellAdapter implements AgentAdapter {
         clearTimeout(timeout);
         if (settled) return;
         settled = true;
-        await (termination ?? killChildWithEscalation(child, this.killGraceMs));
-        logStream.end();
-        resolve(result);
+        try { await (termination ?? killChildWithEscalation(child, this.killGraceMs)); }
+        catch (error) { result = { ...result, exitCode: 1, summary: `Shell termination failed: ${(error as Error).message}` }; }
+        await new Promise<void>(complete => {
+          if (logStream.destroyed) complete();
+          else { const finished = () => complete(); logStream.once("error", finished); logStream.end(finished); }
+        });
+        resolve(logFailure ? { ...result, exitCode: 1, summary: `Cannot persist Shell log: ${logFailure.message}` } : result);
       };
+
+      logStream.on("error", error => {
+        logFailure = error;
+        void finish({ exitCode: 1, summary: `Cannot persist Shell log: ${error.message}`, rawLogPath: req.logPath });
+      });
 
       child.on("close", (code, signal) => {
         const exitCode = code ?? (timedOut ? 124 : signal ? 128 : 1);
@@ -477,8 +489,6 @@ const DEFAULT_CLI_CAPABILITIES: readonly AgentRole[] = [
   "integrator",
 ];
 
-const MAX_STDOUT_CAPTURE_BYTES = 256 * 1024;
-
 export class CliAgentAdapter implements AgentAdapter {
   readonly name: string;
   readonly capabilities: readonly AgentRole[];
@@ -549,16 +559,12 @@ export class CliAgentAdapter implements AgentAdapter {
       child.stdin.end();
     }
 
-    let capturedStdout = "";
+    const stdoutTail = createStdoutTail(new StringDecoder("utf8"));
     child.stdout?.on("data", (chunk: Buffer) => {
       logStream.write(chunk);
-      if (capturedStdout.length < MAX_STDOUT_CAPTURE_BYTES) {
-        capturedStdout += chunk.toString("utf8");
-        if (capturedStdout.length > MAX_STDOUT_CAPTURE_BYTES) {
-          capturedStdout = capturedStdout.slice(-MAX_STDOUT_CAPTURE_BYTES);
-        }
-      }
+      stdoutTail.append(chunk);
     });
+    child.stdout?.on("end", () => stdoutTail.end());
 
     child.stderr?.on("data", (chunk: Buffer) => {
       logStream.write(chunk);
@@ -567,6 +573,7 @@ export class CliAgentAdapter implements AgentAdapter {
     let settled = false;
     let timedOut = false;
     let termination: Promise<void> | undefined;
+    let logFailure: Error | undefined;
 
     const done = new Promise<AgentRunResult>((resolve) => {
       const timeout = setTimeout(() => {
@@ -586,13 +593,23 @@ export class CliAgentAdapter implements AgentAdapter {
         clearTimeout(timeout);
         if (settled) return;
         settled = true;
-        await (termination ?? killChildWithEscalation(child, this.killGraceMs));
-        logStream.end();
-        resolve(result);
+        try { await (termination ?? killChildWithEscalation(child, this.killGraceMs)); }
+        catch (error) { result = { ...result, exitCode: 1, summary: `CLI termination failed: ${(error as Error).message}` }; }
+        await new Promise<void>(complete => {
+          if (logStream.destroyed) complete();
+          else { const finished = () => complete(); logStream.once("error", finished); logStream.end(finished); }
+        });
+        resolve(logFailure ? { ...result, exitCode: 1, summary: `Cannot persist CLI log: ${logFailure.message}` } : result);
       };
+
+      logStream.on("error", error => {
+        logFailure = error;
+        void finish({ exitCode: 1, summary: `Cannot persist CLI log: ${error.message}`, rawLogPath: req.logPath });
+      });
 
       child.on("close", (code, signal) => {
         const exitCode = code ?? (timedOut ? 124 : signal ? 128 : 1);
+        const capturedStdout = stdoutTail.text();
         const parsed =
           this.outputFormat === "json" || capturedStdout.includes("{")
             ? parseStructuredCliOutput(capturedStdout)
@@ -600,25 +617,24 @@ export class CliAgentAdapter implements AgentAdapter {
 
         // If structured output carries a QA verdict and report file does not yet exist, persist it
         const qaReportPath = req.env?.["ISSUEQ_QA_REPORT_PATH"];
+        let reportFailure: Error | undefined;
         if (
           req.role === "qa" &&
           parsed?.verdict &&
           qaReportPath &&
           !fs.existsSync(qaReportPath)
         ) {
-          fs.mkdirSync(path.dirname(qaReportPath), { recursive: true });
-          fs.writeFileSync(
-            qaReportPath,
-            JSON.stringify(
-              parsed.qaReport ?? {
+          try {
+            fs.mkdirSync(path.dirname(qaReportPath), { recursive: true });
+            fs.writeFileSync(
+              qaReportPath,
+              JSON.stringify(parsed.qaReport ?? {
                 verdict: parsed.verdict,
                 summary: parsed.summary ?? `CLI QA verdict=${parsed.verdict}`,
-              },
-              null,
-              2,
-            ) + "\n",
-            "utf8",
-          );
+              }, null, 2) + "\n",
+              "utf8",
+            );
+          } catch (error) { reportFailure = error as Error; }
         }
 
         const defaultSummary = timedOut
@@ -628,9 +644,9 @@ export class CliAgentAdapter implements AgentAdapter {
             : `CLI adapter "${this.name}" exited with code=${exitCode}${signal ? ` signal=${signal}` : ""}`;
 
         finish({
-          exitCode,
+          exitCode: reportFailure ? 1 : exitCode,
           ...(timedOut ? { timedOut: true } : {}),
-          summary: parsed?.summary ?? defaultSummary,
+          summary: reportFailure ? `Cannot persist CLI QA report: ${reportFailure.message}` : parsed?.summary ?? defaultSummary,
           ...(parsed?.outputCommit !== undefined
             ? { outputCommit: parsed.outputCommit }
             : {}),

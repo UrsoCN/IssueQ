@@ -8,9 +8,9 @@ IssueQ is a local-first, cross-harness, asynchronous out-of-order multi-agent ex
 
 Refer to `DESIGN.md` for the full architecture specification, `TODO.md` for current milestone progress, and `docs/面向Coding_Agent的异步乱序多Agent执行引擎.md` for the original conceptual design.
 
-## Current Status (0.4 baseline / Milestones 3–5 Complete, Unreleased)
+## Current Status (0.5 baseline / Core Review In Progress)
 
-The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order task scheduler)**, **Phase 2 (two-phase Preparation/Action & RCU Snapshot)**, opt-in automatic QA/Repair, safe local integration and immutable Artifact DAG / selective reprepare across 5 TypeScript workspace packages and 6 `SKILL.md` guides. The 0.4 release passed 35 Vitest suites / 166 tests; development passes 53 suites / 258 tests and coverage gates.
+The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order task scheduler)**, **Phase 2 (two-phase Preparation/Action & RCU Snapshot)**, opt-in automatic QA/Repair, safe local integration and immutable Artifact DAG / selective reprepare across 5 TypeScript workspace packages and 6 `SKILL.md` guides. The 0.4 release passed 35 Vitest suites / 166 tests; development passes 56 suites / 276 tests and coverage gates.
 
 - **Implemented (Milestone 0 — Tag `0.1`)**:
   - Zod protocol schemas, error/exit codes, QA report & CLI adapter config schemas (`@issueq/protocol`).
@@ -35,7 +35,8 @@ The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order 
 - **Milestone 5 complete, unreleased**: migration 015 adds immutable logical Artifact versions / heads / dependency edges and durable invalid-subgraph context. File/directory/contract hashing, per-artifact declarations, conservative contract checks and transitive external invalidation govern reuse. Partial Prep receives verified retained bytes, binds exact heads/inputs, and Action consumes validated current versions; late patches fail closed and release owner pins. See `docs/ARTIFACTS.md` and Preparation / Worker Skills. Measurements and bounded evidence-based speculative policies remain in TODO.
 - **B1 complete, unreleased**: `issueq metrics` / `workflow.metrics` reconstruct durable timing, actual delivery, reported usage/cost and operation counts without query-side writes. First valid per-Run usage survives cancellation/capture failure/replay; Worktree peaks are explicitly sampled and absent usage is unknown. See `docs/METRICS.md`; controlled Worker experiments and bounded policies remain in TODO.
 - **B2 complete, unreleased**: `benchmarks/workflow.mjs` compares four policies across chain/fanout/mixed workloads with actual subprocesses, Worktrees, verified Action bytes and final results. Three rounds / 36 workflows passed; controlled delays are not LLM benefit evidence and no usage/cost is invented. See `benchmarks/README.md`.
-- **B3 complete, unreleased**: static default and opt-in measured admission share bounded durable Prep evidence, conservative failure estimates and a hard slot cap. Migration 016 binds Preparation specifications and speculative markers; changed/unknown specs require full reprepare, obsolete workers use durable finalization and owner cleanup, and unrelated commits do not cancel RCU readers. No monetary/Token budget or universal speedup is claimed. See `docs/SPECULATION.md`. TODO now contains only optional ecosystem adapters.
+- **B3 complete, unreleased**: static default and opt-in measured admission share bounded durable Prep evidence, conservative failure estimates and a hard slot cap. Migration 016 binds Preparation specifications and speculative markers; changed/unknown specs require full reprepare, obsolete workers use durable finalization and owner cleanup, and unrelated commits do not cancel RCU readers. No monetary/Token budget or universal speedup is claimed. See `docs/SPECULATION.md`.
+- **Review H1 complete, unreleased**: 256 KiB UTF-8 stdout tails retain normal and durable crash-recovery evidence while preserving full logs; RPC disconnect / response-ID / UTF-8 / 1 MiB request limits and tracked Socket shutdown are covered. Log/report failures and secondary Server/watchdog/finalizer reporting errors are isolated. Remaining core Review checkpoints H2–H6 precede optional ecosystem adapters (see `TODO.md`).
 
 ## Common Commands
 

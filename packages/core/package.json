@@ -1,6 +1,6 @@
 {
   "name": "@issueq/core",
-  "version": "0.4.261206",
+  "version": "0.5.261206",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

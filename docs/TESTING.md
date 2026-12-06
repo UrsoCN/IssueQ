@@ -51,6 +51,10 @@ pnpm typecheck:test
 - 乱序调度和推测准备使用 `ControlledAdapter`。通过 `complete(taskId, role)` 明确决定 Worker 完成顺序，并在放行下一步前验证当前 Task、Completion Buffer 或运行状态。
 - 时间相关的纯规则使用显式时钟参数，如 `nowMs`。Socket、进程退出、SIGTERM / SIGKILL 与崩溃恢复使用真实进程和真实时间。
 
+## Review H1 输出与传输回归
+
+`stdout-tail.unit` 验证按字节裁剪和跨 chunk UTF-8；`output-capture.integration` 验证超过 256 KiB 的末行报告 / 用量及真实日志、报告 IO 故障；`transport.integration` 验证断连即失败、请求 / 响应 UTF-8、响应 ID、1 MiB 帧限额、长连接停机和二次错误隔离。`qa-crash.e2e` 在大输出后真实 SIGKILL，复核 bounded durable stdout、完整 QA 缺陷与用量恢复。
+
 ## 覆盖率与 CI
 
 ```bash
