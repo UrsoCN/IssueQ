@@ -565,10 +565,14 @@ export class SupervisorDaemon {
   }
 
   private async syncTaskCommitRef(taskId: string): Promise<void> {
+    const repo = this.service.paths.repoRoot;
+    if (!(await isGitRepo(repo))) return;
+    const ref = `refs/issueq/tasks/${taskId}`;
+    const actual = await resolveRef(repo, ref);
     const commit = this.service.getTask(taskId).headCommit;
-    if (commit && await isGitRepo(this.service.paths.repoRoot)) {
-      await anchorCommitRef(this.service.paths.repoRoot, `refs/issueq/tasks/${taskId}`, commit);
-    }
+    if (actual === commit) return;
+    if (commit) await anchorCommitRef(repo, ref, commit);
+    else if (actual) await runGit(repo, ["update-ref", "-d", ref, actual]);
   }
 
   private async replayRunFinalization(outcome: RunFinalization): Promise<void> {
@@ -617,46 +621,67 @@ export class SupervisorDaemon {
     }
     for (const outcome of this.service.listPendingRunFinalizations()) await this.replayRunFinalization(outcome);
     for (const run of this.service.listUnreconciledTerminalRuns()) {
-      this.service.stageRunFinalization({ runId: run.id, status: run.status as RunFinalization["status"],
+      const outcome = this.service.stageRunFinalization({ runId: run.id, status: run.status as RunFinalization["status"],
         summary: run.summary ?? "Legacy terminal Run reconciliation", exitCode: run.exitCode,
         outputCommit: run.outputCommit, capturePending: run.status === "COMPLETED", reason: "legacy_terminal_recovery" });
-      const outcome = this.service.listPendingRunFinalizations().find((item) => item.runId === run.id)!;
       await this.replayRunFinalization(outcome);
     }
     for (const run of this.service.listActiveRuns()) {
       await this.interruptRun(run.id, "FAILED", "Supervisor startup recovery (supervisor_crash_recovery)", "supervisor_crash_recovery");
     }
-    // Terminal pins / temporary worktrees can be left behind by pre-R6 versions or cleanup crashes.
-    for (const run of this.service.listTerminalRuns()) {
-      this.service.releaseRunSnapshot(run.id);
-      if ((run.role === "qa" || run.role === "prep" || run.role === "integrator" || run.status !== "COMPLETED") && run.worktreePath && run.worktreePath !== this.service.paths.repoRoot) {
-        await this.cleanupWorktreeBestEffort(run.worktreePath);
+    // Observe disk/Git once, then fetch only associated owners (not all terminal history).
+    for (const runId of this.service.listTerminalSnapshotPinRuns()) this.service.releaseRunSnapshot(runId);
+    const root = path.resolve(this.service.paths.worktreesDir);
+    const git = await isGitRepo(this.service.paths.repoRoot);
+    const manager = new WorktreeManager(this.service.paths.repoRoot, root);
+    const registered = new Set(git ? (await manager.list()).map(item => path.resolve(item.path)) : []);
+    const observed = new Set([...registered].filter(target => target.startsWith(root + path.sep)));
+    if (fs.existsSync(root) && !fs.lstatSync(root).isSymbolicLink()) {
+      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        if (entry.isDirectory() || entry.isSymbolicLink()) observed.add(path.join(root, entry.name));
       }
     }
-    for (const taskId of new Set(this.service.listTerminalRuns().filter((run) => run.role === "coding" || run.role === "repair").map((run) => run.taskId))) {
-      await this.syncTaskCommitRef(taskId);
+    for (const candidate of this.service.listTerminalWorktreeCleanupCandidates([...observed])) {
+      await this.cleanupWorktreeBestEffort(candidate.worktreePath, { registered, owner: candidate });
+    }
+    if (git) {
+      const { stdout } = await runGit(this.service.paths.repoRoot, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/issueq/tasks/"]);
+      const refs = new Map<string, string>();
+      for (const line of stdout.split("\n").filter(Boolean)) {
+        const [ref, commit] = line.split(" "); if (ref && commit) refs.set(ref.slice("refs/issueq/tasks/".length), commit);
+      }
+      for (const task of this.service.listTaskRefRecoveryHeads([...refs.keys()])) {
+        if ((refs.get(task.taskId) ?? null) !== task.headCommit) await this.syncTaskCommitRef(task.taskId);
+      }
     }
     for (const qa of this.service.listActiveQARuns()) {
       this.service.completeQARun(qa.id, { verdict: "INCONCLUSIVE", summary: "Supervisor startup recovery (supervisor_crash_recovery)" });
     }
   }
 
-  private async cleanupWorktreeBestEffort(worktreePath: string): Promise<void> {
+  private async cleanupWorktreeBestEffort(worktreePath: string, hints: { registered?: ReadonlySet<string>; owner?: { runId: string; taskId: string } } = {}): Promise<void> {
     // Only daemon-owned temporary workspaces are eligible for compensation.
     const target = path.resolve(worktreePath);
-    if (!target.startsWith(path.resolve(this.service.paths.worktreesDir) + path.sep)) return;
+    const root = path.resolve(this.service.paths.worktreesDir);
+    if (!target.startsWith(root + path.sep) || (fs.existsSync(root) && fs.lstatSync(root).isSymbolicLink())) return;
     const manager = new WorktreeManager(this.service.paths.repoRoot, this.service.paths.worktreesDir);
     try {
-      await manager.remove(target, { force: true });
+      const registered = hints.registered ?? new Set((await manager.list()).map(wt => path.resolve(wt.path)));
+      if (!registered.has(target)) {
+        if (!fs.existsSync(target) || fs.lstatSync(target).isSymbolicLink()) return;
+        fs.rmSync(target, { force: true, recursive: true }); // Known partial checkout, no Git metadata to remove.
+      } else await manager.remove(target, { force: true });
     } catch (error) {
-      const owner = this.service.getMaintenanceInventory().runs.find(run => run.worktreePath === target);
-      this.service.recordDiagnostic({ stage: "cleanup", taskId: owner?.taskId, runId: owner?.id }, error);
+      let owner = hints.owner;
+      try { owner ??= this.service.findWorktreeOwner(target); } catch { /* Error reporting remains best effort. */ }
       // Only compensate an unregistered partial checkout. A failed Git removal may mean a locked worktree.
       try {
-        if (!(await manager.list()).some(wt => path.resolve(wt.path) === target) && (!fs.existsSync(target) || !fs.lstatSync(target).isSymbolicLink())) {
-          fs.rmSync(target, { force: true, recursive: true }); await manager.prune();
+        if (!(await manager.list()).some(wt => path.resolve(wt.path) === target)) {
+          if (!fs.existsSync(target)) return; // A concurrent removal is not a cleanup failure.
+          if (!fs.lstatSync(target).isSymbolicLink()) fs.rmSync(target, { force: true, recursive: true });
         }
-      } catch (cleanupError) { this.service.recordDiagnostic({ stage: "cleanup", taskId: owner?.taskId, runId: owner?.id }, cleanupError); }
+      } catch (cleanupError) { this.recordRuntimeError("cleanup", cleanupError, owner?.runId, owner?.taskId); }
+      this.recordRuntimeError("cleanup", error, owner?.runId, owner?.taskId);
     }
   }
 

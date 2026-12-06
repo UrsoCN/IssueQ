@@ -13,13 +13,12 @@
 
 新 Review 的方向与当前仓库相符，按以下依赖顺序推进；外围生态任务仍按需启动，不自动纳入本轮。
 
-1. **H2 恢复与数据库底座**：残留资源定向恢复、并发迁移复查、追加 migration 017 索引；验证反复重启不产生重复清理或虚假诊断。
-2. **H3 写屏障与边界正确性**：覆盖 Integration build / Scheduler tick，统一只读分类；Prep 真实路径 containment（含 symlink）、根目录契约检查、失败集成耗时与损坏 Worktree GC。
-3. **H4 热路径与启动竞态**：Snapshot / Git 去重、批量有效性检查、缓存与轮询、claim 后状态重验、Prep 提示与单例退避。缓存须验证同进程及其他 SQLite 连接写入后的失效，不以缓存牺牲新鲜性。
-4. **H5 共用 RPC 与发现接口**：schema-first 强类型 Catalog、只读查询补全和 runtime daemon discovery；启动入口可由调用者提供，runtime 不依赖 CLI 包。
-5. **H6 事件等待与客户端接入**：有界长轮询、游标 / 过滤 / 超时 / 断连取消与无丢失唤醒，接入 CLI `run wait`；查询不隐式推进持久化游标。
+1. **H3 写屏障与边界正确性**：覆盖 Integration build / Scheduler tick，统一只读分类；Prep 真实路径 containment（含 symlink）、根目录契约检查、失败集成耗时与损坏 Worktree GC。
+2. **H4 热路径与启动竞态**：Snapshot / Git 去重、批量有效性检查、缓存与轮询、claim 后状态重验、Prep 提示与单例退避。缓存须验证同进程及其他 SQLite 连接写入后的失效，不以缓存牺牲新鲜性。
+3. **H5 共用 RPC 与发现接口**：schema-first 强类型 Catalog、只读查询补全和 runtime daemon discovery；启动入口可由调用者提供，runtime 不依赖 CLI 包。
+4. **H6 事件等待与客户端接入**：有界长轮询、游标 / 过滤 / 超时 / 断连取消与无丢失唤醒，接入 CLI `run wait`；查询不隐式推进持久化游标。
 
-每组先运行可复现目标问题的失败回归，再验证修复、全量覆盖率与 release 门禁并提交。`net.Server` 不使用 HTTP Server 专属的 `closeAllConnections()`：显式跟踪 Socket 并在停机时关闭。写屏障等待必须避免把发起屏障的操作自身纳入等待而形成死锁；长轮询也不占用写屏障。
+每组先运行可复现目标问题的失败回归，再验证修复、全量覆盖率与 release 门禁并提交。写屏障等待必须避免把发起屏障的操作自身纳入等待而形成死锁；长轮询也不占用写屏障。
 
 ---
 
@@ -27,8 +26,6 @@
 
 ### P0：稳定性与正确性
 
-- [ ] **Daemon 启动恢复清理去雪崩**：优化 `SupervisorDaemon.recoverOrphanRuns()`（`packages/runtime/src/supervisor.ts`），仅对实际残留的未释放 `snapshot_pins`、磁盘/Git 实际存在的临时 worktree 以及不一致的 task ref 执行清理与同步，避免每次重启对全部历史 terminal run 触发无效 `git worktree remove`、全库扫描与虚假 `RUNTIME_DIAGNOSTIC` 刷屏
-- [ ] **SQLite 迁移并发安全**：在 `runMigrations()`（`packages/core/src/db.ts`）的 `IMMEDIATE` 事务内二次检查 `schema_migrations`，防止并发 `openDatabase()` 重复执行非幂等 `ALTER TABLE`
 - [ ] **写屏障全覆盖与只读白名单收敛**：让 `exclusiveMutation()`（`packages/runtime/src/supervisor.ts`）同时等待进行中的 `IntegrationCoordinator.build()` 与 `SchedulerLoop.tick()`；消除重复的只读 RPC 白名单并补齐 `task.dep.list` / `task.dep.check` / `completion.list`
 - [ ] **边界正确性与安全收口**：
   - `readStructuredPrepManifest()` 校验证实归档源路径位于 `entry.workspace` 或 `artifactsDir` 内，防止 Prep 清单路径穿越读取宿主机任意文件
@@ -38,7 +35,6 @@
 
 ### P1：热路径效率与扩展性
 
-- [ ] **SQLite 关键索引补齐（Migration 017）**：补充 `run_finalizations(created_at, run_id) WHERE applied_at IS NULL`、`snapshot_pins(snapshot_id) WHERE released_at IS NULL`、`qa_runs(agent_run_id)`、`qa_runs(status)`，并优化 `snapshots` / `integrations` 上热路径 `json_extract` 扫描
 - [ ] **Snapshot 零冗余解析与重复 Git 扫描消除**：`acquireSnapshot` / `releaseSnapshot` 改查标量列避免每次读取反序列化与全量 Zod 校验仓库文件表；消除 `createSnapshot` 三重 parse 与 `startPreparationRun` 重复 `captureGitFileHashes`
 - [ ] **调度 Tick 热路径优化**：
   - `reconcileResultValidity()`（`packages/core/src/service.ts`）单次遍历共享预加载的 `tasks` / `edges` / `artifact_heads`（或按变更修订号跳过），消除每 500ms tick 的 `O(T² + T·E + T·A)` 全表扫描

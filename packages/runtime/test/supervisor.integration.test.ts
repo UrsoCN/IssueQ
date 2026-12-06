@@ -128,9 +128,9 @@ describe("@issueq/runtime", () => {
       expect(await resolveRef(repo, `refs/issueq/runs/${codingRun.id}`)).toBe(
         completedRun.outputCommit,
       );
-      expect(await resolveRef(repo, `refs/issueq/tasks/${task.id}`)).toBe(
-        completedRun.outputCommit,
-      );
+      // The durable Run projection is visible before asynchronous Task-ref repair.
+      await waitFor(() => resolveRef(repo, `refs/issueq/tasks/${task.id}`),
+        (commit) => commit === completedRun.outputCommit);
 
       // Verify Task transitioned READY -> ACTION_READY -> EXECUTING -> QA_PENDING
       const afterCoding = await client.call<TaskRecord>("task.get", {

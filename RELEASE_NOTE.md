@@ -2,6 +2,14 @@
 
 本文档归档已完成的里程碑；未完成工作仅保留在 `TODO.md`。版本与 Tag 规则见 `README.md` 与 `AGENTS.md`。
 
+## 未发布 — Review H2 定向恢复与数据库底座（2026-12-06）
+
+- **定向恢复**：只释放实际终态 live pins、清理磁盘/Git 残留临时 Worktree、修复不一致的已知 Task Ref；保留成功 Coding/Repair 及未知/被占用目录，消除无效删除与虚假诊断，真实清理失败仍可见。
+- **并发与查询底座**：migration 017 补齐 finalization / pin / QA / JSON lookup / Worktree / Task-head 索引，并维护可回填、事务内派生的旧终态待恢复标记；重启不再扫描全部已处理 Run。迁移在 IMMEDIATE 锁内复查版本，失败关闭连接；旧数据与游标保留。
+- **验收**：59 个测试文件 / 286 个用例、build / typecheck / lint / 覆盖率及 release 门禁（OpenCode / DeepSeek Harness 真实 Coding → QA）通过；真实双进程新库/0.3 升级、EXPLAIN 索引命中、千级批量查询、反复恢复与 Ref 修复已验证，异步收尾测试等待实际资源 / Ref 同步。H2 项目从 TODO 移除，继续 H3–H6；不创建新 Tag 或进行远程操作。
+
+---
+
 ## 未发布 — Review H1 输出与传输可靠性（2026-12-06）
 
 - **尾部证据保留**：CLI 与 managed Worker 共用按字节限制的 UTF-8 解码尾部窗口（256 KiB），durable stdout 原子替换，转发尊重管道背压并在退出前排空，完整原始日志仍保留；真实 SIGKILL 后恢复尾部 QA 缺陷、Token 与成本。

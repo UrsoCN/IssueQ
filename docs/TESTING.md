@@ -55,6 +55,12 @@ pnpm typecheck:test
 
 `stdout-tail.unit` 验证按字节裁剪和跨 chunk UTF-8；`output-capture.integration` 验证超过 256 KiB 的末行报告 / 用量及真实日志、报告 IO 故障；`transport.integration` 验证断连即失败、请求 / 响应 UTF-8、响应 ID、1 MiB 帧限额、长连接停机和二次错误隔离。`qa-crash.e2e` 在大输出后真实 SIGKILL，复核 bounded durable stdout、完整 QA 缺陷与用量恢复。
 
+## Review H2 定向恢复与迁移回归
+
+`migration-concurrency.integration` / `migration.e2e` 验证迁移锁内复查、真实双进程新库/0.3 升级、失败连接关闭、派生旧终态恢复标记与热路径 EXPLAIN 索引命中；`recovery-cleanup.integration` 验证已清理历史不产生 Git 删除/诊断、真实目录和残留注册清理、live pin 一次释放、成功/未知/占用 Worktree 保护及已知 Task Ref 修复。千级路径与 Ref 批量查询保留 active owner 保护。
+
+调度测试分别等待持久化 Completion 与异步 finalizer 释放槽位，不以 `activeRuns` 的数据库终态代替资源清理完成。
+
 ## 覆盖率与 CI
 
 ```bash

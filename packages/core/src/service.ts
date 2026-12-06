@@ -1676,8 +1676,49 @@ export class IssueQService {
     return (this.db.prepare("SELECT * FROM agent_runs WHERE status IN ('COMPLETED', 'FAILED', 'TIMEOUT', 'CANCELLED') ORDER BY rowid").all() as AgentRunRow[]).map(rowToAgentRun);
   }
 
+  /** Recovery visits only live ownership and resources actually observed by runtime. */
+  listTerminalSnapshotPinRuns(): string[] {
+    return (this.db.prepare(`SELECT p.run_id FROM snapshot_pins p JOIN agent_runs r ON r.id = p.run_id
+      WHERE p.released_at IS NULL AND r.status IN ('COMPLETED', 'FAILED', 'TIMEOUT', 'CANCELLED')`).all() as Array<{ run_id: string }>).map(row => row.run_id);
+  }
+
+  listTerminalWorktreeCleanupCandidates(worktreePaths: readonly string[]): Array<{ worktreePath: string; runId: string; taskId: string }> {
+    const paths = [...new Set(worktreePaths)];
+    const candidates: Array<{ worktreePath: string; runId: string; taskId: string }> = [];
+    for (let offset = 0; offset < paths.length; offset += 500) {
+      const batch = paths.slice(offset, offset + 500);
+      const owners = this.db.prepare(`SELECT id, task_id AS taskId, worktree_path AS worktreePath, role, status FROM agent_runs
+        WHERE worktree_path IN (${batch.map(() => "?").join(",")}) ORDER BY rowid DESC`).all(...batch) as Array<{ id: string; taskId: string; worktreePath: string; role: AgentRole; status: AgentRunStatus }>;
+      const byPath = new Map<string, typeof owners>();
+      for (const owner of owners) {
+        const group = byPath.get(owner.worktreePath) ?? []; group.push(owner); byPath.set(owner.worktreePath, group);
+      }
+      for (const [worktreePath, group] of byPath) {
+        // A reused path remains protected if any owner is active or a successful Coding/Repair result.
+        if (group.some(owner => !isTerminalAgentRunStatus(owner.status) || (owner.status === "COMPLETED" && ["coding", "repair"].includes(owner.role)))) continue;
+        candidates.push({ worktreePath, runId: group[0]!.id, taskId: group[0]!.taskId });
+      }
+    }
+    return candidates;
+  }
+
+  findWorktreeOwner(worktreePath: string): { runId: string; taskId: string } | undefined {
+    return this.db.prepare("SELECT id AS runId, task_id AS taskId FROM agent_runs WHERE worktree_path = ? ORDER BY rowid DESC LIMIT 1").get(worktreePath) as { runId: string; taskId: string } | undefined;
+  }
+
+  listTaskRefRecoveryHeads(referencedTaskIds: readonly string[]): Array<{ taskId: string; headCommit: string | null }> {
+    const heads = this.db.prepare("SELECT id AS taskId, head_commit AS headCommit FROM tasks WHERE head_commit IS NOT NULL").all() as Array<{ taskId: string; headCommit: string | null }>;
+    const ids = [...new Set(referencedTaskIds)];
+    for (let offset = 0; offset < ids.length; offset += 500) {
+      const batch = ids.slice(offset, offset + 500);
+      heads.push(...this.db.prepare(`SELECT id AS taskId, head_commit AS headCommit FROM tasks
+        WHERE head_commit IS NULL AND id IN (${batch.map(() => "?").join(",")})`).all(...batch) as typeof heads);
+    }
+    return heads;
+  }
+
   listUnreconciledTerminalRuns(): AgentRunRecord[] {
-    return (this.db.prepare(`SELECT * FROM agent_runs WHERE status IN ('COMPLETED', 'FAILED', 'TIMEOUT', 'CANCELLED')
+    return (this.db.prepare(`SELECT * FROM agent_runs WHERE legacy_finalization_pending = 1 AND status IN ('COMPLETED', 'FAILED', 'TIMEOUT', 'CANCELLED')
       AND NOT EXISTS (SELECT 1 FROM run_finalizations WHERE run_id = agent_runs.id) ORDER BY rowid`).all() as AgentRunRow[]).map(rowToAgentRun);
   }
 

@@ -270,7 +270,8 @@ describe("Milestone 1 Out-of-Order Scheduler Integration", () => {
 
       const finalStatus = await waitFor(
         () => client.call<WorkflowStatusOutput>("workflow.status"),
-        (s) => s.completionBuffer.length === 7 && s.activeRuns.length === 0,
+        // Durable completion precedes asynchronous finalizer / resource release.
+        (s) => s.completionBuffer.length === 7 && s.activeRuns.length === 0 && s.scoreboard.totalActiveRuns === 0,
         15_000,
       );
 

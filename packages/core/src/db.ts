@@ -358,6 +358,43 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX speculative_observations ON agent_runs(speculative, status, updated_at);
     `,
   },
+  {
+    version: 17,
+    name: "017_recovery_and_lookup_indexes",
+    sql: `
+      ALTER TABLE agent_runs ADD COLUMN legacy_finalization_pending INTEGER NOT NULL DEFAULT 0;
+      UPDATE agent_runs SET legacy_finalization_pending = 1
+        WHERE status IN ('COMPLETED', 'FAILED', 'TIMEOUT', 'CANCELLED')
+          AND NOT EXISTS (SELECT 1 FROM run_finalizations WHERE run_id = agent_runs.id);
+      CREATE INDEX idx_legacy_terminal_runs ON agent_runs(legacy_finalization_pending) WHERE legacy_finalization_pending = 1;
+      CREATE TRIGGER legacy_terminal_run_insert AFTER INSERT ON agent_runs
+        WHEN NEW.status IN ('COMPLETED', 'FAILED', 'TIMEOUT', 'CANCELLED')
+          AND NOT EXISTS (SELECT 1 FROM run_finalizations WHERE run_id = NEW.id)
+        BEGIN UPDATE agent_runs SET legacy_finalization_pending = 1 WHERE id = NEW.id; END;
+      CREATE TRIGGER legacy_terminal_run_update AFTER UPDATE OF status ON agent_runs
+        BEGIN UPDATE agent_runs SET legacy_finalization_pending = CASE
+          WHEN NEW.status IN ('COMPLETED', 'FAILED', 'TIMEOUT', 'CANCELLED')
+            AND NOT EXISTS (SELECT 1 FROM run_finalizations WHERE run_id = NEW.id) THEN 1 ELSE 0 END
+          WHERE id = NEW.id; END;
+      CREATE TRIGGER legacy_finalization_insert AFTER INSERT ON run_finalizations
+        BEGIN UPDATE agent_runs SET legacy_finalization_pending = 0 WHERE id = NEW.run_id; END;
+      CREATE TRIGGER legacy_finalization_delete AFTER DELETE ON run_finalizations
+        BEGIN UPDATE agent_runs SET legacy_finalization_pending = CASE
+          WHEN status IN ('COMPLETED', 'FAILED', 'TIMEOUT', 'CANCELLED') THEN 1 ELSE 0 END
+          WHERE id = OLD.run_id; END;
+      CREATE INDEX idx_pending_run_finalizations ON run_finalizations(created_at, run_id) WHERE applied_at IS NULL;
+      CREATE INDEX idx_live_snapshot_pins ON snapshot_pins(snapshot_id) WHERE released_at IS NULL;
+      CREATE INDEX idx_qa_agent_run ON qa_runs(agent_run_id);
+      CREATE INDEX idx_qa_status ON qa_runs(status);
+      CREATE INDEX idx_snapshot_input_key ON snapshots(
+        json_extract(manifest_json, '$.metadata.taskId'), json_extract(manifest_json, '$.metadata.inputKey')
+      ) WHERE kind = 'dependency_input';
+      CREATE INDEX idx_snapshot_result_run ON snapshots(json_extract(manifest_json, '$.metadata.runId')) WHERE kind = 'task_result';
+      CREATE INDEX idx_integration_build_run ON integrations(json_extract(record_json, '$.build.runId'));
+      CREATE INDEX idx_run_worktree_path ON agent_runs(worktree_path);
+      CREATE INDEX idx_task_head_present ON tasks(head_commit, id) WHERE head_commit IS NOT NULL;
+    `,
+  },
 ];
 
 export type IssueQDatabase = Database.Database;
@@ -373,13 +410,15 @@ export function openDatabase(
     readonly: options.readonly ?? false,
     fileMustExist: options.readonly ?? false,
   });
-  db.pragma("foreign_keys = ON");
-  db.pragma("busy_timeout = 5000");
-  if (!options.readonly) {
-    db.pragma("journal_mode = WAL");
-    runMigrations(db);
-  }
-  return db;
+  try {
+    db.pragma("foreign_keys = ON");
+    db.pragma("busy_timeout = 5000");
+    if (!options.readonly) {
+      db.pragma("journal_mode = WAL");
+      runMigrations(db);
+    }
+    return db;
+  } catch (error) { db.close(); throw error; }
 }
 
 export function runMigrations(db: IssueQDatabase): void {
@@ -397,6 +436,9 @@ export function runMigrations(db: IssueQDatabase): void {
   const applied = new Set(appliedRows.map((r) => r.version));
 
   const applyOne = db.transaction((migration: Migration) => {
+    // The observed set is only a fast path. Another opener may have migrated while
+    // this connection waited for the IMMEDIATE write lock; never repeat ALTER TABLE.
+    if (db.prepare("SELECT 1 FROM schema_migrations WHERE version = ?").get(migration.version)) return;
     db.exec(migration.sql);
     db.prepare(
       "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
@@ -405,7 +447,7 @@ export function runMigrations(db: IssueQDatabase): void {
 
   for (const migration of MIGRATIONS) {
     if (!applied.has(migration.version)) {
-      applyOne(migration);
+      applyOne.immediate(migration);
     }
   }
 }

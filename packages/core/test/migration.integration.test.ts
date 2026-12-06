@@ -19,6 +19,7 @@ describe("released state upgrade", () => {
           VALUES ('RS','A','ART','S','./src/a.ts','MISSING','critical','eager','old');
         INSERT INTO task_preparations(task_id,base_snapshot_id,manifest_json,watched_boundaries_json,deferred_resources_json,assumptions_json,updated_at)
           VALUES ('A','S','{"artifacts":[],"read_set":[]}','[]','[]','[]','old');
+        INSERT INTO agent_runs(id,task_id,role,adapter,status,created_at,updated_at) VALUES ('old-run','A','qa','mock','FAILED','old','old');
         INSERT INTO events(type,entity_type,entity_id,payload_json,idempotency_key,created_at) VALUES ('TASK_CREATED','task','A','{}','original','old');
         INSERT INTO event_cursors(cursor_name,last_seq,updated_at) VALUES ('consumer',1,'old');`);
     } finally { db.close(); }
@@ -30,9 +31,10 @@ describe("released state upgrade", () => {
         expect(service.listArtifacts({ taskId: "A" })[0]).toMatchObject({ id: "ART", contentHash: null });
         expect(service.listReadSets("A")[0]).toMatchObject({ resourceUri: "src/a.ts", resourceHash: "hash" });
         expect(service.getTaskPreparation("A")?.validatedSnapshotId).toBeNull();
-        expect(service.db.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get()).toEqual({ count: 16 });
+        expect(service.db.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get()).toEqual({ count: 17 });
         expect(service.getTaskPreparation("A")?.specificationKey).toBeNull();
         expect(service.integrations.list()).toEqual([]);
+        expect(service.listUnreconciledTerminalRuns().map(run => run.id)).toEqual(["old-run"]);
         expect(service.readEvents({ cursor: "consumer", advanceCursor: false, limit: 20 }).events).toHaveLength(0);
         expect(service.db.pragma("foreign_key_check")).toEqual([]);
       } finally { service.close(); }

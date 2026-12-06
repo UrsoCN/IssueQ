@@ -13,6 +13,8 @@ pnpm issueq gc --apply --json  # 按当前状态重新生成计划并清理
 
 GC 由持有单例锁的 daemon 执行。CLI 必要时启动 daemon，因此即使 dry-run 也可能触发常规启动恢复；GC 自身只在 `--apply` 时删除资源。应用期间暂停新的准入和 RPC 写入，等待已开始的启动 / 终结流程完成。
 
+启动恢复不等同于 GC：它只补完未应用的结果、释放实际终态 live pins，并按磁盘目录 / Git 注册定向清理已知临时 Worktree；不重复遍历已处理的历史 Run。成功 Coding / Repair、未知目录与仍有活跃 owner 的复用目录保留。已知 Task Ref 与当前 head 不符时修复，已知空 head 的旧 Ref 用旧值比较删除，未知 Task Ref 不动。
+
 配置 `retention.worktreeMs`（默认 24 小时）、`retention.refMs`（默认 7 天）分别指定终态工作区和内部 Ref 的最低保留期；0 表示立即符合年龄条件。配置重启后生效，GC 需显式调用。
 
 工作区完成后新增的未捕获提交也会阻止回收（`unrecorded_commit`）。Artifact 引用为符号链接时，同时保护链接本身和实际目标的路径。
