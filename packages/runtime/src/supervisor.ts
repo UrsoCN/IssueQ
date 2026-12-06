@@ -85,6 +85,7 @@ import {
   ShellAdapter,
   CiAdapter,
   parseStructuredCliOutput,
+  withPreparationGuidance,
   type AgentRunHandle,
   type AgentRunResult,
 } from "./adapter.js";
@@ -462,6 +463,8 @@ export class SupervisorDaemon {
     return this.service.getExecutionInput(taskId, rootCommit);
   }
 
+  private readonly capturedSnapshots = new WeakSet<SnapshotRecord>();
+
   private async resolveTaskInputSnapshot(taskId: string): Promise<SnapshotRecord | null> {
     const repoRoot = this.service.paths.repoRoot;
     if (!(await isGitRepo(repoRoot))) return this.service.getLatestSnapshot();
@@ -484,6 +487,8 @@ export class SupervisorDaemon {
       metadata: { ...input },
     });
     await anchorCommitRef(repoRoot, `refs/issueq/inputs/${snapshot.id}`, commit);
+    if (Object.keys(files).length === Object.keys(snapshot.manifest.files).length &&
+      Object.entries(files).every(([name, hash]) => snapshot.manifest.files[name] === hash)) this.capturedSnapshots.add(snapshot);
     return snapshot;
   }
 
@@ -1145,7 +1150,9 @@ export class SupervisorDaemon {
   private assertStartupState(runId: string, allowedStatuses?: readonly TaskStatus[]): void {
     const run = this.service.getRun(runId);
     const task = this.service.getTask(run.taskId);
+    allowedStatuses ??= run.status === "RUNNING" ? run.role === "coding" ? ["EXECUTING"] : run.role === "repair" ? ["REPAIRING"] : run.role === "prep" ? ["PREPARING", "REPREPARING"] : undefined : undefined;
     if (run.role === "prep" && run.preparationSpecificationKey !== this.service.getTaskSpecificationKey(task.id)) throw new IssueQError("DEPENDENCY_UNSATISFIED", "Preparation task specification changed before activation");
+    if ((run.role === "coding" || run.role === "repair") && run.inputValid === false) throw new IssueQError("DEPENDENCY_UNSATISFIED", "Run input was superseded before activation", { runId });
     if (this.stopping || isTerminalAgentRunStatus(run.status) || (allowedStatuses && !allowedStatuses.includes(task.status))) {
       throw new IssueQError("INVALID_STATE_TRANSITION", "Worker claim was cancelled or task changed before startup", { runId, taskId: task.id, status: task.status });
     }
@@ -1217,8 +1224,8 @@ export class SupervisorDaemon {
     }
     const baseSnapshot = input.snapshotId ? this.service.getSnapshot(input.snapshotId) : await this.resolveTaskInputSnapshot(task.id);
     if (!baseSnapshot) throw new IssueQError("INVALID_INPUT", "Preparation requires a valid Git Snapshot");
-    const actualFiles = await captureGitFileHashes(repoRoot, baseSnapshot.gitCommit);
     const expectedFiles = baseSnapshot.manifest.files;
+    const actualFiles = this.capturedSnapshots.has(baseSnapshot) ? expectedFiles : await captureGitFileHashes(repoRoot, baseSnapshot.gitCommit);
     if (Object.keys(actualFiles).length !== Object.keys(expectedFiles).length ||
         Object.entries(actualFiles).some(([name, hash]) => expectedFiles[name] !== hash)) {
       throw new IssueQError("INVALID_INPUT", "Snapshot file hashes do not match its Git commit", { stage: "preparation_input", snapshotId: baseSnapshot.id });
@@ -1238,7 +1245,7 @@ export class SupervisorDaemon {
     let handle: AgentRunHandle | undefined;
 
     try {
-      this.service.pinSnapshot(baseSnapshot.id, run.id);
+      this.service.pinSnapshotReference(baseSnapshot.id, run.id);
       snapshotPinned = true;
       const wtManager = new WorktreeManager(repoRoot, this.service.paths.worktreesDir);
       workspace = wtManager.pathFor(`prep-${input.taskId}-${run.id}`);
@@ -1249,7 +1256,8 @@ export class SupervisorDaemon {
       createdWorktree = true;
       const rootCommit = await getHeadCommit(repoRoot);
       if (!rootCommit) throw new IssueQError("GIT_ERROR", "Reprepare requires committed HEAD");
-      const partial = task.status === "REPREPARING" ? prepareReprepareInput(this.service, task.id, run.id, baseSnapshot, rootCommit) : null;
+      const preparationStatus = this.service.getTask(task.id).status;
+      const partial = preparationStatus === "REPREPARING" ? prepareReprepareInput(this.service, task.id, run.id, baseSnapshot, rootCommit) : null;
       const assertInputs = () => { this.assertStartupState(run.id); if (partial) assertReprepareInputCurrent(this.service, partial.manifest); };
 
       this.service.transitionRun(run.id, "STARTING", {
@@ -1271,10 +1279,10 @@ export class SupervisorDaemon {
       });
 
       this.assertStartupState(run.id, ["BACKLOG", "READY", "REPREPARING"]);
-      handle = await adapter.start({
+      const request = {
         runId: run.id,
         taskId: input.taskId,
-        role: "prep",
+        role: "prep" as const,
         workspace,
         baseCommit: baseSnapshot.gitCommit,
         snapshotId: baseSnapshot.id,
@@ -1282,7 +1290,8 @@ export class SupervisorDaemon {
         timeoutMs: input.timeoutMs,
         logPath,
         env,
-      });
+      };
+      handle = await adapter.start(adapter.instructionsFormat === "command" ? request : withPreparationGuidance(request));
 
       const leaseExpiresAt = new Date(Date.now() + this.leaseMs).toISOString();
       const runningRecord = this.service.transitionRun(run.id, "RUNNING", {
@@ -1290,7 +1299,10 @@ export class SupervisorDaemon {
         leaseExpiresAt,
       });
 
-      if (task.status === "BACKLOG" || task.status === "READY") {
+      this.assertStartupState(run.id, ["BACKLOG", "READY", "REPREPARING"]);
+      const currentStatus = this.service.getTask(task.id).status;
+      if ((preparationStatus === "REPREPARING") !== (currentStatus === "REPREPARING")) throw new IssueQError("DEPENDENCY_UNSATISFIED", "Preparation mode changed before activation");
+      if (currentStatus === "BACKLOG" || currentStatus === "READY") {
         this.service.transitionTask(task.id, "PREPARING", {
           reason: options.speculative
             ? "speculative_prep_scheduled"
@@ -1346,7 +1358,7 @@ export class SupervisorDaemon {
     options: { runId: string; reservationToken?: string },
   ): Promise<AgentRunRecord> {
     const adapter = this.adapters.get(input.adapter);
-    const task = this.service.getTask(input.taskId);
+    let task = this.service.getTask(input.taskId);
 
     if (
       input.role === "coding" &&
@@ -1391,6 +1403,7 @@ export class SupervisorDaemon {
       const decision = await this.validateTaskInput(task.id, inputSnapshot?.id);
       if (!decision.valid) throw new IssueQError("INVALID_STATE_TRANSITION", "Preparation became stale; reprepare before Action", { taskId: task.id });
     }
+    task = this.service.getTask(input.taskId);
     const baseCommit =
       input.role === "repair" && task.headCommit
         ? task.headCommit
@@ -1413,7 +1426,7 @@ export class SupervisorDaemon {
     let handle: AgentRunHandle | undefined;
 
     try {
-      if (inputSnapshot) this.service.pinSnapshot(inputSnapshot.id, run.id);
+      if (inputSnapshot) this.service.pinSnapshotReference(inputSnapshot.id, run.id);
       if (input.createWorktree && gitRepo && baseCommit) {
         const wtManager = new WorktreeManager(
           repoRoot,
@@ -1444,6 +1457,8 @@ export class SupervisorDaemon {
       });
       const actionInput = inputSnapshot ? prepareActionInput(this.service, run.id, inputSnapshot, workspace) : null;
       if (actionInput) env["ISSUEQ_ACTION_INPUT_PATH"] = actionInput.manifestPath;
+      task = this.service.getTask(input.taskId);
+      if (input.role === "repair" && task.headCommit !== baseCommit) throw new IssueQError("DEPENDENCY_UNSATISFIED", "Repair target changed before startup");
       const qa = input.role === "repair" && task.currentQaRunId ? this.service.getQARun(task.currentQaRunId) : null;
       if (input.role === "repair" && run.automatic && (!qa || qa.targetCommit !== task.headCommit || qa.reportedVerdict !== "FAILED")) {
         throw new IssueQError("INVALID_STATE_TRANSITION", "Automatic Repair requires authoritative failed QA for this commit", { taskId: task.id });
@@ -1453,6 +1468,14 @@ export class SupervisorDaemon {
         qaReport: qa?.report ?? { verdict: "FAILED", summary: qa?.summary ?? "Manual repair requested" },
         acceptanceCriteria: task.acceptanceCriteria,
       }) : undefined;
+      const repairSpecification = input.role === "repair" ? this.service.getTaskSpecificationKey(task.id) : null;
+      const assertRepairInput = () => {
+        if (input.role !== "repair") return;
+        const latest = this.service.getTask(input.taskId);
+        if (latest.headCommit !== baseCommit || latest.currentQaRunId !== (qa?.id ?? null) || this.service.getTaskSpecificationKey(latest.id) !== repairSpecification) {
+          throw new IssueQError("DEPENDENCY_UNSATISFIED", "Repair input changed before activation");
+        }
+      };
       if (repairInput) {
         const repairPath = path.join(this.service.paths.artifactsDir, `${run.id}.repair-input.json`);
         fs.writeFileSync(repairPath, JSON.stringify(repairInput));
@@ -1489,6 +1512,9 @@ export class SupervisorDaemon {
       });
 
       // Drive Task state on successful worker startup
+      this.assertStartupState(run.id, input.role === "coding" ? ["READY", "ACTION_READY"] : input.role === "repair" ? ["QA_FAILED"] : undefined);
+      task = this.service.getTask(input.taskId);
+      assertRepairInput();
       if (input.role === "coding") {
         if (task.status === "READY") {
           this.service.transitionTask(task.id, "ACTION_READY", {
@@ -1511,11 +1537,14 @@ export class SupervisorDaemon {
 
       // Adapters may wait for bootstrap readiness. Check at the execution barrier too.
       await this.assertActionInput(run.id, inputSnapshot);
+      assertRepairInput();
       await handle.activate?.(async () => {
         await this.assertActionInput(run.id, inputSnapshot);
+        assertRepairInput();
         if (actionInput) verifyActionArtifacts(actionInput.manifest);
       });
       this.assertStartupState(run.id);
+      assertRepairInput();
       const entry: ActiveRunEntry = {
         runId: run.id,
         taskId: input.taskId,

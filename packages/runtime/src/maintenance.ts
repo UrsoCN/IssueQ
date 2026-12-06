@@ -32,10 +32,24 @@ async function diskBytes(root: string): Promise<number> {
   return bytes;
 }
 
+const storageScans = new WeakMap<IssueQService, { expiresAt: number; promise: Promise<{ worktreeBytes: number; artifactBytes: number }> }>();
+const STORAGE_BYTES_TTL_MS = 1000;
+
 export async function getStorageStatus(service: IssueQService): Promise<StorageStatus> {
   const paths = worktreePaths(service);
   const activePaths = new Set(service.listActiveRuns().map(run => run.worktreePath));
-  const [worktreeBytes, artifactBytes] = await Promise.all([diskBytes(service.paths.worktreesDir), diskBytes(service.paths.artifactsDir)]);
+  let scan = storageScans.get(service);
+  if (!scan || Date.now() >= scan.expiresAt) {
+    const promise = Promise.all([diskBytes(service.paths.worktreesDir), diskBytes(service.paths.artifactsDir)])
+      .then(([worktreeBytes, artifactBytes]) => ({ worktreeBytes, artifactBytes }));
+    scan = { expiresAt: Number.POSITIVE_INFINITY, promise }; // Share even a slow scan until it settles.
+    const current = scan;
+    storageScans.set(service, scan);
+    void promise.then(() => { current.expiresAt = Date.now() + STORAGE_BYTES_TTL_MS; }, () => {
+      if (storageScans.get(service) === current) storageScans.delete(service);
+    });
+  }
+  const { worktreeBytes, artifactBytes } = await scan.promise;
   return { actualWorktrees: paths.length, retainedWorktrees: paths.filter(target => !activePaths.has(target)).length, worktreeBytes, artifactBytes };
 }
 
@@ -119,6 +133,7 @@ export async function collectGarbage(service: IssueQService, apply = false): Pro
     }
   }
   if (!apply) return result;
+  storageScans.delete(service); // Applied maintenance must not leave byte totals cached.
   const manager = new WorktreeManager(service.paths.repoRoot, root);
   const registered = new Set(git ? (await manager.list()).map(item => path.resolve(item.path)) : []);
   for (const item of result.candidates) {
@@ -136,5 +151,6 @@ export async function collectGarbage(service: IssueQService, apply = false): Pro
       catch { /* Continue remaining candidates even if diagnostic persistence fails. */ }
     }
   }
+  storageScans.delete(service);
   return result;
 }

@@ -7,31 +7,20 @@
 
 ## 实施顺序与验收
 
-以当前 Tag 0.5 为基线，核心能力（Milestone 3–5 与 B1–B3）已完成；在启动外围生态封装前，先完成核心 Review 加固（P0 稳定性/正确性 → P1 热路径效率 → P2 封装底座接口）。以下只保留未完成任务；完成后移入 `RELEASE_NOTE.md`。每项先固化行为回归，里程碑通过全量测试、覆盖率与 release 门禁后提交。
+以当前 Tag 0.5 为基线，核心能力（Milestone 3–5 与 B1–B3）及 Review H1–H4 加固已完成；在启动外围生态封装前，先完成 P2 封装底座接口。以下只保留未完成任务；完成后移入 `RELEASE_NOTE.md`。每项先固化行为回归，里程碑通过全量测试、覆盖率与 release 门禁后提交。
 
 ### Review 实施分组
 
 新 Review 的方向与当前仓库相符，按以下依赖顺序推进；外围生态任务仍按需启动，不自动纳入本轮。
 
-1. **H4 热路径与启动竞态**：Snapshot / Git 去重、批量有效性检查、缓存与轮询、claim 后状态重验、Prep 提示与单例退避。缓存须验证同进程及其他 SQLite 连接写入后的失效，不以缓存牺牲新鲜性。
-2. **H5 共用 RPC 与发现接口**：schema-first 强类型 Catalog、只读查询补全和 runtime daemon discovery；启动入口可由调用者提供，runtime 不依赖 CLI 包。
-3. **H6 事件等待与客户端接入**：有界长轮询、游标 / 过滤 / 超时 / 断连取消与无丢失唤醒，接入 CLI `run wait` 并消除每轮双 RPC 连接；查询不隐式推进持久化游标。
+1. **H5 共用 RPC 与发现接口**：schema-first 强类型 Catalog、只读查询补全和 runtime daemon discovery；启动入口可由调用者提供，runtime 不依赖 CLI 包。
+2. **H6 事件等待与客户端接入**：有界长轮询、游标 / 过滤 / 超时 / 断连取消与无丢失唤醒，接入 CLI `run wait` 并消除每轮双 RPC 连接；查询不隐式推进持久化游标。
 
 每组先运行可复现目标问题的失败回归，再验证修复、全量覆盖率与 release 门禁并提交。写屏障等待必须避免把发起屏障的操作自身纳入等待而形成死锁；长轮询也不占用写屏障。
 
 ---
 
 ## 核心 Review 加固（外围封装前置）
-
-### P1：热路径效率与扩展性
-
-- [ ] **Snapshot 零冗余解析与重复 Git 扫描消除**：`acquireSnapshot` / `releaseSnapshot` 改查标量列避免每次读取反序列化与全量 Zod 校验仓库文件表；消除 `createSnapshot` 三重 parse 与 `startPreparationRun` 重复 `captureGitFileHashes`
-- [ ] **调度 Tick 热路径优化**：
-  - `reconcileResultValidity()`（`packages/core/src/service.ts`）单次遍历共享预加载的 `tasks` / `edges` / `artifact_heads`（或按变更修订号跳过），消除每 500ms tick 的 `O(T² + T·E + T·A)` 全表扫描
-  - `metrics.sampleResources()` 与 `speculation.record()` 内存缓存上次已落盘值，未变化时不再开启 `.immediate()` 写事务
-  - `loadConfig()` 按 `(mtimeMs, size)` 缓存解析结果；按 `db` 实例 `WeakMap` 缓存 `PRAGMA table_info` / `sqlite_master` 元信息探测
-  - `getStorageStatus()` 为递归目录体积统计增加短 TTL 缓存或按需选项，避免外围轮询 `workflow.status` 引发大量 `lstat` syscall
-- [ ] **运行期细节补强**：`acquireSingletonLock` 空锁重试增加短暂退避；为 `CliAgentAdapter` 与自动调度补充 `prep` / `reprepare`（`ISSUEQ_PREP_MANIFEST_PATH` / `ISSUEQ_REPREPARE_INPUT_PATH`）指令提示；`startPreparationRun` / `startActionRun` 在异步 `await` 后重读最新 `task.status`
 
 ### P2：外围封装底座准备
 

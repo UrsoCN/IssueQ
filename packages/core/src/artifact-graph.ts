@@ -5,6 +5,7 @@ import {
   type SnapshotRecord, type TaskPreparationRecord,
 } from "@issueq/protocol";
 import type { IssueQService } from "./service.js";
+import { hasDatabaseTable } from "./schema-cache.js";
 import { diffSnapshotFiles, SnapshotValidator, snapshotResourceHash, type ValidationDecision } from "./validator.js";
 
 type Declaration = { artifact: PreparedManifest["artifacts"][number]; globals: Omit<PreparedManifest, "artifacts"> };
@@ -19,7 +20,7 @@ export class ArtifactGraphStore {
   constructor(private readonly service: IssueQService) {}
 
   getHeads(taskId: string): Record<string, ArtifactRecord> {
-    if (!this.service.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'artifact_heads'").get()) return {};
+    if (!hasDatabaseTable(this.service.db, "artifact_heads")) return {};
     const rows = this.service.db.prepare("SELECT artifact_id FROM artifact_heads WHERE task_id = ? ORDER BY logical_key").all(taskId) as Array<{ artifact_id: string }>;
     return Object.fromEntries(rows.map(row => { const artifact = this.getVersion(row.artifact_id); return [artifact.logicalKey!, artifact]; }));
   }

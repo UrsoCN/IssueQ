@@ -18,10 +18,12 @@ import {
   type ReadSetRecord,
   type SnapshotCreateInput,
   type SnapshotRecord,
+  type SnapshotReference,
   type TaskPreparationRecord,
 } from "@issueq/protocol";
 import type { IssueQDatabase } from "./db.js";
 import type { EventStore } from "./event-store.js";
+import { hasDatabaseTable } from "./schema-cache.js";
 import { snapshotResourceHash } from "./validator.js";
 
 interface SnapshotRow {
@@ -157,11 +159,11 @@ export class SnapshotManager {
     const tx = this.db.transaction(() => {
       const id = makeId("SNAP");
       const now = new Date().toISOString();
-      const manifest = SnapshotManifestSchema.parse({
+      const manifest = {
         files: input.files,
         contractHashes: input.contractHashes,
         ...(input.metadata ? { metadata: input.metadata } : {}),
-      });
+      };
 
       this.db
         .prepare(
@@ -194,7 +196,7 @@ export class SnapshotManager {
         },
       });
 
-      return this.getSnapshot(id);
+      return { id, kind: input.kind, gitCommit: input.gitCommit, manifest, refCount: 0, gcEligible: false, createdAt: now };
     });
 
     return tx();
@@ -238,65 +240,61 @@ export class SnapshotManager {
 
   acquireSnapshot(snapshotId: string): SnapshotRecord {
     const tx = this.db.transaction(() => {
-      this.getSnapshot(snapshotId);
-      this.db
-        .prepare(
-          `UPDATE snapshots
-           SET ref_count = ref_count + 1, gc_eligible = 0
-           WHERE id = ?`,
-        )
-        .run(snapshotId);
+      this.acquireReference(snapshotId);
       return this.getSnapshot(snapshotId);
     });
     return tx();
   }
 
   releaseSnapshot(snapshotId: string): SnapshotRecord {
-    const tx = this.db.transaction(() => {
-      const current = this.getSnapshot(snapshotId);
-      const livePins = (this.db.prepare("SELECT COUNT(*) AS count FROM snapshot_pins WHERE snapshot_id = ? AND released_at IS NULL").get(snapshotId) as { count: number }).count;
-      const nextRefCount = Math.max(livePins, current.refCount - 1);
-      const latest = this.getLatestSnapshot();
-      const isLatest = latest?.id === snapshotId;
-      const gcEligible = nextRefCount === 0 && !isLatest ? 1 : 0;
-
-      this.db
-        .prepare(
-          `UPDATE snapshots
-           SET ref_count = ?, gc_eligible = ?
-           WHERE id = ?`,
-        )
-        .run(nextRefCount, gcEligible, snapshotId);
-
-      this.events.append({
-        type: "SNAPSHOT_RELEASED",
-        entityType: "snapshot",
-        entityId: snapshotId,
-        payload: {
-          snapshotId,
-          refCount: nextRefCount,
-          gcEligible: gcEligible === 1,
-        },
-      });
-
+    return this.db.transaction(() => {
+      this.releaseReference(snapshotId);
       return this.getSnapshot(snapshotId);
-    });
-    return tx();
+    })();
+  }
+
+  private getReference(snapshotId: string): SnapshotReference {
+    const row = this.db.prepare("SELECT id, kind, git_commit, ref_count, gc_eligible, created_at FROM snapshots WHERE id = ?").get(snapshotId) as Omit<SnapshotRow, "manifest_json"> | undefined;
+    if (!row) throw new IssueQError("NOT_FOUND", `Snapshot not found: ${snapshotId}`, { snapshotId });
+    return { id: row.id, kind: row.kind, gitCommit: row.git_commit, refCount: row.ref_count, gcEligible: row.gc_eligible === 1, createdAt: row.created_at };
+  }
+
+  private acquireReference(snapshotId: string): void {
+    const result = this.db.prepare("UPDATE snapshots SET ref_count = ref_count + 1, gc_eligible = 0 WHERE id = ?").run(snapshotId);
+    if (!result.changes) throw new IssueQError("NOT_FOUND", `Snapshot not found: ${snapshotId}`, { snapshotId });
+  }
+
+  private releaseReference(snapshotId: string): void {
+    const current = this.getReference(snapshotId);
+    const livePins = (this.db.prepare("SELECT COUNT(*) AS count FROM snapshot_pins WHERE snapshot_id = ? AND released_at IS NULL").get(snapshotId) as { count: number }).count;
+    const nextRefCount = Math.max(livePins, current.refCount - 1);
+    const latest = this.db.prepare("SELECT id FROM snapshots WHERE kind = 'repository' ORDER BY rowid DESC LIMIT 1").get() as { id: string } | undefined;
+    const gcEligible = nextRefCount === 0 && latest?.id !== snapshotId;
+    this.db.prepare("UPDATE snapshots SET ref_count = ?, gc_eligible = ? WHERE id = ?").run(nextRefCount, gcEligible ? 1 : 0, snapshotId);
+    this.events.append({ type: "SNAPSHOT_RELEASED", entityType: "snapshot", entityId: snapshotId,
+      payload: { snapshotId, refCount: nextRefCount, gcEligible } });
   }
 
   // --- Artifacts & Read Sets ---
 
   pinSnapshot(snapshotId: string, runId: string): SnapshotRecord {
     return this.db.transaction(() => {
+      this.pinSnapshotReference(snapshotId, runId);
+      return this.getSnapshot(snapshotId);
+    })();
+  }
+
+  pinSnapshotReference(snapshotId: string, runId: string): SnapshotReference {
+    return this.db.transaction(() => {
       const pin = this.db.prepare("SELECT snapshot_id, released_at FROM snapshot_pins WHERE run_id = ?").get(runId) as { snapshot_id: string; released_at: string | null } | undefined;
       if (pin) {
         if (pin.snapshot_id !== snapshotId || pin.released_at) throw new IssueQError("INVALID_STATE_TRANSITION", "Run cannot change or reacquire its Snapshot pin", { runId, snapshotId });
-        return this.getSnapshot(snapshotId);
+        return this.getReference(snapshotId);
       }
       this.db.prepare("INSERT INTO snapshot_pins(run_id, snapshot_id, acquired_at) VALUES (?, ?, ?)").run(runId, snapshotId, new Date().toISOString());
-      this.acquireSnapshot(snapshotId);
+      this.acquireReference(snapshotId);
       this.events.append({ type: "SNAPSHOT_PINNED", entityType: "agent_run", entityId: runId, payload: { runId, snapshotId } });
-      return this.getSnapshot(snapshotId);
+      return this.getReference(snapshotId);
     })();
   }
 
@@ -305,7 +303,7 @@ export class SnapshotManager {
       const pin = this.db.prepare("SELECT snapshot_id FROM snapshot_pins WHERE run_id = ? AND released_at IS NULL").get(runId) as { snapshot_id: string } | undefined;
       if (!pin) return false;
       this.db.prepare("UPDATE snapshot_pins SET released_at = ? WHERE run_id = ? AND released_at IS NULL").run(new Date().toISOString(), runId);
-      this.releaseSnapshot(pin.snapshot_id);
+      this.releaseReference(pin.snapshot_id);
       return true;
     })();
   }
@@ -411,7 +409,7 @@ export class SnapshotManager {
   }
 
   listPreparationArtifacts(taskId: string): ArtifactRecord[] {
-    const graph = this.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'artifact_heads'").get();
+    const graph = hasDatabaseTable(this.db, "artifact_heads");
     if (graph && this.db.prepare("SELECT 1 FROM artifact_heads WHERE task_id = ?").get(taskId)) {
       return (this.db.prepare(`SELECT a.* FROM artifacts a JOIN artifact_heads h ON h.artifact_id = a.id
         JOIN task_preparations p ON p.task_id = h.task_id
@@ -575,7 +573,7 @@ export class SnapshotManager {
   }
 
   listReadSets(taskId: string): ReadSetRecord[] {
-    const graph = this.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'artifact_heads'").get();
+    const graph = hasDatabaseTable(this.db, "artifact_heads");
     const currentOnly = graph && this.db.prepare("SELECT 1 FROM artifact_heads WHERE task_id = ?").get(taskId);
     const rows = this.db
       .prepare(`SELECT * FROM read_sets WHERE task_id = ? ${currentOnly ? "AND artifact_id IN (SELECT artifact_id FROM artifact_heads WHERE task_id = read_sets.task_id)" : graph ? "AND (artifact_id IS NULL OR artifact_id IN (SELECT id FROM artifacts WHERE logical_key IS NULL))" : ""} ORDER BY created_at ASC, rowid`)

@@ -53,6 +53,7 @@ import {
   type ReadSetRecord,
   type SnapshotCreateInput,
   type SnapshotRecord,
+  type SnapshotReference,
   type TaskCreateInput,
   type TaskDepAddInput,
   type TaskDepListInput,
@@ -81,11 +82,12 @@ import {
 } from "./state-machine.js";
 import { SnapshotValidator } from "./validator.js";
 import { automaticTaskEligible, automationBudgetBlocker, workflowRetryAt } from "./automation.js";
-import { captureExecutionInput } from "./execution-input.js";
+import { captureExecutionInput, loadExecutionInputIndex, type ExecutionInputIndex } from "./execution-input.js";
 import { IntegrationStore } from "./integration.js";
 import { ArtifactGraphStore } from "./artifact-graph.js";
 import { WorkflowMetrics } from "./metrics.js";
 import { SpeculationController } from "./speculation.js";
+import { hasDatabaseTable } from "./schema-cache.js";
 
 interface TaskRow {
   result_valid?: number;
@@ -268,6 +270,7 @@ export class IssueQService {
   private constructor(paths: IssueQPaths, db: IssueQDatabase) {
     this.paths = paths;
     this.db = db;
+    hasDatabaseTable(db, "tasks"); // Prime stable metadata outside any domain transaction.
     this.events = new EventStore(db);
     this.snapshots = new SnapshotManager(db, this.events);
     this.integrations = new IntegrationStore(this);
@@ -333,10 +336,19 @@ export class IssueQService {
 
   /** The daemon freezes non-quota settings at startup. Quotas reload at admission / tick. */
   private runtimeConfig: IssueQConfig | null = null;
+  private configCache?: { signature: string; config: IssueQConfig };
 
   setRuntimeConfig(config: IssueQConfig): void { this.runtimeConfig = structuredClone(config); }
 
   readConfig(): IssueQConfig {
+    let signature = "missing";
+    try {
+      const stat = fs.statSync(this.paths.configPath);
+      signature = `${stat.mtimeMs}:${stat.size}:${stat.ino}:${stat.ctimeMs}`;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new IssueQError("INVALID_INPUT", "config.json: cannot read valid JSON", { path: this.paths.configPath });
+    }
+    if (this.configCache?.signature === signature) return structuredClone(this.configCache.config);
     let raw: unknown = {};
     try { raw = JSON.parse(fs.readFileSync(this.paths.configPath, "utf8")); }
     catch (error) {
@@ -347,6 +359,7 @@ export class IssueQService {
       const issues = parsed.error.issues.map((issue) => ({ path: issue.path.join("."), message: issue.message }));
       throw new IssueQError("INVALID_INPUT", issues.map((issue) => `config.json ${issue.path}: ${issue.message}`).join("; "), { issues });
     }
+    this.configCache = { signature, config: structuredClone(parsed.data) };
     return parsed.data;
   }
 
@@ -355,11 +368,11 @@ export class IssueQService {
       scheduler: { ...this.runtimeConfig.scheduler, speculativeBudget: configured.scheduler.speculativeBudget } } : configured;
   }
 
-  loadConfig(): IssueQConfig { return this.effectiveConfig(this.readConfig()); }
+  loadConfig(): IssueQConfig { return structuredClone(this.effectiveConfig(this.readConfig())); }
 
   getConfigStatus(): ConfigStatus {
     const configured = this.readConfig();
-    const effective = this.effectiveConfig(configured);
+    const effective = structuredClone(this.effectiveConfig(configured));
     return { configured, effective, restartRequired: JSON.stringify(configured) !== JSON.stringify(effective),
       hotReloadFields: ["concurrency", "maxWorktrees", "scheduler.speculativeBudget"] };
   }
@@ -377,12 +390,27 @@ export class IssueQService {
 
   isRunInputCurrent(runId: string): boolean {
     const run = this.getRun(runId);
-    if (run.preparationSpecificationKey && run.preparationSpecificationKey !== this.getTaskSpecificationKey(run.taskId)) return false;
     if (run.inputValid === false) return false;
-    if (!run.inputVersions) return this.listTaskDependencies({ taskId: run.taskId, depStage: "action" }).length === 0;
-    const current = this.getExecutionInput(run.taskId, run.inputVersions.rootCommit);
+    if (!run.inputVersions && !run.preparationSpecificationKey) return this.listTaskDependencies({ taskId: run.taskId, depStage: "action" }).length === 0;
+    return this.isIndexedRunInputCurrent(run, loadExecutionInputIndex(this.db));
+  }
+
+  private isIndexedRunInputCurrent(run: AgentRunRecord, index: ExecutionInputIndex): boolean {
+    if (run.preparationSpecificationKey) {
+      const task = index.tasks.get(run.taskId);
+      if (!task) return false;
+      let key = index.specificationKeys.get(run.taskId);
+      if (!key) {
+        key = crypto.createHash("sha256").update(JSON.stringify({ title: task.title, description: task.description, acceptanceCriteria: JSON.parse(task.acceptance_criteria_json) })).digest("hex");
+        index.specificationKeys.set(run.taskId, key);
+      }
+      if (run.preparationSpecificationKey !== key) return false;
+    }
+    if (run.inputValid === false) return false;
+    if (!run.inputVersions) return !index.outgoing.get(run.taskId)?.length;
+    const current = captureExecutionInput(this.db, run.taskId, run.inputVersions.rootCommit, index);
     return current.inputKey === run.inputVersions.inputKey && current.dependencies.every(dep => dep.resultValid) &&
-      (current.artifactVersions ?? []).every(version => this.artifactGraph.getVersion(version.id).status === "VALID");
+      (current.artifactVersions ?? []).every(version => index.artifactStatuses.get(version.id) === "VALID");
   }
 
   assertTaskResultCurrent(taskId: string): void {
@@ -393,11 +421,11 @@ export class IssueQService {
     }
   }
 
-  private invalidateTaskResult(taskId: string, reason: string): void {
+  private invalidateTaskResult(taskId: string, reason: string): boolean {
     const task = this.getTask(taskId);
-    if (["DONE", "CANCELLED", "SPECULATIVE_DISCARDED"].includes(task.status) || task.result?.valid === false) return;
+    if (["DONE", "CANCELLED", "SPECULATIVE_DISCARDED"].includes(task.status) || task.result?.valid === false) return false;
     const active = this.db.prepare("SELECT 1 FROM agent_runs WHERE task_id = ? AND role IN ('coding', 'repair') AND status IN ('CREATED', 'STARTING', 'RUNNING') AND input_versions_json IS NOT NULL LIMIT 1").get(taskId);
-    if (!task.headCommit && !active) return;
+    if (!task.headCommit && !active) return false;
     this.db.prepare("UPDATE tasks SET result_valid = 0, result_invalid_reason = ? WHERE id = ?").run(reason, taskId);
     this.db.prepare("UPDATE agent_runs SET input_valid = 0 WHERE task_id = ? AND role IN ('coding', 'repair')").run(taskId);
     this.db.prepare("UPDATE completion_buffer SET result_valid = 0, qa_status = 'STALE' WHERE task_id = ?").run(taskId);
@@ -405,21 +433,25 @@ export class IssueQService {
     this.markTaskQARunsStale(taskId);
     this.transitionTask(taskId, "BLOCKED", { reason });
     this.events.append({ type: "TASK_RESULT_INVALIDATED", entityType: "task", entityId: taskId, payload: { reason, headCommit: task.headCommit, runId: task.result?.runId ?? null } });
+    return true;
   }
 
-  private invalidateDownstreamResults(taskId: string, includeSelf: boolean, reason: string): void {
-    const reverse = new Map<string, string[]>();
-    for (const edge of this.listTaskDependencies({ depStage: "action" })) {
+  private invalidateDownstreamResults(taskId: string, includeSelf: boolean, reason: string, index?: ExecutionInputIndex): void {
+    const reverse = index?.reverse ?? new Map<string, string[]>();
+    if (!index) for (const edge of this.listTaskDependencies({ depStage: "action" })) {
       if (!reverse.has(edge.dependsOnTaskId)) reverse.set(edge.dependsOnTaskId, []);
       reverse.get(edge.dependsOnTaskId)!.push(edge.taskId);
     }
     const visited = new Set<string>();
     const pending = includeSelf ? [taskId] : [...(reverse.get(taskId) ?? [])];
-    for (let index = 0; index < pending.length; index++) {
-      const id = pending[index]!;
+    for (let position = 0; position < pending.length; position++) {
+      const id = pending[position]!;
       if (visited.has(id)) continue;
       visited.add(id);
-      this.invalidateTaskResult(id, reason);
+      if (this.invalidateTaskResult(id, reason) && index) {
+        const task = index.tasks.get(id); if (task) task.result_valid = 0;
+        for (const artifact of index.artifacts.get(id) ?? []) index.artifactStatuses.set(artifact.id, "INVALID");
+      }
       pending.push(...(reverse.get(id) ?? []));
     }
   }
@@ -431,15 +463,29 @@ export class IssueQService {
 
   reconcileResultValidity(): void {
     this.db.transaction(() => {
-      const rows = this.db.prepare(`SELECT * FROM tasks WHERE result_valid = 1 AND status NOT IN ('DONE', 'CANCELLED', 'SPECULATIVE_DISCARDED') AND
-        (head_commit IS NOT NULL OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.task_id = tasks.id AND r.role IN ('coding', 'repair') AND r.status IN ('CREATED', 'STARTING', 'RUNNING') AND r.input_versions_json IS NOT NULL))`).all() as TaskRow[];
-      const activeRuns = this.listActiveRuns();
-      for (const row of rows) {
+      const rows = this.db.prepare("SELECT * FROM tasks").all() as TaskRow[];
+      const runs = new Map(this.listActiveRuns().filter(run => run.role === "coding" || run.role === "repair").map(run => [run.id, run]));
+      const activeByTask = new Map<string, AgentRunRecord[]>();
+      for (const run of runs.values()) {
+        const active = activeByTask.get(run.taskId) ?? []; active.push(run); activeByTask.set(run.taskId, active);
+      }
+      const candidates = rows.filter(row => row.result_valid === 1 && !["DONE", "CANCELLED", "SPECULATIVE_DISCARDED"].includes(row.status) &&
+        (row.head_commit || activeByTask.get(row.id)?.some(run => run.inputVersions)));
+      if (!candidates.length) return;
+      const index = loadExecutionInputIndex(this.db, rows);
+      const missing = [...new Set(candidates.flatMap(row => row.result_run_id && !runs.has(row.result_run_id) ? [row.result_run_id] : []))];
+      for (let offset = 0; offset < missing.length; offset += 500) {
+        const ids = missing.slice(offset, offset + 500);
+        for (const row of this.db.prepare(`SELECT * FROM agent_runs WHERE id IN (${ids.map(() => "?").join(",")})`).all(...ids) as AgentRunRow[]) runs.set(row.id, rowToAgentRun(row));
+      }
+      for (const row of candidates) {
+        if (row.result_valid !== 1 || ["DONE", "CANCELLED", "SPECULATIVE_DISCARDED"].includes(row.status)) continue;
         const task = rowToTask(row);
-        const active = activeRuns.filter(run => run.taskId === task.id && ["coding", "repair"].includes(run.role));
-        const unknown = task.headCommit && !task.result?.runId && this.listTaskDependencies({ taskId: task.id, depStage: "action" }).length > 0;
-        if (unknown || (task.result?.runId && !this.isRunInputCurrent(task.result.runId)) || active.some(run => !this.isRunInputCurrent(run.id))) {
-          this.invalidateDownstreamResults(task.id, true, unknown ? "execution_provenance_missing" : "execution_input_changed");
+        const active = activeByTask.get(task.id) ?? [];
+        const unknown = task.headCommit && !task.result?.runId && !!index.outgoing.get(task.id)?.length;
+        const resultRun = task.result?.runId ? runs.get(task.result.runId) : undefined;
+        if (unknown || (task.result?.runId && (!resultRun || !this.isIndexedRunInputCurrent(resultRun, index))) || active.some(run => !this.isIndexedRunInputCurrent(run, index))) {
+          this.invalidateDownstreamResults(task.id, true, unknown ? "execution_provenance_missing" : "execution_input_changed", index);
         }
       }
     })();
@@ -556,7 +602,7 @@ export class IssueQService {
       UNION SELECT base_snapshot_id FROM task_preparations UNION SELECT validated_snapshot_id FROM task_preparations
       UNION SELECT snapshot_id FROM read_sets UNION SELECT snapshot_id FROM artifacts WHERE status != 'DISCARDED'
       UNION SELECT snapshot_id FROM snapshot_pins WHERE released_at IS NULL`).all() as Array<{ id: string | null }>).map(row => row.id));
-    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'artifact_heads'").get()) {
+    if (hasDatabaseTable(this.db, "artifact_heads")) {
       for (const row of this.db.prepare(`SELECT validated_snapshot_id AS id FROM artifacts WHERE status != 'DISCARDED'
         UNION SELECT json_extract(reprepare_json, '$.targetSnapshotId') FROM task_preparations`).all() as Array<{ id: string | null }>) protectedSnapshots.add(row.id);
     }
@@ -1634,9 +1680,18 @@ export class IssueQService {
   }
 
   pinSnapshot(snapshotId: string, runId: string): SnapshotRecord {
-    const run = this.getRun(runId);
-    if (isTerminalAgentRunStatus(run.status) || run.baseSnapshotId !== snapshotId) throw new IssueQError("INVALID_STATE_TRANSITION", "Only an active run can pin its bound input", { runId, snapshotId });
-    return this.snapshots.pinSnapshot(snapshotId, runId);
+    return this.db.transaction(() => {
+      this.pinSnapshotReference(snapshotId, runId);
+      return this.snapshots.getSnapshot(snapshotId);
+    })();
+  }
+
+  pinSnapshotReference(snapshotId: string, runId: string): SnapshotReference {
+    return this.db.transaction(() => {
+      const run = this.getRun(runId);
+      if (isTerminalAgentRunStatus(run.status) || run.baseSnapshotId !== snapshotId) throw new IssueQError("INVALID_STATE_TRANSITION", "Only an active run can pin its bound input", { runId, snapshotId });
+      return this.snapshots.pinSnapshotReference(snapshotId, runId);
+    }).immediate();
   }
 
   releaseRunSnapshot(runId: string): boolean {

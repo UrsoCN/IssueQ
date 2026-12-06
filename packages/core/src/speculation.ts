@@ -1,5 +1,6 @@
 import type { SpeculationDecision, SpeculationPolicy } from "@issueq/protocol";
 import type { IssueQService } from "./service.js";
+import { appendChangedSample } from "./event-sample.js";
 
 export interface SpeculativeObservation { executionMs: number; invalidated: boolean }
 /** A conservative empirical estimate, not a confidence bound or a wall-time guarantee. */
@@ -36,10 +37,6 @@ export class SpeculationController {
     return calculateSpeculativeBudget(cap, policy, observations);
   }
   record(decision: SpeculationDecision): void {
-    this.service.db.transaction(() => {
-      const previous = this.service.db.prepare("SELECT payload_json FROM events WHERE type = 'SPECULATION_POLICY_DECIDED' ORDER BY seq DESC LIMIT 1").get() as { payload_json: string } | undefined;
-      const payload = JSON.stringify(decision); if (previous?.payload_json === payload) return;
-      this.service.events.append({ type: "SPECULATION_POLICY_DECIDED", entityType: "workflow", entityId: "speculation", payload: decision });
-    }).immediate();
+    appendChangedSample(this.service.db, this.service.events, "SPECULATION_POLICY_DECIDED", "speculation", decision);
   }
 }

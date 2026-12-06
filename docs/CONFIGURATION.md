@@ -18,6 +18,8 @@ pnpm issueq config show --json
 
 修改配置后先运行 `config validate`。运行中的非法配置不会被默认值替代；相关操作返回明确错误，修复文件后重试。需要重启的改动通过 `daemon stop` 后的下一次异步命令自动拉起 daemon 生效。
 
+同一文件版本复用已验证的解析结果；每次读取检查 mtime、size、inode 与 ctime，覆盖普通编辑及原子替换。返回配置与缓存 / 启动配置相互独立，调用者修改返回值不影响后续操作；缓存不改变上述热更新 / 重启规则。
+
 ## 有界推测策略
 
 `scheduler.speculationPolicy.mode` 默认 `static`；显式选择 `measured` 后，用近期已评估 Prep 的跟踪耗时和保守失效估计限制新增推测，静态 `speculativeBudget` 仍为硬上限。数据不足回退静态规则，必需 Prep 不受此策略限制，降低预算不取消现有 Worker。策略需重启生效，完整字段、测量边界与任务规格变更取消规则见 `docs/SPECULATION.md`。它不是 Token / 美元预算，也不保证真实 LLM 收益。

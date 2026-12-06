@@ -5,6 +5,7 @@ import type {
   TaskStatus,
 } from "@issueq/protocol";
 import type { IssueQDatabase } from "./db.js";
+import { hasDatabaseColumn, hasDatabaseTable } from "./schema-cache.js";
 
 /**
  * Upstream task statuses that satisfy each dependency stage.
@@ -239,7 +240,7 @@ export class DependencyChecker {
   }
 
   private loadCurrentArtifacts(): Set<string> {
-    const graph = this.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'artifact_heads'").get();
+    const graph = hasDatabaseTable(this.db, "artifact_heads");
     const rows = this.db.prepare(`SELECT DISTINCT a.task_id, a.kind FROM artifacts a
       JOIN tasks t ON t.id = a.task_id JOIN snapshots s ON s.id = a.snapshot_id
       LEFT JOIN task_preparations p ON p.task_id = a.task_id
@@ -269,7 +270,7 @@ export class DependencyChecker {
     private readonly db: IssueQDatabase,
     private readonly options: DependencyCheckerOptions = {},
   ) {
-    this.hasResultValidityColumn = (db.prepare("PRAGMA table_info(tasks)").all() as Array<{ name: string }>).some(column => column.name === "result_valid");
+    this.hasResultValidityColumn = hasDatabaseColumn(db, "tasks", "result_valid");
     this.refreshResultValidity();
   }
 

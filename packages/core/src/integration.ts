@@ -6,6 +6,7 @@ import {
   type IntegrationRecord, type IntegrationRequestInput, type RunFinalization,
 } from "@issueq/protocol";
 import type { IssueQService } from "./service.js";
+import { hasDatabaseTable } from "./schema-cache.js";
 
 const id = (prefix: string) => `${prefix}-${crypto.randomUUID()}`;
 const hash = (value: unknown) => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -31,7 +32,7 @@ export class IntegrationStore {
 
   list(rawInput: IntegrationListInput = {}): IntegrationRecord[] {
     const input = IntegrationListInputSchema.parse(rawInput);
-    if (!this.service.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'integrations' AND type = 'table'").get()) return [];
+    if (!hasDatabaseTable(this.service.db, "integrations")) return [];
     const clauses: string[] = []; const args: Array<string | number> = [];
     for (const [column, value] of [["task_id", input.taskId], ["target_ref", input.targetRef], ["status", input.status]] as const) {
       if (value) { clauses.push(`${column} = ?`); args.push(value); }
@@ -159,7 +160,7 @@ export class IntegrationStore {
       const key = hash({ integrationId, sourceCommit: record.sourceCommit, targetCommit: record.build.targetCommit, commit: input.commit, ciCommand: record.ciCommand });
       const snapshot = this.service.createSnapshot({ gitCommit: input.commit, kind: "merge_candidate", files: input.files, metadata: { integrationId, candidateKey: key, targetRef: record.targetRef } });
       this.service.bindRunInput(record.build.runId, input.commit, snapshot.id);
-      this.service.pinSnapshot(snapshot.id, record.build.runId);
+      this.service.pinSnapshotReference(snapshot.id, record.build.runId);
       record.candidate = { key, commit: input.commit, ref: input.ref, snapshotId: snapshot.id, sourceCommit: record.sourceCommit, targetCommit: record.build.targetCommit };
       record.validation = { id: id("CI"), runId: record.build.runId, candidateKey: key, report: null, reportHash: null, completedAt: null };
       this.service.db.prepare("INSERT INTO integration_validations(id, integration_id, run_id, candidate_key, record_json) VALUES (?, ?, ?, ?, ?)")

@@ -57,8 +57,17 @@ export interface AgentRunHandle {
 
 export interface AgentAdapter {
   readonly name: string;
+  /** Command adapters must not have natural-language guidance appended to executable input. */
+  readonly instructionsFormat?: "prompt" | "command";
   readonly capabilities: readonly AgentRole[];
   start(req: AgentRequest): Promise<AgentRunHandle>;
+}
+
+export function withPreparationGuidance(req: AgentRequest): AgentRequest {
+  const report = req.env?.["ISSUEQ_PREP_MANIFEST_PATH"];
+  if (req.role !== "prep" || !report || req.instructions.includes("\n\nIssueQ Preparation contract:")) return req;
+  const partial = req.env?.["ISSUEQ_REPREPARE_INPUT_PATH"];
+  return { ...req, instructions: `${req.instructions}\n\nIssueQ Preparation contract: keep repository sources read-only in the assigned worktree. Write a valid Preparation report with snapshotId ${req.snapshotId ?? "from ISSUEQ_BASE_SNAPSHOT_ID"} to ${report}; declare artifacts and read_set with the actual resources you read.${partial ? ` Read the partial Reprepare input at ${partial}. Preserve its expectedHeads and retained versions, recompute only invalidKeys, and return a patch report bound to that input.` : ""}` };
 }
 
 export class AdapterRegistry {
@@ -266,6 +275,7 @@ async function killChildWithEscalation(child: ChildProcess, killGraceMs: number)
 }
 
 export class ShellAdapter implements AgentAdapter {
+  readonly instructionsFormat = "command" as const;
   readonly name = "shell";
   readonly capabilities: readonly AgentRole[] = [
     "coding",
@@ -542,6 +552,7 @@ export class CliAgentAdapter implements AgentAdapter {
   async start(req: AgentRequest): Promise<AgentRunHandle> {
     fs.mkdirSync(path.dirname(req.logPath), { recursive: true });
     const logStream = fs.createWriteStream(req.logPath, { flags: "a" });
+    req = withPreparationGuidance(req);
     if (req.actionInput) req = { ...req, instructions: `${req.instructions}\n\nRead the validated Action input manifest at ${req.env?.["ISSUEQ_ACTION_INPUT_PATH"]}. Consume its artifacts, check assumptions, and use refreshed deferredResources from this Action snapshot before implementing.` };
     if (req.repairInput) req = { ...req, instructions: `${req.instructions}\n\nRead the Repair input manifest at ${req.env?.["ISSUEQ_REPAIR_INPUT_PATH"]}. Verify targetCommit matches this worktree, address the persisted QA defects and acceptance criteria, and commit the repair only in the assigned workspace.` };
     const renderedArgs = this.renderArgs(req);

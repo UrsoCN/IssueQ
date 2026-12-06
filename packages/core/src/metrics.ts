@@ -4,6 +4,8 @@ import {
   type WorkflowMetricsInput, type WorkflowMetricsOutput,
 } from "@issueq/protocol";
 import type { IssueQService } from "./service.js";
+import { appendChangedSample } from "./event-sample.js";
+import { hasDatabaseTable } from "./schema-cache.js";
 
 interface EventRow { seq: number; type: string; entity_type: string; entity_id: string; payload_json: string; created_at: string }
 interface Ledger { state: string; since: number; milliseconds: Record<string, number>; incomplete: boolean }
@@ -23,11 +25,7 @@ export class WorkflowMetrics {
 
   sampleResources(raw: ResourceUsageSample): void {
     const sample = ResourceUsageSampleSchema.parse(raw);
-    this.service.db.transaction(() => {
-      const previous = this.service.db.prepare("SELECT payload_json FROM events WHERE type = 'RESOURCE_USAGE_SAMPLED' ORDER BY seq DESC LIMIT 1").get() as { payload_json: string } | undefined;
-      if (previous?.payload_json === JSON.stringify(sample)) return;
-      this.service.events.append({ type: "RESOURCE_USAGE_SAMPLED", entityType: "workflow", entityId: "resources", payload: sample });
-    }).immediate();
+    appendChangedSample(this.service.db, this.service.events, "RESOURCE_USAGE_SAMPLED", "resources", sample);
   }
 
   query(raw: WorkflowMetricsInput = {}): WorkflowMetricsOutput {
@@ -44,7 +42,7 @@ export class WorkflowMetrics {
       const runIds = new Set(runs.map(run => run.id));
       const starts = new Map<string, number>(); const ends = new Map<string, number>(); const active = new Set<string>();
       const usageEvidence = new Map<string, Record<string, unknown>>();
-      const integrations = service.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'integrations'").get() ? service.db.prepare(`SELECT id, task_id, status, created_at FROM integrations ${input.taskId ? "WHERE task_id = ?" : ""} ORDER BY rowid`).all(...(input.taskId ? [input.taskId] : [])) as Array<{ id: string; task_id: string; status: string; created_at: string }> : [];
+      const integrations = hasDatabaseTable(service.db, "integrations") ? service.db.prepare(`SELECT id, task_id, status, created_at FROM integrations ${input.taskId ? "WHERE task_id = ?" : ""} ORDER BY rowid`).all(...(input.taskId ? [input.taskId] : [])) as Array<{ id: string; task_id: string; status: string; created_at: string }> : [];
       const integrationLedgers = new Map(integrations.map(record => [record.id, { state: "queued", since: time(record.created_at), milliseconds: {}, incomplete: false } as Ledger]));
       const integrationDelivery = new Map<string, number>();
       const integrationStages: Record<string, string> = { INTEGRATION_REQUESTED: "queued", INTEGRATION_BUILD_STARTED: "build", INTEGRATION_CANDIDATE_PUBLISHED: "ci", INTEGRATION_VALIDATED: "approval_wait", INTEGRATION_APPROVED: "delivery", INTEGRATION_DELIVERY_STAGED: "delivery", INTEGRATION_DELIVERED: "terminal", INTEGRATION_FAILED: "terminal" };

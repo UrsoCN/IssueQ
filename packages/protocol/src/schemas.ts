@@ -658,6 +658,9 @@ export const SnapshotRecordSchema = z.object({
   createdAt: z.string(),
 });
 export type SnapshotRecord = z.infer<typeof SnapshotRecordSchema>;
+/** Scalar reference bookkeeping does not need to deserialize the repository file table. */
+export const SnapshotReferenceSchema = SnapshotRecordSchema.omit({ manifest: true });
+export type SnapshotReference = z.infer<typeof SnapshotReferenceSchema>;
 
 export const SnapshotCreateInputSchema = z.object({
   kind: z.enum(["repository", "task_result", "dependency_input", "merge_candidate"]).default("repository"),

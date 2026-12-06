@@ -203,6 +203,7 @@ export function acquireSingletonLock(
         try {
           const stat = fs.statSync(lockPath);
           if (Date.now() - stat.mtimeMs < 200) {
+            if (attempt < 4) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * (attempt + 1));
             continue;
           }
         } catch {

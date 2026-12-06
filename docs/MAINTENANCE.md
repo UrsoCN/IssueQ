@@ -4,6 +4,8 @@
 
 Scoreboard 的 `worktrees.active` 表示活跃预留，`retained` 表示没有活跃 Run 的磁盘目录。`maxWorktrees` 限制两者之和；降低配额不会终止已有 Run。完成的 Coding / Repair 工作区仍保留，容量耗尽时需执行 GC 或增加配额。目录大小以文件逻辑字节数计算，不跟随符号链接，不等于文件系统实际分配块数。
 
+状态查询的目录字节数共享在途扫描，并在扫描完成后缓存 1 秒；失败不缓存，GC apply 会清除缓存。工作区数量与保留数量每次查询重新读取，准入和 GC 不使用缓存的字节统计作为容量或删除依据。
+
 自动 QA / Repair 同样受角色槽位与实际 Worktree 配额约束，不绕过保留策略。通过 `status.automation` 区分任务暂停、预算耗尽和重试退避，通过 `scoreboard.backpressureReasons` 查看容量阻塞。用户取消会持久化 Task 暂停；daemon 优雅停止不会暂停 Task，重启后可以继续调度。被新提交 / attempt 替代的自动 QA 会被取消，旧结果只能保留为 STALE，不消费新版本的重试预算。
 
 ```bash
