@@ -2,109 +2,30 @@
 
 本文档归档已完成的里程碑；未完成工作仅保留在 `TODO.md`。版本与 Tag 规则见 `README.md` 与 `AGENTS.md`。
 
-## 未发布 — Review H6 只读事件等待与客户端接入（2026-12-06）
+## 0.5 (2026-12-06) — 自动工程闭环、安全交付与核心加固
 
-- **有界事件等待**：`event.wait` 支持类型 / 实体过滤、分页、固定命名游标起点及 0–30 秒超时；不创建 / 推进持久化游标。首读前注册、事务后合并通知和已提交数据重读避免丢失唤醒 / 回滚泄漏，100ms 兜底其他 SQLite Writer，序号不变不逐观察者重扫；最多 256 个等待，断连 / 停机释放监听和计时器，不占写屏障。
-- **共用 Run 等待**：Runtime `waitForRun` 接入 CLI，在线初次发现后等待终结事件并只读查询状态，消除每轮双 RPC；离线终态立即返回，断连回退，不自动启动 daemon 或因等待超时取消 Worker。Typed Client 为长轮询留传输余量，`--interval` 控制离线轮询 / 重连；架构文档撤下未实现的流式订阅声明，完整语义见 `docs/RPC.md`。
-- **验收**：新增 17 个回归，69 文件 / 369 用例、build / typecheck / lint / 覆盖率及 release 门禁（OpenCode / DeepSeek Harness 真实 Coding → QA）通过。H1–H6 全部归档，TODO 仅保留按需生态封装；未创建 Tag 或执行远程操作。
+**Release Tag**：`0.5`；发布时根目录与 5 个包版本：`0.5.261206`。完成 Milestone 3–5、B1–B3 与 Review H1–H6。
 
----
+### 核心交付
 
-## 未发布 — Review H5 共用 RPC 与启动发现（2026-12-06）
+- **自动 QA / Repair 与结果保护**：默认关闭的 QA→Repair→Re-QA，共享容量配额，持久化独立预算、退避及 pause / resume / reset；Repair 接收完整、提交绑定的 QA 缺陷。依赖提交 / 验收规格变化使过时结果失效，阻止晚到 QA / 交付，支持显式 `task redo`。
+- **安全集成与交付**：独立 Integration 队列、隔离候选 CI 与精确审批，同目标依赖按匹配版本交付后解锁。持久化 intent、Git 原子 target CAS + receipt 和投影重放覆盖真实 SIGKILL 窗口，见 `docs/INTEGRATION.md`。
+- **不可变 Artifact DAG 与局部重准备**：逻辑键 / 版本 heads / 精确输入边、逐产物与传递失效；局部 Prep 接收 SHA-256 复核的保留字节，只替换失效版本。Action / deferred 输入绑定当前验证版本，启动和晚到报告重验，见 `docs/ARTIFACTS.md`。
+- **工作流指标与有界推测**：只读、可复算的耗时 / 交付 / 上报用量与资源指标，缺失用量为 unknown；四种策略的 36 次真实子进程对照验证最终内容。默认 static，opt-in measured 在静态硬上限内使用近期证据，不承诺普遍提速、LLM 收益或 Token / 成本预算，见 `docs/METRICS.md`、`docs/SPECULATION.md` 与 `benchmarks/README.md`。
+- **运行时与存储加固**：UTF-8 输出尾部、背压与持久化恢复证据；RPC 断连 / 响应 ID / 帧限制及错误隔离；定向恢复、并发迁移、两阶段写屏障和受保护 GC。减少重复 Snapshot / Git / 图查询与目录扫描，保留启动新鲜性和失败关闭的路径边界。
+- **共用客户端接口**：`RPC_METHODS` 统一输入 / 输出 / 只读契约，强类型 Client 双端校验；Runtime 共用 daemon 发现与有界启动，补齐只读查询。`event.wait` 提供有界过滤 / 分页和断连清理，在线 / 离线 `run wait` 共用实现，不推进游标、不启动 daemon 或因等待超时取消 Worker，见 `docs/RPC.md`。
 
-- **端到端契约**：统一 `RPC_METHODS` 输入 / 输出 / readonly，强类型 handler 全覆盖，Client 推导类型且双端校验；旧 `<TResult>` 调用迁移，实验 wire 使用显式 `callRaw`。补齐只读 Runs / Prep / Integration prerequisites 查询，维护期间可用，不推进事件；tick 返回完成后的状态。
-- **共享发现与有界启动**：Runtime 接管 Git root / PID Socket 发现及调用方提供的 launcher，真实路径合并 symlink 别名，失败可重试；整体期限覆盖探测 / 挂起 launcher / readiness，超时发出协作 abort，不杀已启动 daemon。不兼容 peer 阻止重复启动，长 Socket 旧元数据仍可发现。契约与所有权见 `docs/RPC.md`。
-- **验收**：新增 24 个回归，66 文件 / 352 用例、build / typecheck / lint / 覆盖率及 release 门禁（OpenCode / DeepSeek Harness 真实 Coding → QA）通过。H5 从 TODO 移除，H6 待完成；未创建 Tag 或执行远程操作。
+### 升级与行为边界
 
----
+- 停止旧 daemon，升级并重新构建；数据库自动追加 migrations 011–017，保留历史与游标。未知依赖来源保守失效；旧 Prep 缺少规格绑定需全量重准备，旧 QA 缺少验收规格绑定需重新 QA。
+- 自动 QA 必须提供合法结构化报告，非法报告记 INCONCLUSIVE；手动 QA 保留退出码回退。
+- Integration 仅支持未被任何 Worktree checkout 的本地目标分支，主工作区必须 clean；不修改用户索引 / 文件或 push。`approver` 仅为审计标签，不是身份认证。
+- Typed Client 不再接受调用者指定的 `<TResult>`，实验传输使用显式 `callRaw`；无参方法严格校验，`scheduler.tick` 不接受额外 `force`。`run wait --interval` 控制离线轮询 / 重连。
+- Linux / Node >=22 为已验证平台；macOS 尚未纳入门禁，Windows 不承诺同等进程组恢复。后续仅保留按需生态适配，见 `TODO.md`。
 
-## 未发布 — Review H4 热路径与启动新鲜性（2026-12-06）
+### 验证
 
-- **减少重复工作**：Snapshot 创建只验证输入一次，引用记账走标量路径，公共完整返回仍验证持久化清单；新建 Prep 输入复用本次 Git 文件扫描，缓存 / 手动输入继续核验。有效性检查共享单次图数据、批量读取结果 Run，保留旧 inputKey；没有执行结果时跳过图加载。
-- **缓存与启动保护**：同值采样不抢写锁，变化仍在 IMMEDIATE 内复查；配置 / Schema 缓存覆盖调用者污染、其他连接写入、DDL 与回滚。目录体积共享扫描并缓存 1 秒，容量实时读取。空锁短退避；Prep / Reprepare 提示覆盖 CLI 与自动调度，命令型 Adapter 不拼接自然语言；异步启动重读状态 / Repair 输入，激活时拒绝 BLOCKED 和过时输入并清理资源。
-- **验收**：新增 23 个回归，62 文件 / 328 用例、build / typecheck / lint / 覆盖率与 release 门禁通过；H4 从 TODO 移除，H5–H6 待完成，无新 Tag 或远程操作。
-
----
-
-## 未发布 — Review H3 写屏障与边界正确性（2026-12-06）
-
-- **两阶段互斥**：暂停新准入，排空 tick / build / watchdog / 启动终结链后再冻结 Worker 投影、诊断与心跳；避免 finalizer 和 delivery 自等待，异常也解锁，恢复时为健康 Worker 续租。共用只读分类，依赖 / Completion 查询保持可用。
-- **失败关闭的边界**：Prep 归档真实路径限定于 Worktree / artifactsDir（拒绝路径和 symlink 外跳）；根目录成员与契约统一匹配。失败 / 过期 CI 停止等待计时；损坏 Worktree 受保护并返回错误，GC 继续其他候选，预览不写诊断。
-- **验收**：新增 19 个回归，60 文件 / 305 用例、build / typecheck / lint / 覆盖率与 release 门禁（OpenCode / DeepSeek Harness 真实 Coding → QA）通过；H3 从 TODO 移除，H4–H6 待完成，无新 Tag 或远程操作。
-
----
-
-## 未发布 — Review H2 定向恢复与数据库底座（2026-12-06）
-
-- **定向恢复**：只释放实际终态 live pins、清理磁盘/Git 残留临时 Worktree、修复不一致的已知 Task Ref；保留成功 Coding/Repair 及未知/被占用目录，消除无效删除与虚假诊断，真实清理失败仍可见。
-- **并发与查询底座**：migration 017 补齐 finalization / pin / QA / JSON lookup / Worktree / Task-head 索引，并维护可回填、事务内派生的旧终态待恢复标记；重启不再扫描全部已处理 Run。迁移在 IMMEDIATE 锁内复查版本，失败关闭连接；旧数据与游标保留。
-- **验收**：59 个测试文件 / 286 个用例、build / typecheck / lint / 覆盖率及 release 门禁（OpenCode / DeepSeek Harness 真实 Coding → QA）通过；真实双进程新库/0.3 升级、EXPLAIN 索引命中、千级批量查询、反复恢复与 Ref 修复已验证，异步收尾测试等待实际资源 / Ref 同步。H2 项目从 TODO 移除，继续 H3–H6；不创建新 Tag 或进行远程操作。
-
----
-
-## 未发布 — Review H1 输出与传输可靠性（2026-12-06）
-
-- **尾部证据保留**：CLI 与 managed Worker 共用按字节限制的 UTF-8 解码尾部窗口（256 KiB），durable stdout 原子替换，转发尊重管道背压并在退出前排空，完整原始日志仍保留；真实 SIGKILL 后恢复尾部 QA 缺陷、Token 与成本。
-- **可靠传输与错误隔离**：断连立即失败，响应 ID 校验，双向 UTF-8 解码；请求帧最多 1 MiB，超限连接关闭且不分发。停机主动关闭残留 Socket；日志失败终结 Worker，QA 报告写失败保留用量并返回失败，Server / watchdog / finalizer 的二次诊断或日志失败不变成未捕获异常。
-- **验收**：56 个测试文件 / 276 个用例、build / typecheck / lint / 覆盖率及 release 门禁（OpenCode / DeepSeek Harness 真实 Coding → QA）通过；新增 18 个行为回归并扩展真实崩溃恢复。按已有 Tag `0.5` 同步包版本 `0.5.261206`。已完成项目从 TODO 移除；后续 H2–H6 按依赖推进，不启动外围生态或创建新 Tag。
-
----
-
-## 未发布 — B3 有界预算与过时推测保护（2026-12-06）
-
-- **证据驱动准入**：默认 static，opt-in measured 以近期 Prep 跟踪耗时 / 保守失效估计在静态硬上限内调配新增推测；覆盖率不足回退，必需 Prep 不被限流，判定幂等归档。不承诺 LLM 收益或 Token / 美元预算，规则见 `docs/SPECULATION.md`。
-- **规格与 RCU 保护**：migration 016 绑定任务描述 / 验收标准；启动、晚到投影与 Action 门禁拒绝旧认知，完成后规格变化要求全量重准备。真实过时进程经共享 finalizer 停止并释放 pin / Worktree，不花重试或暂停；无关提交不取消 Reader，旧无绑定 Prep 升级后重准备一次。
-- **验收**：53 个测试文件 / 258 个用例、覆盖率与 release 门禁通过；补齐窗口 / 缺失证据 / 重放、动态及手动准入、热配额、真实进程回收、升级和 claim / startup / late-result 回归。M3–M5、B1–B3 全部归档，TODO 仅保留按需生态封装；未创建新 Tag。
-
----
-
-## 未发布 — B2 四组工作流对照（2026-12-06）
-
-- **可重复实验**：Baseline / Eager / Selective / Deferred，链 / 扇出 / 混合变更，以真实 Supervisor、子进程和隔离 Git Worktree 验证 archived / deferred 输入及最终内容；错误内容使实验失败，汇总 raw B1 指标与时延范围。
-- **测量边界**：36 次受控工作流全部正确；Eager 并非普遍提速，Selective 的重算减少也不保证墙钟收益。程序 Worker 不伪报 Token / 成本，不包含 QA / 审批 / delivery，结果与复现方式见 `benchmarks/README.md`。
-- **验收**：50 个测试文件 / 247 个用例、覆盖率及 release 门禁通过。B2 已从 TODO 移除，动态有界控制 B3 待完成；无新 Tag。
-
----
-
-## 未发布 — B1 工作流指标（2026-12-06）
-
-- **可复算指标**：只读 CLI / RPC / 离线查询阶段耗时、真实端到端交付、上报 Token / 成本、复用 / 失效 / 返工 / 取消及资源峰值；缺失数据为 unknown，采样与统计口径见 `docs/METRICS.md`。
-- **独立用量证据**：每 Run / 字段幂等保存首次可信上报，取消胜出、Git 捕获失败和 stdout 崩溃恢复不丢失已上报用量，也不改写终态决定。
-- **运行时回归**：资源采样采用 immediate 事务避免竞争升级；被拒绝的 Supervisor 不得停止已选 owner 的 Worker。49 个测试文件 / 245 个用例与 release 门禁通过。
-
-B1 已完成；四组 Worker 对照与有界推测策略 B2–B3 仍在 `TODO.md`，未创建新 Tag。
-
----
-
-## 未发布 — Milestone 5 Artifact DAG 与局部重准备（2026-12-06）
-
-- **不可变产物图**：稳定逻辑键、版本 heads、精确 Artifact 输入边与 inline Read Set 归属；文件 / 目录成员 / 契约哈希及跨版本环检测，旧全量清单兼容。
-- **选择性复用与过时保护**：逐产物验证、保守契约 / 缺失声明检查、传递失效与外部消费者结果撤销；保留版本记录独立 source / validated Snapshot，Action 输入绑定当前不可变版本。
-- **实际局部交付**：持久化失效子图和 expectedHeads，Prep 接收 SHA-256-verified retained bytes，只替换失效版本；启动 / 激活 / 晚到报告重验，拒绝后终结 Run 并释放 pin，引用与 GC 互斥保护。
-- **验收与升级**：追加 migration 015；48 个测试文件 / 237 个用例、build/typecheck/lint/覆盖率及 release 门禁（OpenCode / DeepSeek Harness 真实 Coding → QA smoke）通过，覆盖多轮局部重算、实际 Action / deferred 内容、外部传播、原子回滚、晚到结果、启动竞争、重启及 GC。Preparation / Worker Skills 已更新并校验，详细契约见 `docs/ARTIFACTS.md`。
-
-M5.1–M5.4 已完成，未创建新发布 Tag；推测测量与优化 B1–B3 仍保留在 `TODO.md`。
-
----
-
-## 未发布 — Milestone 4 安全集成与交付（2026-12-06）
-
-- **独立集成领域**：持久化请求、不可变候选 / CI、精确审批及交付意图；CLI / RPC `integration request/status/list/approve` 与离线总览。同目标 action/integration 上游按匹配 source 版本交付后解锁，支持逆序请求与多目标。
-- **版本与工作区门禁**：source / QA / 验收规格 / 依赖图绑定；隔离候选执行显式 CI argv，失败或修改 tracked 内容不能通过。目标 / 源变化拒绝旧审批，冲突升级人工；首版仅交付未 checkout 的本地分支，主工作区必须 clean，不修改用户索引 / 文件或 push。
-- **原子交付与恢复**：持久化 intent、Git 单事务 target CAS + receipt、原子 Snapshot / DONE 投影；互斥 RPC 写入与 Worker 结果。SIGKILL 后按 receipt 和 durable CI exit 恢复，不能仅凭目标值相等认定成功。
-- **验收与升级**：追加 migrations 013–014；46 个测试文件 / 222 个用例、build/typecheck/lint/覆盖率及 OpenCode / DeepSeek Harness 真实 smoke 通过，覆盖冲突、脏工作区、失败 CI、精确审批、逆序 / 多目标及 4 个真实 SIGKILL 窗口。新增 Integration Skill 与 `docs/INTEGRATION.md`；旧 QA 缺少规格绑定时先重新 QA。
-
-M4.1–M4.5 已完成，未创建新发布 Tag；后续 Artifact DAG 与测量优化保留在 `TODO.md`。
-
----
-
-## 未发布 — Milestone 3 自动 QA / Repair 与结果版本保护（2026-12-06）
-
-- **自动工程循环**：默认关闭的 QA→Repair→Re-QA，共享准入和容量配额；持久化独立预算、退避及 pause / resume / reset。完整 QA 缺陷传给提交绑定的 Repair 输入与 Skill；非法自动 QA 报告记 INCONCLUSIVE，手动 QA 保留退出码回退。
-- **结果版本保护**：记录 Action 依赖提交和依赖边；上游变更时传递失效未集成结果，撤销旧 QA / Completion，禁止晚到结果推进。显式 `task redo` 在 Worker 停止后清空旧 head / Prep 并重算；升级时未知依赖输入保守失效。
-- **验收**：追加 migration 011–012；42 个测试文件 / 198 个用例、build / typecheck / lint / 覆盖率与 OpenCode / DeepSeek Harness 真实 smoke 通过，覆盖依赖链实际消费、预算边界、原子回滚、取消、重复恢复、真实 SIGKILL 与一万层输入闭包。
-
-M3.1–M3.5 已完成，未创建发布 Tag；安全集成与交付仍属于 Milestone 4。
+69 个测试文件 / 369 个用例、build / typecheck / lint / 覆盖率及 release 门禁通过；OpenCode / DeepSeek Harness 真实 Coding → 独立 QA smoke 通过。
 
 ---
 

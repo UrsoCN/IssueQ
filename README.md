@@ -8,7 +8,7 @@ IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU
 
 ---
 
-## 当前状态（0.5 本地 Tag / Core Review 加固中）
+## 当前状态（0.5 / Core Review 已完成）
 
 项目已完成 **Milestone 0（最小执行闭环，Tag `0.1`）**、**Milestone 1（乱序任务调度器，Tag `0.2`）** 与 **Milestone 2（两阶段推测准备与 RCU Snapshot，Tag `0.3`）**，详见 `RELEASE_NOTE.md`：
 
@@ -20,13 +20,13 @@ IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU
   - Git 隔离层 `@issueq/git`（基于 `execFile("git", ...)` 的安全封装、`WorktreeManager` 与过期回收、Commit 捕获、`refs/issueq/*` Ref 锚定及确定性 Git 文件哈希快照捕获）
   - 运行时层 `@issueq/runtime`（`SupervisorDaemon` 单例锁、Unix Domain Socket JSON-RPC 服务、事件驱动 + 周期 Tick `SchedulerLoop`、自动 RCU Snapshot 发布与两阶段 Preparation/Validation 调度联动、独立 QA Worktree 评审闭环、租约心跳与超时强杀、重启期孤儿进程 `SIGTERM -> SIGKILL` 崩溃恢复、`DaemonClient`、`MockAdapter` / `ShellAdapter` / `CliAgentAdapter`）
   - 命令行层 `@issueq/cli`（`init` / `status` / `daemon` / `task`（含 `dep` / `prepare` / `validate`） / `scheduler` / `snapshot` / `artifact` / `run`（含 `wait`） / `qa` / `event`，支持自动拉起后台 Daemon、运行期 RPC 写路由与 `--json` 结构化输出）
-  - 跨 Harness Skills（`skills/issueq-planner`、`skills/issueq-preparation`、`skills/issueq-worker`、`skills/issueq-review`）
+  - 跨 Harness Skills（`skills/issueq-planner`、`skills/issueq-preparation`、`skills/issueq-worker`、`skills/issueq-review`、`skills/issueq-repair`、`skills/issueq-integrate`）
 - **已交付的后续里程碑（详见 `RELEASE_NOTE.md`）**：
   - Milestone 3：自动 QA/Repair 与下游结果版本保护；Milestone 4：安全集成与交付；Milestone 5：Artifact DAG 与局部重算，测量先于动态推测优化。
 
-本地 Tag `0.5` 已覆盖 Milestone 3–5 与 B1–B3：默认关闭的自动 QA/Repair 和结果版本保护；独立 Integration 队列、隔离候选 CI、精确审批与 receipt-backed CAS 交付；不可变 Artifact DAG 和实际局部重准备；工作流指标、内容校验的四组子进程对照及可选有界推测。推测不承诺普遍提速或真实 LLM 收益。配置见 `docs/CONFIGURATION.md`，交付见 `docs/INTEGRATION.md`，产物见 `docs/ARTIFACTS.md`，测量与策略见 `docs/METRICS.md`、`docs/SPECULATION.md` 和 `benchmarks/README.md`。
+**0.5** 覆盖 Milestone 3–5、B1–B3 与 Review H1–H6：默认关闭的自动 QA/Repair 和结果版本保护；独立 Integration 队列、隔离候选 CI、精确审批与 receipt-backed CAS 交付；不可变 Artifact DAG 和实际局部重准备；工作流指标、内容校验的四组子进程对照及可选有界推测。推测不承诺普遍提速或真实 LLM 收益。配置见 `docs/CONFIGURATION.md`，交付见 `docs/INTEGRATION.md`，产物见 `docs/ARTIFACTS.md`，测量与策略见 `docs/METRICS.md`、`docs/SPECULATION.md` 和 `benchmarks/README.md`。
 
-开发分支随后完成 Review H1–H6，包括输出 / 恢复 / 写屏障加固、热路径与启动新鲜性、强类型 RPC / 共享发现，以及不推进游标的 `event.wait` 与高效 `run wait`（见 `docs/RPC.md`）。69 个测试文件 / 369 个用例、覆盖率与真实 Harness release 门禁通过；这些检查点未创建新 Tag 或远程发布。`TODO.md` 仅保留按需生态封装。
+本版本同时完成输出 / 恢复 / 写屏障加固、热路径与启动新鲜性、强类型 RPC / 共享发现，以及不推进游标的 `event.wait` 与高效 `run wait`（见 `docs/RPC.md`）。69 个测试文件 / 369 个用例、覆盖率与 OpenCode / DeepSeek Harness 真实 release 门禁通过。`TODO.md` 仅保留按需生态封装。
 
 ---
 
@@ -37,7 +37,7 @@ flowchart TB
     subgraph L1["交互与指导层（薄适配层）"]
         direction LR
         CLI["@issueq/cli<br/>status · task dep/prepare/validate<br/>scheduler · snapshot · artifact · TTY / --json"]
-        Skills["skills/*/SKILL.md<br/>Planner · Preparation · Worker · Review"]
+        Skills["skills/*/SKILL.md<br/>Planner · Preparation · Worker · Review · Repair · Integrate"]
         Future["后续规划扩展<br/>@issueq/mcp · @issueq/dsh-plugin · Harness Hooks"]
     end
 
@@ -89,7 +89,7 @@ flowchart TB
 | `packages/git` (`@issueq/git`) | 无 shell 拼接的 Git 基础操作与独立 Worktree 管理（`.issueq/worktrees/`） |
 | `packages/runtime` (`@issueq/runtime`) | 后台常驻 `SupervisorDaemon`、Unix Socket JSON-RPC Server、`DaemonClient` 与 `AgentAdapter` 体系 |
 | `packages/cli` (`@issueq/cli`) | `issueq` 命令行入口、后台 Daemon 自动拉起、TTY 与 `--json` 输出渲染 |
-| `skills/` | 跨 Harness 工作方法规范（`issueq-planner`、`issueq-preparation`、`issueq-worker`、`issueq-review`） |
+| `skills/` | 跨 Harness 工作方法规范（`issueq-planner`、`issueq-preparation`、`issueq-worker`、`issueq-review`、`issueq-repair`、`issueq-integrate`） |
 
 ### 目标仓库状态目录（`.issueq/`）
 
@@ -113,7 +113,7 @@ flowchart TB
 ### 环境要求
 
 - Node.js `>= 22`
-- 0.4 受验证平台为 Linux；macOS / Windows 的限制见 `docs/TESTING.md`
+- 0.5 受验证平台为 Linux；macOS / Windows 的限制见 `docs/TESTING.md`
 - pnpm（workspace 配置已允许 `better-sqlite3` 与 `esbuild` 原生构建）
 
 ### 安装、编译与测试
