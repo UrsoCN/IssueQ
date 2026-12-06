@@ -5,3 +5,5 @@ export * from "./scheduler-loop.js";
 export * from "./supervisor.js";
 export * from "./maintenance.js";
 export * from "./daemon-discovery.js";
+export * from "./event-wait.js";
+export * from "./run-wait.js";

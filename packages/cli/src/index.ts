@@ -4,7 +4,6 @@ import {
   IssueQService,
   IssueQueue,
   ResourceScoreboard,
-  isTerminalAgentRunStatus,
   resolveActiveSocketPath,
 } from "@issueq/core";
 import {
@@ -40,7 +39,7 @@ import {
   type WorkflowInitOutput,
   type WorkflowStatusOutput,
 } from "@issueq/protocol";
-import { DaemonClient, SupervisorDaemon, getStorageStatus, refreshWorktreeAccounting } from "@issueq/runtime";
+import { DaemonClient, SupervisorDaemon, getStorageStatus, refreshWorktreeAccounting, waitForRun } from "@issueq/runtime";
 import {
   detectWorkspaceRoot,
   ensureDaemonRunning,
@@ -861,7 +860,7 @@ export function createProgram(): Command {
     .option("--timeout <ms>", "Maximum wait time in milliseconds", (v) => Number(v))
     .option(
       "--interval <ms>",
-      "Polling interval in milliseconds",
+      "Offline polling/reconnect interval in milliseconds",
       (v) => Number(v),
       150,
     )
@@ -881,36 +880,7 @@ export function createProgram(): Command {
             pollIntervalMs: cmdOpts.interval,
           });
 
-          const deadline =
-            input.timeoutMs !== undefined ? Date.now() + input.timeoutMs : null;
-
-          const fetchRun = async (): Promise<AgentRunRecord> => {
-            const client = await getRunningDaemonClient(repoRoot);
-            if (client) {
-              return client.call("run.status", {
-                runId: input.runId,
-              });
-            }
-            const service = IssueQService.open(repoRoot, { readonly: true });
-            try {
-              return service.getRun(input.runId);
-            } finally {
-              service.close();
-            }
-          };
-
-          let record = await fetchRun();
-          while (!isTerminalAgentRunStatus(record.status)) {
-            if (deadline !== null && Date.now() >= deadline) {
-              throw new IssueQError(
-                "TIMEOUT",
-                `Timed out after ${input.timeoutMs}ms waiting for run ${input.runId} (status=${record.status})`,
-                { runId: input.runId, status: record.status },
-              );
-            }
-            await new Promise((r) => setTimeout(r, input.pollIntervalMs));
-            record = await fetchRun();
-          }
+          const record = await waitForRun(repoRoot, input);
 
           printSuccess(
             record,

@@ -30,7 +30,27 @@ function rowToEvent(row: EventRow): EventRecord {
 }
 
 export class EventStore {
+  private readonly listeners = new Set<() => void>();
+  private notificationPending = false;
   constructor(private readonly db: IssueQDatabase) {}
+
+  /** A coalesced hint after synchronous transactions unwind, never a commit receipt.
+   * Observers must reread committed rows; rollback and peer writes require rechecking. */
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  private notify(): void {
+    if (!this.listeners.size || this.notificationPending) return;
+    this.notificationPending = true;
+    queueMicrotask(() => {
+      this.notificationPending = false;
+      for (const listener of [...this.listeners]) {
+        try { listener(); } catch { /* Observer failures cannot alter the committed mutation. */ }
+      }
+    });
+  }
 
   append(input: AppendEventInput): EventRecord {
     const now = new Date().toISOString();
@@ -61,6 +81,7 @@ export class EventStore {
         now,
       );
 
+    this.notify();
     return {
       seq: Number(info.lastInsertRowid),
       type: input.type,
@@ -76,6 +97,19 @@ export class EventStore {
       .prepare("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events")
       .get() as { max_seq: number };
     return row.max_seq;
+  }
+
+  /** Read an immutable high-water interval; filtered pages never skip later matches. */
+  readMatching(options: { since: number; limit: number; types?: readonly EventType[]; entityType?: string; entityId?: string }): { events: EventRecord[]; lastSeq: number } {
+    const highWater = this.getLatestSeq();
+    const conditions = ["seq > ?", "seq <= ?"];
+    const values: Array<string | number> = [options.since, highWater];
+    if (options.types?.length) { conditions.push(`type IN (${options.types.map(() => "?").join(",")})`); values.push(...options.types); }
+    if (options.entityType !== undefined) { conditions.push("entity_type = ?"); values.push(options.entityType); }
+    if (options.entityId !== undefined) { conditions.push("entity_id = ?"); values.push(options.entityId); }
+    const rows = this.db.prepare(`SELECT seq, type, entity_type, entity_id, payload_json, created_at FROM events WHERE ${conditions.join(" AND ")} ORDER BY seq ASC LIMIT ?`)
+      .all(...values, options.limit) as EventRow[];
+    return { events: rows.map(rowToEvent), lastSeq: rows.length === options.limit ? rows[rows.length - 1]!.seq : Math.max(options.since, highWater) };
   }
 
   getCursor(cursorName: string): number {

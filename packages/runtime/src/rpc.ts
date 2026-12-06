@@ -25,7 +25,8 @@ export class DaemonClient {
 
   async call<M extends RpcMethod>(method: M, ...args: RpcCallArgs<NoInfer<M>>): Promise<RpcOutput<M>> {
     const input = parseRpcInput(method, args[0]);
-    return parseRpcOutput(method, await this.callRaw(method, input, args[1]));
+    const timeoutMs = args[1] ?? (method === "event.wait" ? (input as { timeoutMs: number }).timeoutMs + 1500 : undefined);
+    return parseRpcOutput(method, await this.callRaw(method, input, timeoutMs));
   }
 
   /** Explicit untyped transport for experimental peers and wire-level diagnostics. */

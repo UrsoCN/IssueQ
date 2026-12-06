@@ -29,6 +29,7 @@ import {
   type RpcHandlers,
   type RpcMethod,
   type RpcOutput,
+  type RpcContext,
   JsonRpcRequestSchema,
   PreparationReportSchema,
   ReprepareInputManifestSchema,
@@ -74,6 +75,7 @@ import { SchedulerLoop } from "./scheduler-loop.js";
 import { prepareActionInput, verifyActionArtifacts } from "./action-input.js";
 import { collectGarbage, getStorageStatus, refreshWorktreeAccounting } from "./maintenance.js";
 import { IntegrationCoordinator } from "./integration.js";
+import { EventWaiter } from "./event-wait.js";
 import type { IntegrationRecord } from "@issueq/protocol";
 
 export interface SupervisorSchedulerOptions {
@@ -143,9 +145,11 @@ export class SupervisorDaemon {
   private readonly rpcMutations = new Set<Promise<unknown>>();
   private watchdogPromise: Promise<void> | null = null;
   private readonly integrationCoordinator: IntegrationCoordinator;
+  private readonly eventWaiter: EventWaiter;
 
   constructor(options: SupervisorOptions) {
     this.service = IssueQService.open(options.repoRoot);
+    this.eventWaiter = new EventWaiter(this.service.events);
     const config = this.service.loadConfig();
     this.service.setRuntimeConfig(config);
     this.speculativeBudgetOverride = options.scheduler?.speculativeBudget;
@@ -265,7 +269,8 @@ export class SupervisorDaemon {
       this.server = net.createServer((socket) => {
         if (this.stopping) { socket.destroy(); return; }
         this.sockets.add(socket);
-        socket.on("close", () => this.sockets.delete(socket));
+        const cancellation = new AbortController();
+        socket.on("close", () => { this.sockets.delete(socket); cancellation.abort(); });
         socket.setEncoding("utf8");
         // A client may time out after launch was accepted; its disconnect must not crash the daemon.
         socket.on("error", () => socket.destroy());
@@ -280,7 +285,7 @@ export class SupervisorDaemon {
             const line = frame.trim();
             buffer = buffer.slice(newlineIdx + 1);
             if (line) {
-              void this.handleLine(line).then((resp) => {
+              void this.handleLine(line, { signal: cancellation.signal }).then((resp) => {
                 if (!socket.destroyed) {
                   socket.write(JSON.stringify(resp) + "\n");
                 }
@@ -319,6 +324,7 @@ export class SupervisorDaemon {
   async stop(): Promise<void> {
     if (this.stopping) return;
     this.stopping = true;
+    this.eventWaiter.close();
 
     this.schedulerLoop.stop();
     // A rejected / never-started instance does not own shared Run or filesystem state.
@@ -698,12 +704,12 @@ export class SupervisorDaemon {
     };
   }
 
-  private async handleLine(line: string): Promise<JsonRpcResponse> {
+  private async handleLine(line: string, context?: RpcContext): Promise<JsonRpcResponse> {
     let id: string | number | null = null;
     try {
       const parsed = JsonRpcRequestSchema.parse(JSON.parse(line));
       id = parsed.id;
-      const result = await this.dispatch(parsed.method, parsed.params);
+      const result = await this.dispatch(parsed.method, parsed.params, context);
       return { jsonrpc: "2.0", id, result };
     } catch (err) {
       const normalized = toIssueQError(err);
@@ -723,11 +729,11 @@ export class SupervisorDaemon {
     }
   }
 
-  private dispatch(method: string, params: unknown): Promise<unknown> {
+  private dispatch(method: string, params: unknown, context?: RpcContext): Promise<unknown> {
     if (!isRpcMethod(method)) return Promise.reject(new IssueQError("INVALID_INPUT", `Unknown RPC method: ${method}`));
     const readonly = RPC_METHODS[method].readonly;
     if (!readonly && this.maintenanceRunning) return Promise.reject(new IssueQError("RESOURCE_LIMIT", "Maintenance or delivery is applying; retry after mutation barrier"));
-    const promise = this.dispatchMethod(method, params);
+    const promise = this.dispatchMethod(method, params, context);
     if (!readonly) {
       this.rpcMutations.add(promise);
       void promise.finally(() => this.rpcMutations.delete(promise)).catch(() => {});
@@ -844,11 +850,12 @@ export class SupervisorDaemon {
       void this.integrationCoordinator.drain(); return approved;
     },
     "event.read": input => this.service.readEvents(input),
+    "event.wait": (input, context) => this.eventWaiter.wait(input, context?.signal),
   };
 
-  private async dispatchMethod<M extends RpcMethod>(method: M, params: unknown): Promise<RpcOutput<M>> {
+  private async dispatchMethod<M extends RpcMethod>(method: M, params: unknown, context?: RpcContext): Promise<RpcOutput<M>> {
     const input = parseRpcInput(method, params);
-    const result = await this.rpcHandlers[method](input);
+    const result = await this.rpcHandlers[method](input, context);
     return parseRpcOutput(method, result);
   }
 

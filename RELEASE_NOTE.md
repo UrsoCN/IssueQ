@@ -2,6 +2,14 @@
 
 本文档归档已完成的里程碑；未完成工作仅保留在 `TODO.md`。版本与 Tag 规则见 `README.md` 与 `AGENTS.md`。
 
+## 未发布 — Review H6 只读事件等待与客户端接入（2026-12-06）
+
+- **有界事件等待**：`event.wait` 支持类型 / 实体过滤、分页、固定命名游标起点及 0–30 秒超时；不创建 / 推进持久化游标。首读前注册、事务后合并通知和已提交数据重读避免丢失唤醒 / 回滚泄漏，100ms 兜底其他 SQLite Writer，序号不变不逐观察者重扫；最多 256 个等待，断连 / 停机释放监听和计时器，不占写屏障。
+- **共用 Run 等待**：Runtime `waitForRun` 接入 CLI，在线初次发现后等待终结事件并只读查询状态，消除每轮双 RPC；离线终态立即返回，断连回退，不自动启动 daemon 或因等待超时取消 Worker。Typed Client 为长轮询留传输余量，`--interval` 控制离线轮询 / 重连；架构文档撤下未实现的流式订阅声明，完整语义见 `docs/RPC.md`。
+- **验收**：新增 17 个回归，69 文件 / 369 用例、build / typecheck / lint / 覆盖率及 release 门禁（OpenCode / DeepSeek Harness 真实 Coding → QA）通过。H1–H6 全部归档，TODO 仅保留按需生态封装；未创建 Tag 或执行远程操作。
+
+---
+
 ## 未发布 — Review H5 共用 RPC 与启动发现（2026-12-06）
 
 - **端到端契约**：统一 `RPC_METHODS` 输入 / 输出 / readonly，强类型 handler 全覆盖，Client 推导类型且双端校验；旧 `<TResult>` 调用迁移，实验 wire 使用显式 `callRaw`。补齐只读 Runs / Prep / Integration prerequisites 查询，维护期间可用，不推进事件；tick 返回完成后的状态。

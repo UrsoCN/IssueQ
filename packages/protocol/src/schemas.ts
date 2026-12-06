@@ -452,6 +452,20 @@ export const EventReadOutputSchema = z.object({
 });
 export type EventReadOutput = z.infer<typeof EventReadOutputSchema>;
 
+export const EventWaitInputSchema = z.object({
+  since: z.number().int().safe().nonnegative().optional(),
+  cursor: z.string().min(1).max(128).optional(),
+  types: z.array(EventTypeSchema).min(1).max(64).optional(),
+  entityType: z.string().min(1).max(128).optional(),
+  entityId: z.string().min(1).max(256).optional(),
+  limit: z.number().int().min(1).max(500).default(50),
+  timeoutMs: z.number().int().min(0).max(30_000).default(30_000),
+}).strict();
+export type EventWaitInput = z.input<typeof EventWaitInputSchema>;
+export type ParsedEventWaitInput = z.output<typeof EventWaitInputSchema>;
+export const EventWaitOutputSchema = EventReadOutputSchema.extend({ timedOut: z.boolean() });
+export type EventWaitOutput = z.infer<typeof EventWaitOutputSchema>;
+
 // --- Resource Scoreboard ---
 
 export const RoleSlotSnapshotSchema = z.object({

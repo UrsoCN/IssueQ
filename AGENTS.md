@@ -8,9 +8,9 @@ IssueQ is a local-first, cross-harness, asynchronous out-of-order multi-agent ex
 
 Refer to `DESIGN.md` for the full architecture specification, `TODO.md` for current milestone progress, and `docs/面向Coding_Agent的异步乱序多Agent执行引擎.md` for the original conceptual design.
 
-## Current Status (0.5 baseline / Core Review In Progress)
+## Current Status (0.5 baseline / Core Review Complete)
 
-The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order task scheduler)**, **Phase 2 (two-phase Preparation/Action & RCU Snapshot)**, opt-in automatic QA/Repair, safe local integration and immutable Artifact DAG / selective reprepare across 5 TypeScript workspace packages and 6 `SKILL.md` guides. The 0.4 release passed 35 Vitest suites / 166 tests; development passes 66 suites / 352 tests and coverage gates. Milestone 3–5 and B1–B3 are included in the reachable local Tag `0.5`; H1–H5 are later development checkpoints, not a new tag or remote publication.
+The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order task scheduler)**, **Phase 2 (two-phase Preparation/Action & RCU Snapshot)**, opt-in automatic QA/Repair, safe local integration and immutable Artifact DAG / selective reprepare across 5 TypeScript workspace packages and 6 `SKILL.md` guides. The 0.4 release passed 35 Vitest suites / 166 tests; development passes 69 suites / 369 tests and coverage gates. Milestone 3–5 and B1–B3 are included in the reachable local Tag `0.5`; H1–H6 are later development checkpoints, not a new tag or remote publication. TODO now contains only opt-in ecosystem adapters.
 
 - **Implemented (Milestone 0 — Tag `0.1`)**:
   - Zod protocol schemas, error/exit codes, QA report & CLI adapter config schemas (`@issueq/protocol`).
@@ -42,6 +42,8 @@ The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order 
 - **Review H4 complete, unreleased**: scalar Snapshot pin/release and single fresh Prep Git capture avoid redundant manifest work; reconciliation shares per-pass graph data and batched result Runs without caching graph contents across ticks. Same-value samples avoid writer transactions, configuration/schema caches track file and peer-DDL changes without leaking rollback state, and storage byte scans share a one-second TTL while capacity stays current. Startup rereads Task/Repair inputs and rejects blocked activation; prompt adapters receive Prep/Reprepare guidance, command adapters preserve executable instructions. Remaining Review work is H5–H6.
 
 - **Review H5 complete, unreleased**: `RPC_METHODS` owns input/output/readonly contracts, `DaemonClient.call` infers results and validates both ends, and `callRaw` is explicit unknown-result transport. Runtime shares canonical-root daemon discovery/startup with a caller-provided cooperative launcher and overall deadline; existing PID Socket metadata remains authoritative. Read-only `run.list`, `task.preparation.get`, and `integration.prerequisites` are available. See `docs/RPC.md`; H6 remains in TODO.
+
+- **Review H6 complete, unreleased**: `event.wait` is a read-only, bounded catalog method with fixed cursor sampling, type/entity filters, safe high-water pagination and disconnect/shutdown cleanup. `EventStore.subscribe` emits coalesced hints only; Runtime rereads committed rows and polls peer writers at 100ms while waiting, without joining mutation drains. `waitForRun` shares event-backed online and readonly offline waiting with CLI; wait timeouts never cancel Workers or start a daemon. See `docs/RPC.md` for limits and consumption semantics.
 
 ## Common Commands
 

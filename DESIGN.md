@@ -138,8 +138,9 @@ flowchart TD
 
 CLI 天然是拉模式，但为了同时兼容当前 CLI + Hooks 与未来的 MCP Notifications / 插件事件总线，引擎统一暴露**基于单调递增序号 `seq` 的事件流**：
 
-- **CLI / Hooks（拉模式）**：`issueq event read --cursor <name> --limit 50 --json`，支持持久化命名游标（如 `main-agent`），保证不漏读、不重读。Harness 可在 Hook（如对话空闲/工具后置钩子）中拉取高优事件（如 `QA_FAILED`、`INTEGRATION_CONFLICT`）注入上下文。
-- **MCP / dsh-plugin（推模式）**：通过同一个 Unix Socket 订阅 `events.subscribe(sinceSeq)` 流，直接转成 MCP notification 或插件事件回调。
+- **CLI / Hooks（拉模式）**：`issueq event read --cursor <name> --limit 50 --json` 支持持久化命名游标，默认推进读取位置，消费失败时须考虑重放；Harness 可将 `QA_FAILED` / `INTEGRATION_CONFLICT` 注入上下文。CLI `run wait` 已使用只读 `event.wait`，在线等待 Run 终结事件，离线读持久化状态，不自动启动 daemon。
+- **共用等待底座（Review H6）**：Unix Socket RPC `event.wait({ since, cursor, types, entityType, entityId, limit, timeoutMs })` 以不超过 30 秒的长轮询返回事件 / 高水位；首读前注册，通知后重读已提交数据，100ms 兜底其他 SQLite Writer。过滤分页不跳过后续匹配，cursor 只采样、不推进；断连 / 停机取消，不进入 RPC 写屏障，最多 256 个等待。完整语义见 `docs/RPC.md`。
+- **MCP / dsh-plugin（未来薄封装）**：循环调用同一 `event.wait` 后转换为 notification / 插件回调；首版并未提供独立的 `events.subscribe` 流式 RPC，消费端自管 seq / 重放和授权边界。
 
 ### 3.3 仓库本地工作区布局
 

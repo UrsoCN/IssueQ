@@ -8,6 +8,7 @@ function assertRpcTypes(client: DaemonClient) {
   expectTypeOf(client.call("run.list", { role: "coding" })).toEqualTypeOf<Promise<AgentRunRecord[]>>();
   expectTypeOf(client.call("task.preparation.get", { taskId: "T" })).toEqualTypeOf<Promise<RpcOutput<"task.preparation.get">>>();
   expectTypeOf(client.callRaw("experimental.method")).toEqualTypeOf<Promise<unknown>>();
+  expectTypeOf(client.call("event.wait", { types: ["QA_FAILED"], timeoutMs: 100 })).toEqualTypeOf<Promise<RpcOutput<"event.wait">>>();
   // @ts-expect-error Unknown methods require explicit raw transport.
   client.call("unknown.method");
   // @ts-expect-error Required method input cannot be omitted.
@@ -18,6 +19,8 @@ function assertRpcTypes(client: DaemonClient) {
   client.call("daemon.status", { unexpected: true });
   // @ts-expect-error Domain enum values are not arbitrary strings.
   client.call("run.list", { role: "unknown" });
+  // @ts-expect-error Waiting is always read-only and cannot advance a cursor.
+  client.call("event.wait", { advanceCursor: true });
   // @ts-expect-error Callers cannot declare an arbitrary result type.
   client.call<{ unchecked: true }>("daemon.status");
 }

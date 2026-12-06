@@ -73,6 +73,17 @@ describe("RPC transport reliability", () => {
     expect(await client.callRaw("daemon.status")).toEqual({ running: true });
   });
 
+  it("gives long event waits their server timeout plus transport headroom", async () => {
+    const client = new DaemonClient("unused.sock");
+    const raw = vi.spyOn(client, "callRaw").mockResolvedValue({ events: [], lastSeq: 0, cursor: null, timedOut: true });
+    try {
+      await client.call("event.wait", { timeoutMs: 30_000 });
+      expect(raw.mock.calls[0]?.[2]).toBe(31_500);
+      await client.call("event.wait", { timeoutMs: 30_000 }, 2000);
+      expect(raw.mock.calls[1]?.[2]).toBe(2000);
+    } finally { raw.mockRestore(); }
+  });
+
   it("decodes split request UTF-8 and accepts several frames on a connection", async () => {
     const supervisor = await daemon();
     const socket = net.createConnection(supervisor.socketPath);

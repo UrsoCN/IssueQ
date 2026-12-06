@@ -35,3 +35,24 @@ const client = await ensureDaemonRunning(repoRoot, {
 失败 / 超时后移除共享尝试，允许重试。超时会 abort 启动信号，launcher 应协作停止后续启动步骤；不能强行取消任意 Promise，也不会杀死已启动或晚到的 daemon。后续尝试先探测现有 daemon；不配合 signal 的 launcher 仍可能晚到，singleton lock 保证只有一个 owner。Client 退出 / RPC 超时不撤销已认领的 Worker。
 
 后续 MCP / Hooks / 插件仅做薄封装。Catalog 的 readonly 是内部写屏障分类，不是用户授权策略；自动注册 Tool 仍须显式限制写操作，不能把查询能力或审批审计标签当作额外执行授权。
+
+## 只读事件等待与 Run 等待
+
+```ts
+const page = await client.call("event.wait", {
+  since: lastSeq,
+  types: ["QA_FAILED", "INTEGRATION_CONFLICT"],
+  timeoutMs: 30_000,
+});
+lastSeq = page.lastSeq;
+```
+
+`event.wait` 可按 types / entityType / entityId 过滤，limit 默认 50、上限 500；timeoutMs 默认 30000，范围 0–30000，0 为即时查询。它返回 `{ events, lastSeq, cursor, timedOut }`，有匹配事件时立即返回，无匹配事件才等待 / 超时。显式 since 优先于 cursor；否则在请求开始时只读采样命名游标（缺失视为 0），不会创建 / 推进持久化游标，等待期间其他调用推进同名游标也不会改变本次起点。消费方在下一次调用使用 lastSeq，处理失败时保留原 since 以重放；查询本身不承诺消费恰好一次。
+
+每页固定读取到已采样的高水位。达到 limit 时 lastSeq 停在最后返回事件，避免跳过后续匹配；不足 limit 时可推进至已扫描的高水位，包括被过滤掉的事件。未来 since 不向后退，cursor 字段只是传回名称。超时不是错误，返回空 events 和 timedOut=true。
+
+Supervisor 在首读前注册观察者，以事务结束后的合并通知唤醒；通知只作提示，始终重读 SQLite，所以回滚不能发布事件。其他连接 / 进程的写入由 100ms 轮询兜底；事件序号不变时不反复逐观察者扫描。最多 256 个并发等待，超额返回 RESOURCE_LIMIT；断连 / 停机取消等待、移除监听并清理计时器。长轮询不进入 RPC 写链，不阻塞维护 / delivery 的排空，写屏障期间也可用。
+
+Typed Client 默认给 `event.wait` 的传输期限留出服务器等待时间 + 1500ms；显式传输 timeout 仍优先。断连和传输超时返回 DAEMON_UNAVAILABLE，不隐式确认 / 丢弃事件。
+
+Runtime 的 `waitForRun(repoRoot, { runId, timeoutMs?, pollIntervalMs? })` 为 CLI `run wait` 和后续适配器共用。在线仅初次探测 daemon，然后等待该 Run 的终结事件，状态从本地只读数据库读取；不再每轮双 RPC。daemon 不可用时继续离线轮询 / 重试发现，不自动启动；终态 Run 离线立即返回。`--interval` 保持 20–10000ms 范围，现在控制离线轮询 / 重连，不延迟在线完成事件。等待超时返回 TIMEOUT，只结束等待，不取消 Worker。

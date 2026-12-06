@@ -54,6 +54,7 @@ export const RPC_METHODS = Object.freeze({
   "integration.prerequisites": contract(schemas.IntegrationGetInputSchema, schemas.IntegrationPrerequisitesOutputSchema, true),
   // Cursor-bearing reads may advance durable state; event.wait is separately read-only.
   "event.read": contract(schemas.EventReadInputSchema.default({}), schemas.EventReadOutputSchema, false),
+  "event.wait": contract(schemas.EventWaitInputSchema.default({}), schemas.EventWaitOutputSchema, true),
 });
 
 export type RpcMethod = keyof typeof RPC_METHODS;
@@ -61,7 +62,8 @@ type StrictEmpty<I> = I extends object ? keyof I extends never ? Record<string, 
 export type RpcInput<M extends RpcMethod> = StrictEmpty<z.input<(typeof RPC_METHODS)[M]["inputSchema"]>>;
 export type RpcParsedInput<M extends RpcMethod> = z.output<(typeof RPC_METHODS)[M]["inputSchema"]>;
 export type RpcOutput<M extends RpcMethod> = z.output<(typeof RPC_METHODS)[M]["outputSchema"]>;
-export type RpcHandlers = { [M in RpcMethod]: (input: RpcParsedInput<M>) => RpcOutput<M> | Promise<RpcOutput<M>> };
+export interface RpcContext { signal?: AbortSignal }
+export type RpcHandlers = { [M in RpcMethod]: (input: RpcParsedInput<M>, context?: RpcContext) => RpcOutput<M> | Promise<RpcOutput<M>> };
 export type RpcCallArgs<M extends RpcMethod> = {} extends RpcInput<M> ? [params?: RpcInput<M>, timeoutMs?: number] : [params: RpcInput<M>, timeoutMs?: number];
 
 export function isRpcMethod(method: string): method is RpcMethod {

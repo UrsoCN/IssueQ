@@ -21,10 +21,12 @@ IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU
   - 运行时层 `@issueq/runtime`（`SupervisorDaemon` 单例锁、Unix Domain Socket JSON-RPC 服务、事件驱动 + 周期 Tick `SchedulerLoop`、自动 RCU Snapshot 发布与两阶段 Preparation/Validation 调度联动、独立 QA Worktree 评审闭环、租约心跳与超时强杀、重启期孤儿进程 `SIGTERM -> SIGKILL` 崩溃恢复、`DaemonClient`、`MockAdapter` / `ShellAdapter` / `CliAgentAdapter`）
   - 命令行层 `@issueq/cli`（`init` / `status` / `daemon` / `task`（含 `dep` / `prepare` / `validate`） / `scheduler` / `snapshot` / `artifact` / `run`（含 `wait`） / `qa` / `event`，支持自动拉起后台 Daemon、运行期 RPC 写路由与 `--json` 结构化输出）
   - 跨 Harness Skills（`skills/issueq-planner`、`skills/issueq-preparation`、`skills/issueq-worker`、`skills/issueq-review`）
-- **实施顺序（详见 `TODO.md`）**：
+- **已交付的后续里程碑（详见 `RELEASE_NOTE.md`）**：
   - Milestone 3：自动 QA/Repair 与下游结果版本保护；Milestone 4：安全集成与交付；Milestone 5：Artifact DAG 与局部重算，测量先于动态推测优化。
 
-开发分支已完成 Milestone 3–5：默认关闭的自动 QA/Repair、持久化缺陷 / 预算及结果版本保护；独立 Integration 队列、隔离候选 CI、精确人工审批与 receipt-backed CAS 交付；不可变 Artifact DAG、选择性失效和实际局部重准备 / Action 版本交付。B1–B3 提供 `issueq metrics --json`、内容校验的四组真实子进程对照、可选有界推测预算和过时规格取消，区分受控测量与 LLM 收益。53 个测试文件 / 258 个用例及覆盖率门禁通过，未创建新发布 Tag。配置见 `docs/CONFIGURATION.md`，交付限制见 `docs/INTEGRATION.md`，产物输入见 `docs/ARTIFACTS.md`，测量与策略见 `docs/METRICS.md`、`docs/SPECULATION.md` 和 `benchmarks/README.md`。
+本地 Tag `0.5` 已覆盖 Milestone 3–5 与 B1–B3：默认关闭的自动 QA/Repair 和结果版本保护；独立 Integration 队列、隔离候选 CI、精确审批与 receipt-backed CAS 交付；不可变 Artifact DAG 和实际局部重准备；工作流指标、内容校验的四组子进程对照及可选有界推测。推测不承诺普遍提速或真实 LLM 收益。配置见 `docs/CONFIGURATION.md`，交付见 `docs/INTEGRATION.md`，产物见 `docs/ARTIFACTS.md`，测量与策略见 `docs/METRICS.md`、`docs/SPECULATION.md` 和 `benchmarks/README.md`。
+
+开发分支随后完成 Review H1–H6，包括输出 / 恢复 / 写屏障加固、热路径与启动新鲜性、强类型 RPC / 共享发现，以及不推进游标的 `event.wait` 与高效 `run wait`（见 `docs/RPC.md`）。69 个测试文件 / 369 个用例、覆盖率与真实 Harness release 门禁通过；这些检查点未创建新 Tag 或远程发布。`TODO.md` 仅保留按需生态封装。
 
 ---
 
