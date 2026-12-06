@@ -10,7 +10,7 @@ Refer to `DESIGN.md` for the full architecture specification, `TODO.md` for curr
 
 ## Current Status (0.5 baseline / Core Review In Progress)
 
-The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order task scheduler)**, **Phase 2 (two-phase Preparation/Action & RCU Snapshot)**, opt-in automatic QA/Repair, safe local integration and immutable Artifact DAG / selective reprepare across 5 TypeScript workspace packages and 6 `SKILL.md` guides. The 0.4 release passed 35 Vitest suites / 166 tests; development passes 62 suites / 328 tests and coverage gates.
+The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order task scheduler)**, **Phase 2 (two-phase Preparation/Action & RCU Snapshot)**, opt-in automatic QA/Repair, safe local integration and immutable Artifact DAG / selective reprepare across 5 TypeScript workspace packages and 6 `SKILL.md` guides. The 0.4 release passed 35 Vitest suites / 166 tests; development passes 66 suites / 352 tests and coverage gates. Milestone 3–5 and B1–B3 are included in the reachable local Tag `0.5`; H1–H5 are later development checkpoints, not a new tag or remote publication.
 
 - **Implemented (Milestone 0 — Tag `0.1`)**:
   - Zod protocol schemas, error/exit codes, QA report & CLI adapter config schemas (`@issueq/protocol`).
@@ -40,6 +40,8 @@ The repository implements **Phase 0 (execution loop)**, **Phase 1 (out-of-order 
 - **Review H2 complete, unreleased**: targeted live-pin / observed Worktree / known Task-ref recovery skips processed history and bogus cleanup diagnostics. Migration 017 supplies lookup indexes and a trigger-maintained legacy-finalization delta; old rows are backfilled once. IMMEDIATE migration rechecks and failed-open cleanup cover real simultaneous new/0.3 openers.
 - **Review H3 complete, unreleased**: two-stage mutation exclusion drains in-flight tick/build/watchdog/launch/finalizer chains without self-waiting delivery, then freezes later projections/diagnostics/heartbeats and renews healthy leases before resuming. Read-only dependency/completion queries remain available. Prep source realpaths are contained; root-directory contract checks, terminal CI timing and fail-closed per-Worktree GC are covered.
 - **Review H4 complete, unreleased**: scalar Snapshot pin/release and single fresh Prep Git capture avoid redundant manifest work; reconciliation shares per-pass graph data and batched result Runs without caching graph contents across ticks. Same-value samples avoid writer transactions, configuration/schema caches track file and peer-DDL changes without leaking rollback state, and storage byte scans share a one-second TTL while capacity stays current. Startup rereads Task/Repair inputs and rejects blocked activation; prompt adapters receive Prep/Reprepare guidance, command adapters preserve executable instructions. Remaining Review work is H5–H6.
+
+- **Review H5 complete, unreleased**: `RPC_METHODS` owns input/output/readonly contracts, `DaemonClient.call` infers results and validates both ends, and `callRaw` is explicit unknown-result transport. Runtime shares canonical-root daemon discovery/startup with a caller-provided cooperative launcher and overall deadline; existing PID Socket metadata remains authoritative. Read-only `run.list`, `task.preparation.get`, and `integration.prerequisites` are available. See `docs/RPC.md`; H6 remains in TODO.
 
 ## Common Commands
 

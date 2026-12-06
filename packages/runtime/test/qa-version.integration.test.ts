@@ -42,7 +42,7 @@ async function fixture(oldVerdict = "FAILED") {
   scope.defer(() => supervisor.stop());
   await supervisor.start();
   const client = DaemonClient.forRepo(repo);
-  const submit = (targetCommit: string) => client.call<QaSubmitOutput>("qa.submit", { taskId: "A", targetCommit });
+  const submit = (targetCommit: string) => client.call("qa.submit", { taskId: "A", targetCommit });
   const settled = (runId: string) => waitFor(() => service.getRun(runId), (run) => run.status === "COMPLETED");
   return { service, controlled, submit, settled, current, old, client };
 }
@@ -130,7 +130,7 @@ describe("QA commit and attempt binding", () => {
   it.each([{ verdict: "PASSED", exit: 7 }, { verdict: "FAILED", exit: 0 }])("uses valid structured $verdict despite worker exit $exit", async ({ verdict, exit }) => {
     const { service, client } = await fixture();
     const instructions = `node -e 'require("node:fs").writeFileSync(process.env.ISSUEQ_QA_REPORT_PATH, JSON.stringify({verdict: "${verdict}"})); process.exit(${exit})'`;
-    const qa = await client.call<QaSubmitOutput>("qa.submit", { taskId: "A", adapter: "shell", targetCommit: "HEAD", instructions });
+    const qa = await client.call("qa.submit", { taskId: "A", adapter: "shell", targetCommit: "HEAD", instructions });
     await waitFor(() => service.getQARun(qa.qaRun.id), (record) => record.status === verdict);
     expect(service.getTask("A").status).toBe(verdict === "PASSED" ? "QA_PASSED" : "QA_FAILED");
     expect(service.getRun(qa.agentRun.id).status).toBe(exit === 0 ? "COMPLETED" : "FAILED");

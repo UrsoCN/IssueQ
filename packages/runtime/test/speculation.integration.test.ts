@@ -37,14 +37,14 @@ describe("obsolete speculative preparation cleanup", () => {
     const controlled = new ControlledAdapter(); const registry = new AdapterRegistry(); registry.register(controlled);
     const supervisor = new SupervisorDaemon({ repoRoot: repo, adapters: registry, scheduler: { enabled: false } }); scope.defer(() => supervisor.stop()); await supervisor.start();
     const client = DaemonClient.forRepo(repo);
-    await client.call("scheduler.tick", { force: true });
+    await client.call("scheduler.tick");
     expect(controlled.requests).toHaveLength(1); const first = controlled.requests[0]!;
     const other = ["B", "C", "D"].find(id => id !== first.taskId)!;
     await expect(client.call("task.prepare", { taskId: other })).rejects.toMatchObject({ code: "RESOURCE_LIMIT" });
     await client.call("task.prepare", { taskId: "Mandatory" }); expect(controlled.requests).toHaveLength(2);
     config.scheduler.speculativeBudget = 0; fs.writeFileSync(service.paths.configPath, JSON.stringify(config));
-    await client.call("scheduler.tick", { force: true }); expect(service.getRun(first.runId).status).toBe("RUNNING");
-    expect((await client.call<SchedulerStateOutput>("scheduler.status")).speculation).toMatchObject({ effectiveBudget: 0, reason: "measured" });
+    await client.call("scheduler.tick"); expect(service.getRun(first.runId).status).toBe("RUNNING");
+    expect((await client.call("scheduler.status")).speculation).toMatchObject({ effectiveBudget: 0, reason: "measured" });
   });
   it("keeps an RCU reader through unrelated changes but cancels obsolete specs without retry or pause", async () => {
     const repo = await createTestGitRepo(scope, "issueq-spec-cancel-"); const { service } = scope.initWorkspace(repo);
@@ -52,12 +52,12 @@ describe("obsolete speculative preparation cleanup", () => {
     const registry = new AdapterRegistry(); registry.register(new ShellAdapter({ killGraceMs: 50 }));
     const supervisor = new SupervisorDaemon({ repoRoot: repo, adapters: registry, scheduler: { enabled: false } }); scope.defer(() => supervisor.stop()); await supervisor.start();
     const client = DaemonClient.forRepo(repo);
-    const run = await client.call<AgentRunRecord>("task.prepare", { taskId: "B", adapter: "shell", instructions: "sleep 60" });
+    const run = await client.call("task.prepare", { taskId: "B", adapter: "shell", instructions: "sleep 60" });
     expect(run.preparationSpecificationKey).toBe(service.getTaskSpecificationKey("B"));
     fs.writeFileSync(path.join(repo, "unrelated.txt"), "unrelated"); await runGit(repo, ["add", "unrelated.txt"]); await runGit(repo, ["commit", "-m", "unrelated"]);
-    await client.call("scheduler.tick", { force: true }); expect(service.getRun(run.id).status).toBe("RUNNING");
+    await client.call("scheduler.tick"); expect(service.getRun(run.id).status).toBe("RUNNING");
     await client.call("task.update", { taskId: "B", description: "new requirements" });
-    await client.call("scheduler.tick", { force: true });
+    await client.call("scheduler.tick");
     await waitFor(() => service.getRun(run.id), current => current.status === "CANCELLED");
     expect(isProcessAlive(run.pid!)).toBe(false); expect(fs.existsSync(run.worktreePath!)).toBe(false);
     expect(service.getSnapshot(run.baseSnapshotId!).refCount).toBe(0); expect(service.getTask("B")).toMatchObject({ status: "READY", retryCount: 0, automation: { paused: false } });

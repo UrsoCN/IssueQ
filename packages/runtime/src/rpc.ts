@@ -4,6 +4,11 @@ import { resolveActiveSocketPath } from "@issueq/core";
 import {
   IssueQError,
   JsonRpcResponseSchema,
+  parseRpcInput,
+  parseRpcOutput,
+  type RpcMethod,
+  type RpcOutput,
+  type RpcCallArgs,
   type JsonRpcRequest,
 } from "@issueq/protocol";
 
@@ -18,11 +23,17 @@ export class DaemonClient {
     return this.socketPath;
   }
 
-  async call<TResult = unknown>(
+  async call<M extends RpcMethod>(method: M, ...args: RpcCallArgs<NoInfer<M>>): Promise<RpcOutput<M>> {
+    const input = parseRpcInput(method, args[0]);
+    return parseRpcOutput(method, await this.callRaw(method, input, args[1]));
+  }
+
+  /** Explicit untyped transport for experimental peers and wire-level diagnostics. */
+  async callRaw(
     method: string,
     params?: unknown,
     timeoutMs = 10_000,
-  ): Promise<TResult> {
+  ): Promise<unknown> {
     const id = crypto.randomBytes(6).toString("hex");
     const request: JsonRpcRequest = {
       jsonrpc: "2.0",
@@ -31,7 +42,7 @@ export class DaemonClient {
       ...(params !== undefined ? { params } : {}),
     };
 
-    return new Promise<TResult>((resolve, reject) => {
+    return new Promise<unknown>((resolve, reject) => {
       const socket = net.createConnection({ path: this.socketPath });
       socket.setEncoding("utf8");
       let buffer = "";
@@ -49,13 +60,13 @@ export class DaemonClient {
         );
       }, timeoutMs);
 
-      const finish = (err: Error | null, value?: TResult) => {
+      const finish = (err: Error | null, value?: unknown) => {
         if (finished) return;
         finished = true;
         clearTimeout(timer);
         socket.destroy();
         if (err) reject(err);
-        else resolve(value as TResult);
+        else resolve(value);
       };
 
       socket.on("connect", () => {
@@ -77,7 +88,7 @@ export class DaemonClient {
               new IssueQError(code, parsed.error.message, parsed.error.data?.details),
             );
           } else {
-            finish(null, parsed.result as TResult);
+            finish(null, parsed.result);
           }
         } catch (err) {
           finish(

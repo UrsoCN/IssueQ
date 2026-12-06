@@ -67,8 +67,8 @@ describe("two-stage exclusive mutation drain", () => {
   it("allows a worker finalizer created while draining to settle, then freezes later completion and heartbeat writes", async () => {
     const { runtime, adapter, service, client } = await fixture();
     for (const id of ["EARLY", "LATE"]) { service.createTask({ id, title: id }); service.transitionTask(id, "BLOCKED"); }
-    const early = await client.call<AgentRunRecord>("run.spawn", { taskId: "EARLY", role: "planner", createWorktree: false });
-    const late = await client.call<AgentRunRecord>("run.spawn", { taskId: "LATE", role: "planner", createWorktree: false });
+    const early = await client.call("run.spawn", { taskId: "EARLY", role: "planner", createWorktree: false });
+    const late = await client.call("run.spawn", { taskId: "LATE", role: "planner", createWorktree: false });
     const validation = gate(); let validating = false;
     const spy = vi.spyOn(runtime, "validateReadyPreparations").mockImplementationOnce(async () => {
       validating = true; await validation.promise; return 0;
@@ -94,11 +94,11 @@ describe("two-stage exclusive mutation drain", () => {
   it("drains an already claimed Integration build without waiting for its own delivery queue", async () => {
     const { runtime, service, adapter, client, repo } = await fixture();
     service.createTask({ id: "A", title: "A" });
-    const coding = await client.call<AgentRunRecord>("run.spawn", { taskId: "A" });
+    const coding = await client.call("run.spawn", { taskId: "A" });
     fs.writeFileSync(path.join(coding.worktreePath!, "a.txt"), "a");
     await runGit(coding.worktreePath!, ["add", "a.txt"]); await runGit(coding.worktreePath!, ["commit", "-m", "a"]);
     await adapter.complete("A"); await waitFor(() => service.getRun(coding.id).status, status => status === "COMPLETED");
-    const qa = await client.call<QaSubmitOutput>("qa.submit", { taskId: "A" });
+    const qa = await client.call("qa.submit", { taskId: "A" });
     fs.writeFileSync(adapter.requests.find(req => req.runId === qa.agentRun.id)!.env!["ISSUEQ_QA_REPORT_PATH"]!, JSON.stringify({ verdict: "PASSED", summary: "ok" }));
     await adapter.complete("A", "qa"); await waitFor(() => service.getQARun(qa.qaRun.id).status, status => status === "PASSED");
     const creation = gate(); let creating = false;
@@ -106,7 +106,7 @@ describe("two-stage exclusive mutation drain", () => {
     const spy = vi.spyOn(WorktreeManager.prototype, "create").mockImplementationOnce(async function(this: WorktreeManager, options) {
       creating = true; await creation.promise; return create.call(this, options);
     }); scope.defer(() => spy.mockRestore());
-    const requested = await client.call<IntegrationRecord>("integration.request", {
+    const requested = await client.call("integration.request", {
       taskId: "A", targetRef: "refs/heads/delivery", ciCommand: [process.execPath, "-e", "process.exit(0)"] });
     await waitFor(() => creating, Boolean);
     const operation = gate(); let entered = false;
@@ -130,7 +130,7 @@ describe("two-stage exclusive mutation drain", () => {
     const done = new Promise<AgentRunResult>((_resolve, rejectResult) => { reject = rejectResult; });
     const spy = vi.spyOn(adapter, "start").mockResolvedValueOnce({ done, cancel: async () => {} });
     scope.defer(() => spy.mockRestore());
-    const run = await client.call<AgentRunRecord>("run.spawn", { taskId: "ERROR", role: "planner", createWorktree: false });
+    const run = await client.call("run.spawn", { taskId: "ERROR", role: "planner", createWorktree: false });
     const operation = gate(); let entered = false;
     const exclusive = runtime.exclusiveMutation(async () => { entered = true; await operation.promise; throw new Error("operation failed"); }).catch(error => error as Error);
     scope.defer(async () => { operation.release(); await exclusive; });
@@ -163,7 +163,7 @@ describe("two-stage exclusive mutation drain", () => {
   it("renews healthy worker leases before resuming watchdog after a long maintenance pause", async () => {
     const { runtime, service, client } = await fixture(150);
     service.createTask({ id: "T", title: "T" });
-    const run = await client.call<AgentRunRecord>("run.spawn", { taskId: "T", role: "planner", createWorktree: false });
+    const run = await client.call("run.spawn", { taskId: "T", role: "planner", createWorktree: false });
     const operation = gate(); let entered = false;
     const exclusive = runtime.exclusiveMutation(async () => { entered = true; await operation.promise; });
     scope.defer(async () => { operation.release(); await exclusive; });

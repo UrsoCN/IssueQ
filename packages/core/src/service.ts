@@ -12,6 +12,8 @@ import {
   IssueQError,
   QaListInputSchema,
   RunFinalizationSchema,
+  RunListInputSchema,
+  type RunListInput,
   QAReportSchema,
   type QAReport,
   type RunFinalization,
@@ -1111,6 +1113,16 @@ export class IssueQService {
     return rows.map(rowToAgentRun);
   }
 
+  listRuns(rawInput: RunListInput = {}): AgentRunRecord[] {
+    const input = RunListInputSchema.parse(rawInput);
+    const clauses: string[] = []; const args: Array<string | number> = [];
+    for (const [column, value] of [["task_id", input.taskId], ["role", input.role], ["status", input.status]] as const) {
+      if (value) { clauses.push(`${column} = ?`); args.push(value); }
+    }
+    return (this.db.prepare(`SELECT * FROM agent_runs ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""} ORDER BY rowid DESC LIMIT ?`)
+      .all(...args, input.limit) as AgentRunRow[]).map(rowToAgentRun);
+  }
+
   getRunByRequestKey(key: string): { run: AgentRunRecord; requestHash: string | null } | null {
     const row = this.db.prepare("SELECT * FROM agent_runs WHERE request_key = ?").get(key) as (AgentRunRow & { request_hash: string | null }) | undefined;
     return row ? { run: rowToAgentRun(row), requestHash: row.request_hash } : null;
@@ -1907,6 +1919,7 @@ export class IssueQService {
   }
 
   getTaskPreparation(taskId: string): TaskPreparationRecord | null {
+    this.getTask(taskId);
     return this.snapshots.getTaskPreparation(taskId);
   }
 

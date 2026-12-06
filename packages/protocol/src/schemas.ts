@@ -235,6 +235,12 @@ export const RunCancelInputSchema = z.object({
 });
 export type RunCancelInput = z.infer<typeof RunCancelInputSchema>;
 
+export const RunListInputSchema = z.object({
+  taskId: z.string().min(1).optional(), role: AgentRoleSchema.optional(), status: AgentRunStatusSchema.optional(),
+  limit: z.number().int().min(1).max(500).default(50),
+}).strict();
+export type RunListInput = z.input<typeof RunListInputSchema>;
+
 export const RunWaitInputSchema = z.object({
   runId: z.string().min(1),
   timeoutMs: z.number().int().min(100).max(3_600_000).optional(),
@@ -602,6 +608,12 @@ export const IntegrationRecordSchema = z.object({
   failure: z.object({ reason: z.string(), details: z.record(z.unknown()) }).nullable(), createdAt: z.string(), updatedAt: z.string(),
 });
 export type IntegrationRecord = z.infer<typeof IntegrationRecordSchema>;
+
+export const IntegrationPrerequisitesOutputSchema = z.object({
+  blockers: z.array(z.object({ taskId: z.string(), reason: z.string() })),
+  versions: z.array(z.object({ taskId: z.string(), sourceCommit: z.string(), deliveredCommit: z.string(), integrationId: z.string() })),
+});
+export type IntegrationPrerequisitesOutput = z.infer<typeof IntegrationPrerequisitesOutputSchema>;
 
 export const WorkflowStatusOutputSchema = z.object({
   integrations: z.array(IntegrationRecordSchema).optional(),

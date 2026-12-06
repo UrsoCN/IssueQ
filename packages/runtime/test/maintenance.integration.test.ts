@@ -26,15 +26,15 @@ describe("diagnostics and maintenance", () => {
     // Increase capacity for two independent retained results.
     fs.writeFileSync(service.paths.configPath, JSON.stringify({ ...service.loadConfig(), maxWorktrees: 3 }));
     for (const id of ["BAD", "GOOD"]) service.createTask({ id, title: id });
-    const bad = await client.call<AgentRunRecord>("run.spawn", { taskId: "BAD" });
+    const bad = await client.call("run.spawn", { taskId: "BAD" });
     await adapter.complete("BAD");
-    await waitFor(() => client.call<WorkflowStatusOutput>("workflow.status"), status => status.scoreboard.totalActiveRuns === 0);
-    const good = await client.call<AgentRunRecord>("run.spawn", { taskId: "GOOD" });
+    await waitFor(() => client.call("workflow.status"), status => status.scoreboard.totalActiveRuns === 0);
+    const good = await client.call("run.spawn", { taskId: "GOOD" });
     await adapter.complete("GOOD");
-    await waitFor(() => client.call<WorkflowStatusOutput>("workflow.status"), status => status.scoreboard.totalActiveRuns === 0);
+    await waitFor(() => client.call("workflow.status"), status => status.scoreboard.totalActiveRuns === 0);
     fs.writeFileSync(path.join(bad.worktreePath!, ".git"), "gitdir: /missing/issueq-corrupt-gitdir\n");
     const seq = service.events.getLatestSeq();
-    const result = await client.call<GcOutput>("gc", { apply });
+    const result = await client.call("gc", { apply });
     expect(result.protected).toContainEqual(expect.objectContaining({ target: bad.worktreePath, reason: "git_status_unavailable" }));
     expect(result.errors).toContainEqual(expect.objectContaining({ target: bad.worktreePath, message: expect.any(String) }));
     expect(result.candidates).toContainEqual(expect.objectContaining({ target: good.worktreePath }));
@@ -45,65 +45,65 @@ describe("diagnostics and maintenance", () => {
 
   it("protects artifact symlinks and commits made after captured completion", async () => {
     const { service, client, adapter } = await fixture(); service.createTask({ id: "A", title: "A" });
-    const run = await client.call<AgentRunRecord>("run.spawn", { taskId: "A" });
+    const run = await client.call("run.spawn", { taskId: "A" });
     const external = path.join(scope.tempDir("issueq-artifact-target-"), "plan.md"); fs.writeFileSync(external, "plan");
     const link = path.join(run.worktreePath!, "plan-link"); fs.symlinkSync(external, link);
     await runGit(run.worktreePath!, ["add", "plan-link"]); await runGit(run.worktreePath!, ["commit", "-m", "captured link"]);
     await adapter.complete("A");
-    await waitFor(() => client.call<WorkflowStatusOutput>("workflow.status"), status => status.scoreboard.totalActiveRuns === 0);
+    await waitFor(() => client.call("workflow.status"), status => status.scoreboard.totalActiveRuns === 0);
     service.registerArtifact({ taskId: "A", kind: "plan", contentPath: link });
-    expect((await client.call<GcOutput>("gc", {})).protected).toContainEqual(expect.objectContaining({ target: run.worktreePath, reason: "artifact_reference" }));
+    expect((await client.call("gc", {})).protected).toContainEqual(expect.objectContaining({ target: run.worktreePath, reason: "artifact_reference" }));
     service.snapshots.updateTaskArtifactsStatus("A", "DISCARDED");
     fs.writeFileSync(path.join(run.worktreePath!, "later.txt"), "user work");
     await runGit(run.worktreePath!, ["add", "later.txt"]); await runGit(run.worktreePath!, ["commit", "-m", "later user work"]);
-    expect((await client.call<GcOutput>("gc", { apply: true })).protected).toContainEqual(expect.objectContaining({ target: run.worktreePath, reason: "unrecorded_commit" }));
+    expect((await client.call("gc", { apply: true })).protected).toContainEqual(expect.objectContaining({ target: run.worktreePath, reason: "unrecorded_commit" }));
     expect(fs.existsSync(run.worktreePath!)).toBe(true);
   });
   it("persists unknown adapter and Git dispatch failures in workflow status", async () => {
     const { service, client } = await fixture("missing");
     service.createTask({ id: "A", title: "A" });
     await client.call("scheduler.tick");
-    const status = await client.call<WorkflowStatusOutput>("workflow.status");
+    const status = await client.call("workflow.status");
     expect(status.diagnostics).toContainEqual(expect.objectContaining({ taskId: "A", stage: "dispatch", code: "ADAPTER_ERROR" }));
     const spy = vi.spyOn(WorktreeManager.prototype, "create").mockRejectedValue(new Error("injected checkout failure"));
     try { await expect(client.call("run.spawn", { taskId: "A" })).rejects.toThrow("injected checkout failure"); }
     finally { spy.mockRestore(); }
-    expect((await client.call<WorkflowStatusOutput>("workflow.status")).diagnostics).toContainEqual(expect.objectContaining({ taskId: "A", stage: "startup", message: expect.stringContaining("checkout failure") }));
+    expect((await client.call("workflow.status")).diagnostics).toContainEqual(expect.objectContaining({ taskId: "A", stage: "startup", message: expect.stringContaining("checkout failure") }));
   });
 
   it("counts retained directories, enforces disk capacity and protects artifact paths during idempotent GC", async () => {
     const { service, client, adapter } = await fixture();
     service.createTask({ id: "A", title: "A" }); service.createTask({ id: "B", title: "B" });
-    const run = await client.call<AgentRunRecord>("run.spawn", { taskId: "A" });
-    const activePlan = await client.call<GcOutput>("gc", {});
+    const run = await client.call("run.spawn", { taskId: "A" });
+    const activePlan = await client.call("gc", {});
     expect(activePlan.candidates.some(item => item.target === run.worktreePath)).toBe(false);
     await adapter.complete("A");
-    await waitFor(() => client.call<WorkflowStatusOutput>("workflow.status"), status => status.scoreboard.totalActiveRuns === 0);
-    const status = await client.call<WorkflowStatusOutput>("workflow.status");
+    await waitFor(() => client.call("workflow.status"), status => status.scoreboard.totalActiveRuns === 0);
+    const status = await client.call("workflow.status");
     expect(status.storage).toMatchObject({ actualWorktrees: 1, retainedWorktrees: 1 });
     expect(status.storage.worktreeBytes).toBeGreaterThan(0);
     await expect(client.call("run.spawn", { taskId: "B" })).rejects.toMatchObject({ code: "RESOURCE_LIMIT" });
-    const plan = await client.call<GcOutput>("gc", {});
+    const plan = await client.call("gc", {});
     expect(plan.candidates).toContainEqual(expect.objectContaining({ kind: "worktree", target: run.worktreePath }));
     expect(fs.existsSync(run.worktreePath!)).toBe(true);
     const artifact = path.join(run.worktreePath!, "retained-plan.md"); fs.writeFileSync(artifact, "keep");
     service.registerArtifact({ taskId: "A", kind: "plan", contentPath: artifact });
-    expect((await client.call<GcOutput>("gc", { apply: true })).removed).not.toContain(run.worktreePath);
+    expect((await client.call("gc", { apply: true })).removed).not.toContain(run.worktreePath);
     service.snapshots.updateTaskArtifactsStatus("A", "DISCARDED");
-    expect((await client.call<GcOutput>("gc", {})).protected).toContainEqual(expect.objectContaining({ target: run.worktreePath, reason: "uncommitted_changes" }));
+    expect((await client.call("gc", {})).protected).toContainEqual(expect.objectContaining({ target: run.worktreePath, reason: "uncommitted_changes" }));
     fs.unlinkSync(artifact);
-    expect((await client.call<GcOutput>("gc", { apply: true })).removed).toContain(run.worktreePath);
+    expect((await client.call("gc", { apply: true })).removed).toContain(run.worktreePath);
     expect(fs.existsSync(run.worktreePath!)).toBe(false);
-    expect((await client.call<GcOutput>("gc", { apply: true })).removed).toEqual([]);
+    expect((await client.call("gc", { apply: true })).removed).toEqual([]);
     await client.call("run.spawn", { taskId: "B" });
   });
 
   it("keeps cleanup failures visible and never deletes a registered worktree after a failed Git removal", async () => {
     const { service, client } = await fixture(); service.createTask({ id: "A", title: "A" });
-    const run = await client.call<AgentRunRecord>("run.spawn", { taskId: "A" });
+    const run = await client.call("run.spawn", { taskId: "A" });
     const spy = vi.spyOn(WorktreeManager.prototype, "remove").mockRejectedValue(new Error("injected cleanup failure"));
     try { await client.call("run.cancel", { runId: run.id }); } finally { spy.mockRestore(); }
-    const status = await client.call<WorkflowStatusOutput>("workflow.status");
+    const status = await client.call("workflow.status");
     expect(status.diagnostics).toContainEqual(expect.objectContaining({ runId: run.id, stage: "cleanup" }));
     expect(fs.existsSync(run.worktreePath!)).toBe(true);
     await client.call("gc", { apply: true });
@@ -120,12 +120,12 @@ describe("diagnostics and maintenance", () => {
     service.createSnapshot({ gitCommit: (await getHeadCommit(repo))! });
     const run = service.createRunRecord({ taskId: "A", role: "planner", adapter: "mock", baseSnapshotId: snapshot.id });
     service.pinSnapshot(snapshot.id, run.id);
-    expect((await client.call<GcOutput>("gc", { apply: true })).removed).not.toContain(ref);
+    expect((await client.call("gc", { apply: true })).removed).not.toContain(ref);
     service.finishInterruptedRun(run.id, "CANCELLED", "done", "test");
     service.registerArtifact({ taskId: "A", kind: "plan", snapshotId: snapshot.id, contentPath: ".issueq/artifacts/retained.md" });
-    expect((await client.call<GcOutput>("gc", { apply: true })).removed).not.toContain(ref);
+    expect((await client.call("gc", { apply: true })).removed).not.toContain(ref);
     service.snapshots.updateTaskArtifactsStatus("A", "DISCARDED");
-    expect((await client.call<GcOutput>("gc", { apply: true })).removed).toContain(ref);
+    expect((await client.call("gc", { apply: true })).removed).toContain(ref);
     expect(service.getSnapshot(snapshot.id).gitCommit).toBe(snapshot.gitCommit);
   });
 });

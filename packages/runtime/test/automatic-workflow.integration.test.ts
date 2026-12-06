@@ -76,9 +76,9 @@ describe("automatic QA / Repair workflow", () => {
     expect(fs.readFileSync(path.join(downstream.workspace, "result.txt"), "utf8")).toBe("revision 2\n");
     await adapter.complete("DOWN");
     await nextWorker(adapter, "qa"); await adapter.complete("DOWN", "qa");
-    const done = await waitFor(() => client.call<TaskRecord>("task.get", { taskId: "DOWN" }), task => task.status === "QA_PASSED");
+    const done = await waitFor(() => client.call("task.get", { taskId: "DOWN" }), task => task.status === "QA_PASSED");
     expect(done).toMatchObject({ result: { valid: true }, automation: { repairAttempts: 0, qaInfraRetries: 0 } });
-    expect(await client.call<TaskRecord>("task.get", { taskId: "AUTO" })).toMatchObject({ automation: { repairAttempts: 1 } });
+    expect(await client.call("task.get", { taskId: "AUTO" })).toMatchObject({ automation: { repairAttempts: 1 } });
   });
 
   it("runs Coding -> failed QA -> Repair -> passing QA with current commits and durable defects", async () => {
@@ -88,7 +88,7 @@ describe("automatic QA / Repair workflow", () => {
     expect(firstQa.baseCommit).toBe(await getHeadCommit(firstQa.workspace));
     await client.call("scheduler.pause");
     await adapter.complete("AUTO", "qa");
-    await waitFor(() => client.call<TaskRecord>("task.get", { taskId: "AUTO" }), task => task.status === "QA_FAILED");
+    await waitFor(() => client.call("task.get", { taskId: "AUTO" }), task => task.status === "QA_FAILED");
     fs.unlinkSync(firstQa.env!["ISSUEQ_QA_REPORT_PATH"]!);
     await client.call("scheduler.start");
     const repair = await nextWorker(adapter, "repair");
@@ -101,7 +101,7 @@ describe("automatic QA / Repair workflow", () => {
     const secondQa = await nextWorker(adapter, "qa");
     expect(secondQa.baseCommit).not.toBe(firstQa.baseCommit);
     await adapter.complete("AUTO", "qa");
-    const final = await waitFor(() => client.call<TaskRecord>("task.get", { taskId: "AUTO" }), task => task.status === "QA_PASSED");
+    const final = await waitFor(() => client.call("task.get", { taskId: "AUTO" }), task => task.status === "QA_PASSED");
     expect(final).toMatchObject({ automation: { repairAttempts: 1, qaInfraRetries: 0 } });
     expect(starts.map(start => start.role)).toEqual(["coding", "qa", "repair", "qa"]);
     expect(await getHeadCommit(repo)).not.toBe(final.headCommit);
@@ -118,12 +118,12 @@ describe("automatic QA / Repair workflow", () => {
         await adapter.complete("AUTO", "repair");
       }
     }
-    const task = await waitFor(() => client.call<TaskRecord>("task.get", { taskId: "AUTO" }), task => task.status === "BLOCKED");
+    const task = await waitFor(() => client.call("task.get", { taskId: "AUTO" }), task => task.status === "BLOCKED");
     expect(task).toMatchObject({ retryCount: 0, automation: { repairAttempts: 2, blockedReason: "repair_budget_exhausted" } });
     await client.call("scheduler.tick");
     expect(starts.map(start => start.role)).toEqual(["coding", "qa", "repair", "qa", "repair", "qa"]);
     await client.call("scheduler.pause");
-    const reset = await client.call<TaskRecord>("task.automation", { taskId: "AUTO", operation: "reset" });
+    const reset = await client.call("task.automation", { taskId: "AUTO", operation: "reset" });
     expect(reset).toMatchObject({ status: "QA_FAILED", automation: { repairAttempts: 0, qaInfraRetries: 0, blockedReason: null } });
     await client.call("scheduler.start");
     await nextWorker(adapter, "repair");
@@ -134,14 +134,14 @@ describe("automatic QA / Repair workflow", () => {
     await adapter.complete("AUTO");
     await nextWorker(adapter, "qa");
     await adapter.complete("AUTO", "qa");
-    await waitFor(() => client.call<QARunRecord[]>("qa.list", { taskId: "AUTO" }), runs => runs.length === 1 && runs[0]!.status === "INCONCLUSIVE");
+    await waitFor(() => client.call("qa.list", { taskId: "AUTO" }), runs => runs.length === 1 && runs[0]!.status === "INCONCLUSIVE");
     await client.call("scheduler.tick");
     expect(starts.filter(start => start.role === "qa")).toHaveLength(1);
     for (let retry = 0; retry < 2; retry++) {
       await nextWorker(adapter, "qa");
       await adapter.complete("AUTO", "qa");
     }
-    const task = await waitFor(() => client.call<TaskRecord>("task.get", { taskId: "AUTO" }), task => task.status === "BLOCKED");
+    const task = await waitFor(() => client.call("task.get", { taskId: "AUTO" }), task => task.status === "BLOCKED");
     expect(task).toMatchObject({ retryCount: 0, automation: { repairAttempts: 0, qaInfraRetries: 3, blockedReason: "qa_infrastructure_budget_exhausted" } });
     expect(starts.filter(start => start.role === "repair")).toHaveLength(0);
   });
@@ -150,9 +150,9 @@ describe("automatic QA / Repair workflow", () => {
     const { adapter, client, repo, supervisor, registry, starts } = await setup();
     await adapter.complete("AUTO");
     const qa = await nextWorker(adapter, "qa");
-    const cancelled = await client.call<AgentRunRecord>("run.cancel", { runId: qa.runId });
+    const cancelled = await client.call("run.cancel", { runId: qa.runId });
     expect(cancelled.status).toBe("CANCELLED");
-    expect(await client.call<TaskRecord>("task.get", { taskId: "AUTO" })).toMatchObject({ status: "QA_PENDING", automation: { paused: true, qaInfraRetries: 0 } });
+    expect(await client.call("task.get", { taskId: "AUTO" })).toMatchObject({ status: "QA_PENDING", automation: { paused: true, qaInfraRetries: 0 } });
     await supervisor.stop();
     const reopened = new SupervisorDaemon({ repoRoot: repo, adapters: registry,
       scheduler: { enabled: true, tickIntervalMs: 50, defaultAdapter: "mock" } });
@@ -175,7 +175,7 @@ describe("automatic QA / Repair workflow", () => {
       scope.defer(() => reopened.stop());
       await reopened.start();
       await nextWorker(adapter, "qa");
-      expect(await client.call<TaskRecord>("task.get", { taskId: "AUTO" })).toMatchObject({ automation: { paused: false, qaInfraRetries: 0 } });
+      expect(await client.call("task.get", { taskId: "AUTO" })).toMatchObject({ automation: { paused: false, qaInfraRetries: 0 } });
       await reopened.stop();
     }
   });
@@ -186,19 +186,19 @@ describe("automatic QA / Repair workflow", () => {
     const oldQa = await nextWorker(adapter, "qa");
     const head = await getHeadCommit(repo);
     await client.call("task.update", { taskId: "AUTO", headCommit: head });
-    await waitFor(() => client.call<AgentRunRecord>("run.status", { runId: oldQa.runId }), run => run.status === "CANCELLED");
+    await waitFor(() => client.call("run.status", { runId: oldQa.runId }), run => run.status === "CANCELLED");
     const freshQa = await nextWorker(adapter, "qa");
     expect(freshQa.runId).not.toBe(oldQa.runId);
     expect(freshQa.baseCommit).toBe(head);
-    expect(await client.call<TaskRecord>("task.get", { taskId: "AUTO" })).toMatchObject({ automation: { paused: false, qaInfraRetries: 0 } });
+    expect(await client.call("task.get", { taskId: "AUTO" })).toMatchObject({ automation: { paused: false, qaInfraRetries: 0 } });
   });
 
   it("waits visibly for retained worktree capacity instead of bypassing quotas or spending retries", async () => {
     const { adapter, client, repo, starts } = await setup({ maxWorktrees: 1 });
     await adapter.complete("AUTO");
-    await waitFor(() => client.call<TaskRecord>("task.get", { taskId: "AUTO" }), task => task.status === "QA_PENDING");
+    await waitFor(() => client.call("task.get", { taskId: "AUTO" }), task => task.status === "QA_PENDING");
     await client.call("scheduler.tick");
-    const status = await client.call<WorkflowStatusOutput>("workflow.status");
+    const status = await client.call("workflow.status");
     expect(status.storage.actualWorktrees).toBe(1);
     expect(status.scoreboard.backpressureReasons.some(reason => reason.startsWith("worktree_limit_reached"))).toBe(true);
     expect(status.automation).toContainEqual(expect.objectContaining({ taskId: "AUTO", qaInfraRetries: 0, repairAttempts: 0 }));
@@ -213,8 +213,8 @@ describe("automatic QA / Repair workflow", () => {
     await adapter.complete("AUTO");
     await nextWorker(adapter, "qa");
     await adapter.complete("AUTO", "qa");
-    const qa = await waitFor(() => client.call<QARunRecord[]>("qa.list", { taskId: "AUTO" }), runs => runs[0]?.status !== "RUNNING");
+    const qa = await waitFor(() => client.call("qa.list", { taskId: "AUTO" }), runs => runs[0]?.status !== "RUNNING");
     expect(qa[0]?.reportedVerdict).toBe("INCONCLUSIVE");
-    expect(await client.call<TaskRecord>("task.get", { taskId: "AUTO" })).toMatchObject({ status: "QA_PENDING", automation: { qaInfraRetries: 1 } });
+    expect(await client.call("task.get", { taskId: "AUTO" })).toMatchObject({ status: "QA_PENDING", automation: { qaInfraRetries: 1 } });
   });
 });

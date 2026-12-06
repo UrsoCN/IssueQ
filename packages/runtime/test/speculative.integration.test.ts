@@ -112,12 +112,12 @@ describe("Milestone 2 Two-Phase Preparation / Validation & RCU Snapshot Integrat
     try {
       const client = DaemonClient.forRepo(repo);
 
-      await client.call<TaskRecord>("task.create", {
+      await client.call("task.create", {
         id: "A",
         title: "Upstream Task A",
         priority: 80,
       });
-      await client.call<TaskRecord>("task.create", {
+      await client.call("task.create", {
         id: "B",
         title: "Downstream Task B",
         priority: 70,
@@ -133,14 +133,14 @@ describe("Milestone 2 Two-Phase Preparation / Validation & RCU Snapshot Integrat
 
       await waitFor(() => controlled.requests, (runs) => runs.length === 2);
       await controlled.complete("B", "prep");
-      await waitFor(() => client.call<TaskRecord>("task.get", { taskId: "B" }), (task) => task.status === "WAITING_DEPENDENCY");
-      expect((await client.call<TaskRecord>("task.get", { taskId: "A" })).status).toBe("EXECUTING");
+      await waitFor(() => client.call("task.get", { taskId: "B" }), (task) => task.status === "WAITING_DEPENDENCY");
+      expect((await client.call("task.get", { taskId: "A" })).status).toBe("EXECUTING");
       await controlled.complete("A");
       await waitFor(() => controlled.requests, (runs) => runs.some((run) => run.taskId === "B" && run.role === "coding"));
       await controlled.complete("B");
 
       const finalStatus = await waitFor(
-        () => client.call<WorkflowStatusOutput>("workflow.status"),
+        () => client.call("workflow.status"),
         (s) => s.completionBuffer.length === 2 && s.activeRuns.length === 0,
         15_000,
       );
@@ -152,7 +152,7 @@ describe("Milestone 2 Two-Phase Preparation / Validation & RCU Snapshot Integrat
       expect(codingCounts["B"]).toBe(1);
 
       const events = (
-        await client.call<EventReadOutput>("event.read", {
+        await client.call("event.read", {
           since: 0,
           limit: 200,
         })
@@ -173,7 +173,7 @@ describe("Milestone 2 Two-Phase Preparation / Validation & RCU Snapshot Integrat
       ).toBe(true);
 
       // Artifacts for B should remain VALID
-      const arts = await client.call<ArtifactRecord[]>("artifact.list", {
+      const arts = await client.call("artifact.list", {
         taskId: "B",
       });
       expect(arts.some((a) => a.status === "VALID")).toBe(true);
@@ -293,7 +293,7 @@ describe("Milestone 2 Two-Phase Preparation / Validation & RCU Snapshot Integrat
 
       await waitFor(() => controlled.requests, (runs) => runs.length === 2);
       await controlled.complete("B", "prep");
-      await waitFor(() => client.call<TaskRecord>("task.get", { taskId: "B" }), (task) => task.status === "WAITING_DEPENDENCY");
+      await waitFor(() => client.call("task.get", { taskId: "B" }), (task) => task.status === "WAITING_DEPENDENCY");
       await controlled.complete("A");
       await waitFor(() => controlled.requests, (runs) => runs.some((run) => run.taskId === "B" && run.role === "prep"));
       await controlled.complete("B", "prep");
@@ -301,7 +301,7 @@ describe("Milestone 2 Two-Phase Preparation / Validation & RCU Snapshot Integrat
       await controlled.complete("B");
 
       const finalStatus = await waitFor(
-        () => client.call<WorkflowStatusOutput>("workflow.status"),
+        () => client.call("workflow.status"),
         (s) => s.completionBuffer.length === 2 && s.activeRuns.length === 0,
         15_000,
       );
@@ -312,7 +312,7 @@ describe("Milestone 2 Two-Phase Preparation / Validation & RCU Snapshot Integrat
       expect(codingCounts["B"]).toBe(1);
 
       const events = (
-        await client.call<EventReadOutput>("event.read", {
+        await client.call("event.read", {
           since: 0,
           limit: 200,
         })
@@ -414,9 +414,9 @@ describe("Milestone 2 Two-Phase Preparation / Validation & RCU Snapshot Integrat
           (runs) => runs.length === 1,
         );
         const taskId = pending[0]!.taskId;
-        expect((await client.call<TaskRecord>("task.get", { taskId: "A" })).status).toBe("EXECUTING");
+        expect((await client.call("task.get", { taskId: "A" })).status).toBe("EXECUTING");
         await controlled.complete(taskId, "prep");
-        await waitFor(() => client.call<TaskRecord>("task.get", { taskId }), (task) => task.status === "WAITING_DEPENDENCY");
+        await waitFor(() => client.call("task.get", { taskId }), (task) => task.status === "WAITING_DEPENDENCY");
       }
       await controlled.complete("A");
       for (const taskId of ["B1", "B2", "B3"]) {
@@ -425,7 +425,7 @@ describe("Milestone 2 Two-Phase Preparation / Validation & RCU Snapshot Integrat
       }
 
       const finalStatus = await waitFor(
-        () => client.call<WorkflowStatusOutput>("workflow.status"),
+        () => client.call("workflow.status"),
         (s) => s.completionBuffer.length === 4 && s.activeRuns.length === 0,
         15_000,
       );

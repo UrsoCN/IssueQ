@@ -4,6 +4,7 @@ import {
   IssueQError, QAReportSchema,
   type EventType, type IntegrationApproveInput, type IntegrationDelivery, type IntegrationListInput,
   type IntegrationRecord, type IntegrationRequestInput, type RunFinalization,
+  type IntegrationPrerequisitesOutput,
 } from "@issueq/protocol";
 import type { IssueQService } from "./service.js";
 import { hasDatabaseTable } from "./schema-cache.js";
@@ -122,7 +123,7 @@ export class IntegrationStore {
     }).immediate();
   }
 
-  getPrerequisites(integrationId: string): { blockers: Array<{ taskId: string; reason: string }>; versions: Array<{ taskId: string; sourceCommit: string; deliveredCommit: string; integrationId: string }> } {
+  getPrerequisites(integrationId: string): IntegrationPrerequisitesOutput {
     const record = this.get(integrationId);
     const blockers: Array<{ taskId: string; reason: string }> = []; const versions: Array<{ taskId: string; sourceCommit: string; deliveredCommit: string; integrationId: string }> = [];
     for (const dependency of record.dependencyVersions) {

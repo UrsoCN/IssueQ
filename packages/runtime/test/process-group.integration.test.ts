@@ -44,7 +44,7 @@ describe.skipIf(process.platform !== "linux")("process group cleanup", () => {
     fs.writeFileSync(script, `const {spawn}=require('node:child_process'); spawn(process.execPath,['-e',${JSON.stringify(descendantScript(pidFile))}],{stdio:'ignore'}); process.on('SIGTERM',()=>process.exit(0)); setInterval(()=>{},1000);`);
     const supervisor = new SupervisorDaemon({ repoRoot: repo, scheduler: { enabled: false } });
     scope.defer(() => supervisor.stop()); await supervisor.start(); const client = DaemonClient.forRepo(repo);
-    const run = await client.call<AgentRunRecord>("run.spawn", { taskId: "A", adapter: "shell", instructions: `exec node ${JSON.stringify(script)}` });
+    const run = await client.call("run.spawn", { taskId: "A", adapter: "shell", instructions: `exec node ${JSON.stringify(script)}` });
     const pid = await waitFor(() => fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf8")) : null, Boolean);
     scope.defer(() => { try { process.kill(pid!, "SIGKILL"); } catch { /* Already stopped. */ } });
     await client.call("run.cancel", { runId: run.id });

@@ -32,7 +32,7 @@ async function fixture() {
   scope.defer(() => supervisor.stop());
   await supervisor.start();
   const client = DaemonClient.forRepo(repo);
-  const spawn = (taskId: string, role = "coding") => client.call<AgentRunRecord>("run.spawn", { taskId, role });
+  const spawn = (taskId: string, role: "coding" | "repair" = "coding") => client.call("run.spawn", { taskId, role });
   const completed = (taskId: string) => waitFor(() => service.getTask(taskId), (task) => task.status === "QA_PENDING");
   return { repo, service, controlled, client, spawn, completed };
 }

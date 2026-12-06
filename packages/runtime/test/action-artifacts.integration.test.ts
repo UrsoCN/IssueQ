@@ -20,9 +20,10 @@ async function fixture() {
   const daemon = new SupervisorDaemon({ repoRoot: repo, adapters, scheduler: { enabled: false } });
   scope.defer(() => daemon.stop()); await daemon.start();
   const client = DaemonClient.forRepo(repo);
-  const prep = await client.call<{ worktreePath: string }>("task.prepare", { taskId: "A" });
+  const prep = await client.call("task.prepare", { taskId: "A" });
   await waitFor(() => service.getTask("A"), (task) => task.status === "ACTION_READY");
-  await waitFor(() => fs.existsSync(prep.worktreePath), (exists) => !exists);
+  expect(prep.worktreePath).not.toBeNull();
+  await waitFor(() => fs.existsSync(prep.worktreePath!), (exists) => !exists);
   return { repo, service, client };
 }
 describe("Action preparation handoff", () => {

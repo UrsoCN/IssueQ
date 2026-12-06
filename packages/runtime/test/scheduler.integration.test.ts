@@ -78,7 +78,7 @@ describe("Milestone 1 Out-of-Order Scheduler Integration", () => {
 
       // Build 5-task DAG: A -> C, B -> E, C -> E, D
       for (const id of ["A", "B", "C", "D", "E"]) {
-        await client.call<TaskRecord>("task.create", {
+        await client.call("task.create", {
           id,
           title: `Task ${id}`,
           priority: 50,
@@ -107,7 +107,7 @@ describe("Milestone 1 Out-of-Order Scheduler Integration", () => {
       expect(new Set(controlled.requests.map((run) => run.taskId))).toEqual(new Set(["A", "B", "D"]));
       await Promise.all([controlled.complete("B"), controlled.complete("D")]);
       const beforeA = await waitFor(
-        () => client.call<WorkflowStatusOutput>("workflow.status"),
+        () => client.call("workflow.status"),
         (state) => state.completionBuffer.length === 2,
       );
       expect(beforeA.activeRuns.map((run) => run.taskId)).toEqual(["A"]);
@@ -123,7 +123,7 @@ describe("Milestone 1 Out-of-Order Scheduler Integration", () => {
 
       // Wait until all 5 tasks complete coding and enter Completion Buffer
       const finalStatus = await waitFor(
-        () => client.call<WorkflowStatusOutput>("workflow.status"),
+        () => client.call("workflow.status"),
         (s) => s.completionBuffer.length === 5 && s.activeRuns.length === 0,
         15_000,
       );
@@ -253,7 +253,7 @@ describe("Milestone 1 Out-of-Order Scheduler Integration", () => {
 
       // Observe backpressure while coding slots (2/2) are saturated
       const midStatus = await waitFor(
-        () => client.call<WorkflowStatusOutput>("workflow.status"),
+        () => client.call("workflow.status"),
         (s) => s.scoreboard.backpressured && s.scoreboard.roles.coding.active === 2,
         5_000,
       );
@@ -269,7 +269,7 @@ describe("Milestone 1 Out-of-Order Scheduler Integration", () => {
       }
 
       const finalStatus = await waitFor(
-        () => client.call<WorkflowStatusOutput>("workflow.status"),
+        () => client.call("workflow.status"),
         // Durable completion precedes asynchronous finalizer / resource release.
         (s) => s.completionBuffer.length === 7 && s.activeRuns.length === 0 && s.scoreboard.totalActiveRuns === 0,
         15_000,
@@ -323,29 +323,29 @@ describe("Milestone 1 Out-of-Order Scheduler Integration", () => {
 
     try {
       const client = DaemonClient.forRepo(repo);
-      const task = await client.call<TaskRecord>("task.create", {
+      const task = await client.call("task.create", {
         id: "QA-BUF",
         title: "Verify QA status in completion buffer",
       });
 
       const afterCoding = await waitFor(
-        () => client.call<CompletionBufferEntry[]>("completion.list", { taskId: task.id }),
+        () => client.call("completion.list", { taskId: task.id }),
         (list) => list.length === 1,
         5_000,
       );
       expect(afterCoding[0]!.qaStatus).toBe("PENDING");
 
-      const qa = await client.call<QaSubmitOutput>("qa.submit", {
+      const qa = await client.call("qa.submit", {
         taskId: task.id,
         adapter: "mock",
       });
       await waitFor(
-        () => client.call<QARunRecord>("qa.get", { qaRunId: qa.qaRun.id }),
+        () => client.call("qa.get", { qaRunId: qa.qaRun.id }),
         (q) => q.status === "PASSED",
         5_000,
       );
 
-      const afterQa = await client.call<CompletionBufferEntry[]>("completion.list", {
+      const afterQa = await client.call("completion.list", {
         taskId: task.id,
       });
       expect(afterQa[0]!.qaStatus).toBe("PASSED");

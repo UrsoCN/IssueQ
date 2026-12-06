@@ -30,7 +30,7 @@ describe("concurrent daemon startup", () => {
     await waitFor(() => messages.filter(item => item.result !== "ready").length, count => count === 2);
     expect(messages.filter(item => item.result === "owner")).toHaveLength(1);
     expect(messages.find(item => item.result === "rejected")?.code).toBe("ALREADY_EXISTS");
-    const status = await DaemonClient.forRepo(repo).call<{ pid: number }>("daemon.status");
+    const status = await DaemonClient.forRepo(repo).call("daemon.status");
     expect(status.pid).toBe(messages.find(item => item.result === "owner")!.pid);
     children.find(child => child.pid === status.pid)!.send("stop");
     await waitFor(() => children.every(child => child.exitCode !== null || child.signalCode !== null), Boolean);

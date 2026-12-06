@@ -34,17 +34,17 @@ describe("@issueq/runtime", () => {
     scope.defer(() => supervisor.stop());
     await supervisor.start();
     const client = DaemonClient.forRepo(repo);
-    const submitted = await client.call<QaSubmitOutput>("qa.submit", { taskId: task.id, adapter: "shell", instructions });
+    const submitted = await client.call("qa.submit", { taskId: task.id, adapter: "shell", instructions });
 
     const qa = await waitFor(
-      () => client.call<QARunRecord>("qa.get", { qaRunId: submitted.qaRun.id }),
+      () => client.call("qa.get", { qaRunId: submitted.qaRun.id }),
       (run) => run.status === "PASSED",
     );
     expect(qa.status).toBe("PASSED");
     expect(qa.reportPath).toBeNull();
-    expect((await client.call<TaskRecord>("task.get", { taskId: task.id })).status).toBe("QA_PASSED");
+    expect((await client.call("task.get", { taskId: task.id })).status).toBe("QA_PASSED");
     const state = await waitFor(
-      () => client.call<WorkflowStatusOutput>("workflow.status"),
+      () => client.call("workflow.status"),
       (status) => status.activeRuns.length === 0 && status.daemon.activeRuns === 0,
     );
     expect(state.scoreboard.roles.qa.active).toBe(0);
@@ -61,14 +61,14 @@ describe("@issueq/runtime", () => {
 
     try {
       const client = new DaemonClient(supervisor.socketPath);
-      const status = await client.call<DaemonStatusOutput>("daemon.status");
+      const status = await client.call("daemon.status");
       expect(status.running).toBe(true);
 
-      const task = await client.call<TaskRecord>("task.create", {
+      const task = await client.call("task.create", {
         title: "Verify async supervisor loop",
       });
 
-      const run = await client.call<AgentRunRecord>("run.spawn", {
+      const run = await client.call("run.spawn", {
         taskId: task.id,
         role: "coding",
         adapter: "mock",
@@ -77,7 +77,7 @@ describe("@issueq/runtime", () => {
       expect(run.status).toBe("RUNNING");
 
       const finished = await waitFor(
-        () => client.call<AgentRunRecord>("run.status", { runId: run.id }),
+        () => client.call("run.status", { runId: run.id }),
         (r) => r.status !== "RUNNING",
       );
       expect(finished.status).toBe("COMPLETED");
@@ -101,12 +101,12 @@ describe("@issueq/runtime", () => {
 
     try {
       const client = DaemonClient.forRepo(repo);
-      const task = await client.call<TaskRecord>("task.create", {
+      const task = await client.call("task.create", {
         title: "Implement feature file",
       });
       expect(task.status).toBe("READY");
 
-      const codingRun = await client.call<AgentRunRecord>("run.spawn", {
+      const codingRun = await client.call("run.spawn", {
         taskId: task.id,
         role: "coding",
         adapter: "shell",
@@ -117,7 +117,7 @@ describe("@issueq/runtime", () => {
       expect(codingRun.status).toBe("RUNNING");
 
       const completedRun = await waitFor(
-        () => client.call<AgentRunRecord>("run.status", { runId: codingRun.id }),
+        () => client.call("run.status", { runId: codingRun.id }),
         (r) => r.status === "COMPLETED" || r.status === "FAILED",
       );
       expect(completedRun.status).toBe("COMPLETED");
@@ -133,7 +133,7 @@ describe("@issueq/runtime", () => {
         (commit) => commit === completedRun.outputCommit);
 
       // Verify Task transitioned READY -> ACTION_READY -> EXECUTING -> QA_PENDING
-      const afterCoding = await client.call<TaskRecord>("task.get", {
+      const afterCoding = await client.call("task.get", {
         taskId: task.id,
       });
       expect(afterCoding.status).toBe("QA_PENDING");
@@ -143,7 +143,7 @@ describe("@issueq/runtime", () => {
       expect(fs.existsSync(path.join(repo, "feature.txt"))).toBe(false);
 
       // Submit QA in isolated worktree verifying feature.txt exists in checked out commit
-      const qaSubmission = await client.call<QaSubmitOutput>("qa.submit", {
+      const qaSubmission = await client.call("qa.submit", {
         taskId: task.id,
         adapter: "shell",
         instructions: [
@@ -156,7 +156,7 @@ describe("@issueq/runtime", () => {
 
       const finishedQa = await waitFor(
         () =>
-          client.call<QARunRecord>("qa.get", {
+          client.call("qa.get", {
             qaRunId: qaSubmission.qaRun.id,
           }),
         (q) => q.status !== "RUNNING" && q.status !== "QUEUED",
@@ -164,7 +164,7 @@ describe("@issueq/runtime", () => {
       expect(finishedQa.status).toBe("PASSED");
       expect(finishedQa.summary).toContain("feature.txt verified");
 
-      const afterQa = await client.call<TaskRecord>("task.get", {
+      const afterQa = await client.call("task.get", {
         taskId: task.id,
       });
       expect(afterQa.status).toBe("QA_PASSED");
@@ -197,25 +197,25 @@ describe("@issueq/runtime", () => {
 
     try {
       const client = DaemonClient.forRepo(repo);
-      const task = await client.call<TaskRecord>("task.create", {
+      const task = await client.call("task.create", {
         title: "Timeout handling test",
       });
       // Advance task to QA_PENDING manually to test QA timeout -> INCONCLUSIVE
-      await client.call<TaskRecord>("task.update", {
+      await client.call("task.update", {
         taskId: task.id,
         status: "ACTION_READY",
       });
-      await client.call<TaskRecord>("task.update", {
+      await client.call("task.update", {
         taskId: task.id,
         status: "EXECUTING",
       });
-      await client.call<TaskRecord>("task.update", {
+      await client.call("task.update", {
         taskId: task.id,
         status: "QA_PENDING",
       });
 
       // Trap SIGTERM so only SIGKILL escalation terminates the worker
-      const qa = await client.call<QaSubmitOutput>("qa.submit", {
+      const qa = await client.call("qa.submit", {
         taskId: task.id,
         adapter: "shell",
         timeoutMs: 1000,
@@ -224,7 +224,7 @@ describe("@issueq/runtime", () => {
 
       const finishedRun = await waitFor(
         () =>
-          client.call<AgentRunRecord>("run.status", {
+          client.call("run.status", {
             runId: qa.agentRun.id,
           }),
         (r) => r.status !== "RUNNING",
@@ -233,13 +233,13 @@ describe("@issueq/runtime", () => {
       expect(finishedRun.status).toBe("TIMEOUT");
 
       const finishedQa = await waitFor(
-        () => client.call<QARunRecord>("qa.get", { qaRunId: qa.qaRun.id }),
+        () => client.call("qa.get", { qaRunId: qa.qaRun.id }),
         (q) => q.status !== "RUNNING",
       );
       expect(finishedQa.status).toBe("INCONCLUSIVE");
 
       // Task must remain in QA_PENDING (not falsely marked QA_FAILED)
-      const taskAfter = await client.call<TaskRecord>("task.get", {
+      const taskAfter = await client.call("task.get", {
         taskId: task.id,
       });
       expect(taskAfter.status).toBe("QA_PENDING");
@@ -265,11 +265,11 @@ describe("@issueq/runtime", () => {
 
     try {
       const client = DaemonClient.forRepo(repo);
-      const task = await client.call<TaskRecord>("task.create", {
+      const task = await client.call("task.create", {
         title: "No-commit retry test",
       });
 
-      const run1 = await client.call<AgentRunRecord>("run.spawn", {
+      const run1 = await client.call("run.spawn", {
         taskId: task.id,
         role: "coding",
         adapter: "shell",
@@ -277,17 +277,17 @@ describe("@issueq/runtime", () => {
         createWorktree: true,
       });
       await waitFor(
-        () => client.call<AgentRunRecord>("run.status", { runId: run1.id }),
+        () => client.call("run.status", { runId: run1.id }),
         (r) => r.status !== "RUNNING",
       );
 
-      const after1 = await client.call<TaskRecord>("task.get", {
+      const after1 = await client.call("task.get", {
         taskId: task.id,
       });
       expect(after1.status).toBe("ACTION_READY");
       expect(after1.retryCount).toBe(1);
 
-      const run2 = await client.call<AgentRunRecord>("run.spawn", {
+      const run2 = await client.call("run.spawn", {
         taskId: task.id,
         role: "coding",
         adapter: "shell",
@@ -295,11 +295,11 @@ describe("@issueq/runtime", () => {
         createWorktree: true,
       });
       await waitFor(
-        () => client.call<AgentRunRecord>("run.status", { runId: run2.id }),
+        () => client.call("run.status", { runId: run2.id }),
         (r) => r.status !== "RUNNING",
       );
 
-      const after2 = await client.call<TaskRecord>("task.get", {
+      const after2 = await client.call("task.get", {
         taskId: task.id,
       });
       expect(after2.status).toBe("BLOCKED");
@@ -350,21 +350,21 @@ describe("@issueq/runtime", () => {
 
     try {
       const client = DaemonClient.forRepo(repo);
-      const qa = await client.call<QaSubmitOutput>("qa.submit", {
+      const qa = await client.call("qa.submit", {
         taskId: task.id,
         adapter: "node-cli-agent",
         instructions: "Check auth invariants",
       });
 
       const finishedQa = await waitFor(
-        () => client.call<QARunRecord>("qa.get", { qaRunId: qa.qaRun.id }),
+        () => client.call("qa.get", { qaRunId: qa.qaRun.id }),
         (q) => q.status !== "RUNNING",
       );
       expect(finishedQa.status).toBe("FAILED");
       expect(finishedQa.summary).toContain("Check auth invariants");
       expect(finishedQa.report).toMatchObject({ defects: [{ file: "auth.ts", message: "Missing authorization check" }], details: { failedTests: 1 } });
 
-      const taskAfter = await client.call<TaskRecord>("task.get", {
+      const taskAfter = await client.call("task.get", {
         taskId: task.id,
       });
       expect(taskAfter.status).toBe("QA_FAILED");
@@ -439,18 +439,18 @@ describe("@issueq/runtime", () => {
       expect(isProcessAlive(orphanPid)).toBe(false);
 
       const client = DaemonClient.forRepo(dir);
-      const recoveredRun = await client.call<AgentRunRecord>("run.status", {
+      const recoveredRun = await client.call("run.status", {
         runId: orphanRun.id,
       });
       expect(recoveredRun.status).toBe("FAILED");
       expect(recoveredRun.summary).toContain("supervisor_crash_recovery");
 
-      const recoveredQa = await client.call<QARunRecord>("qa.get", {
+      const recoveredQa = await client.call("qa.get", {
         qaRunId: orphanQa.id,
       });
       expect(recoveredQa.status).toBe("INCONCLUSIVE");
 
-      const recoveredTask = await client.call<TaskRecord>("task.get", {
+      const recoveredTask = await client.call("task.get", {
         taskId: task.id,
       });
       expect(recoveredTask.status).toBe("ACTION_READY");

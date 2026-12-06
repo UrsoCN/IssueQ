@@ -27,14 +27,11 @@ import {
   TaskRedoInputSchema,
   WorkflowMetricsInputSchema,
   type AgentRunRecord,
-  type IntegrationRecord,
   type ArtifactRecord,
   type DaemonStatusOutput,
   type EventReadOutput,
   type QARunRecord,
-  type QaSubmitOutput,
   type SchedulerStateOutput,
-  type SchedulerTickOutput,
   type SnapshotRecord,
   type TaskDependencyCheckOutput,
   type TaskDependencyRecord,
@@ -179,7 +176,7 @@ export function createProgram(): Command {
 
         let status: WorkflowStatusOutput;
         if (client) {
-          status = await client.call<WorkflowStatusOutput>("workflow.status");
+          status = await client.call("workflow.status");
           if (status.completionBuffer.length > cmdOpts.limit) {
             status = {
               ...status,
@@ -321,7 +318,7 @@ export function createProgram(): Command {
         const globals = getGlobalOpts();
         const repoRoot = await detectWorkspaceRoot(globals.cwd);
         const client = await ensureDaemonRunning(repoRoot);
-        const status = await client.call<DaemonStatusOutput>("daemon.status");
+        const status = await client.call("daemon.status");
         printSuccess(status, globals, (s) =>
           `Supervisor running (pid=${s.pid}, socket=${s.socketPath})`,
         );
@@ -339,7 +336,7 @@ export function createProgram(): Command {
         const client = new DaemonClient(socketPath);
         let status: DaemonStatusOutput;
         if (await client.isReachable()) {
-          status = await client.call<DaemonStatusOutput>("daemon.status");
+          status = await client.call("daemon.status");
         } else {
           status = {
             running: false,
@@ -421,7 +418,7 @@ export function createProgram(): Command {
           const client = await getRunningDaemonClient(repoRoot);
           let created: TaskRecord;
           if (client) {
-            created = await client.call<TaskRecord>("task.create", payload);
+            created = await client.call("task.create", payload);
           } else {
             const service = IssueQService.open(repoRoot);
             try {
@@ -510,7 +507,7 @@ export function createProgram(): Command {
           const client = await getRunningDaemonClient(repoRoot);
           let updated: TaskRecord;
           if (client) {
-            updated = await client.call<TaskRecord>("task.update", payload);
+            updated = await client.call("task.update", payload);
           } else {
             const service = IssueQService.open(repoRoot);
             try {
@@ -531,7 +528,7 @@ export function createProgram(): Command {
       const globals = getGlobalOpts();
       const repoRoot = await detectWorkspaceRoot(globals.cwd);
       const client = await ensureDaemonRunning(repoRoot);
-      printSuccess(await client.call<TaskRecord>("task.redo", TaskRedoInputSchema.parse({ taskId })), globals);
+      printSuccess(await client.call("task.redo", TaskRedoInputSchema.parse({ taskId })), globals);
     }));
 
   task.command("automation")
@@ -543,7 +540,7 @@ export function createProgram(): Command {
       const payload = TaskAutomationInputSchema.parse({ taskId, operation });
       const repoRoot = await detectWorkspaceRoot(globals.cwd);
       const client = await ensureDaemonRunning(repoRoot);
-      printSuccess(await client.call<TaskRecord>("task.automation", payload), globals);
+      printSuccess(await client.call("task.automation", payload), globals);
     }));
 
   task
@@ -572,7 +569,7 @@ export function createProgram(): Command {
           const globals = getGlobalOpts();
           const repoRoot = await detectWorkspaceRoot(globals.cwd);
           const client = await ensureDaemonRunning(repoRoot);
-          const run = await client.call<AgentRunRecord>("task.prepare", {
+          const run = await client.call("task.prepare", {
             idempotencyKey: cmdOpts.idempotencyKey,
             taskId,
             adapter: cmdOpts.adapter,
@@ -612,7 +609,7 @@ export function createProgram(): Command {
           const client = await getRunningDaemonClient(repoRoot);
           let result: TaskValidationOutput;
           if (client) {
-            result = await client.call<TaskValidationOutput>(
+            result = await client.call(
               "task.validate",
               payload,
             );
@@ -665,7 +662,7 @@ export function createProgram(): Command {
           const client = await getRunningDaemonClient(repoRoot);
           let created: TaskDependencyRecord;
           if (client) {
-            created = await client.call<TaskDependencyRecord>("task.dep.add", payload);
+            created = await client.call("task.dep.add", payload);
           } else {
             const service = IssueQService.open(repoRoot);
             try {
@@ -815,7 +812,7 @@ export function createProgram(): Command {
           const globals = getGlobalOpts();
           const repoRoot = await detectWorkspaceRoot(globals.cwd);
           const client = await ensureDaemonRunning(repoRoot);
-          const record = await client.call<AgentRunRecord>("run.spawn", {
+          const record = await client.call("run.spawn", {
             idempotencyKey: cmdOpts.idempotencyKey,
             taskId: cmdOpts.task,
             role: AgentRoleSchema.parse(cmdOpts.role),
@@ -890,7 +887,7 @@ export function createProgram(): Command {
           const fetchRun = async (): Promise<AgentRunRecord> => {
             const client = await getRunningDaemonClient(repoRoot);
             if (client) {
-              return client.call<AgentRunRecord>("run.status", {
+              return client.call("run.status", {
                 runId: input.runId,
               });
             }
@@ -933,7 +930,7 @@ export function createProgram(): Command {
         const globals = getGlobalOpts();
         const repoRoot = await detectWorkspaceRoot(globals.cwd);
         const client = await ensureDaemonRunning(repoRoot);
-        const record = await client.call<AgentRunRecord>("run.cancel", { runId });
+        const record = await client.call("run.cancel", { runId });
         printSuccess(record, globals, (r) => `${r.id} [${r.status}]`);
       }),
     );
@@ -964,7 +961,7 @@ export function createProgram(): Command {
           const globals = getGlobalOpts();
           const repoRoot = await detectWorkspaceRoot(globals.cwd);
           const client = await ensureDaemonRunning(repoRoot);
-          const result = await client.call<QaSubmitOutput>("qa.submit", {
+          const result = await client.call("qa.submit", {
             idempotencyKey: cmdOpts.idempotencyKey,
             taskId,
             adapter: cmdOpts.adapter,
@@ -1051,7 +1048,7 @@ export function createProgram(): Command {
       }
       const input = IntegrationRequestInputSchema.parse({ taskId, targetRef: options.target, ciCommand, idempotencyKey: options.idempotencyKey });
       const client = await ensureDaemonRunning(await detectWorkspaceRoot(globals.cwd));
-      printSuccess(await client.call<IntegrationRecord>("integration.request", input), globals, record => `${record.id} [${record.status}] source=${record.sourceCommit} target=${record.targetRef}`);
+      printSuccess(await client.call("integration.request", input), globals, record => `${record.id} [${record.status}] source=${record.sourceCommit} target=${record.targetRef}`);
     }));
   integration.command("status").argument("<integrationId>")
     .action(runAction(async (integrationId: string) => {
@@ -1077,7 +1074,7 @@ export function createProgram(): Command {
       const globals = getGlobalOpts();
       const input = IntegrationApproveInputSchema.parse({ integrationId, candidateCommit: options.candidate, validationId: options.validation, approver: options.approver });
       const client = await ensureDaemonRunning(await detectWorkspaceRoot(globals.cwd));
-      printSuccess(await client.call<IntegrationRecord>("integration.approve", input), globals);
+      printSuccess(await client.call("integration.approve", input), globals);
     }));
 
   // --- issueq scheduler ---
@@ -1093,7 +1090,7 @@ export function createProgram(): Command {
         const globals = getGlobalOpts();
         const repoRoot = await detectWorkspaceRoot(globals.cwd);
         const client = await ensureDaemonRunning(repoRoot);
-        const state = await client.call<SchedulerStateOutput>("scheduler.start");
+        const state = await client.call("scheduler.start");
         printSuccess(
           state,
           globals,
@@ -1111,7 +1108,7 @@ export function createProgram(): Command {
         const globals = getGlobalOpts();
         const repoRoot = await detectWorkspaceRoot(globals.cwd);
         const client = await ensureDaemonRunning(repoRoot);
-        const state = await client.call<SchedulerStateOutput>("scheduler.pause");
+        const state = await client.call("scheduler.pause");
         printSuccess(
           state,
           globals,
@@ -1128,7 +1125,7 @@ export function createProgram(): Command {
         const globals = getGlobalOpts();
         const repoRoot = await detectWorkspaceRoot(globals.cwd);
         const client = await ensureDaemonRunning(repoRoot);
-        const res = await client.call<SchedulerTickOutput>("scheduler.tick");
+        const res = await client.call("scheduler.tick");
         printSuccess(
           res,
           globals,
@@ -1148,7 +1145,7 @@ export function createProgram(): Command {
         const client = await getRunningDaemonClient(repoRoot);
         let state: SchedulerStateOutput;
         if (client) {
-          state = await client.call<SchedulerStateOutput>("scheduler.status");
+          state = await client.call("scheduler.status");
         } else {
           const service = IssueQService.open(repoRoot, { readonly: true });
           try {
@@ -1199,7 +1196,7 @@ export function createProgram(): Command {
         const client = await getRunningDaemonClient(repoRoot);
         let created: SnapshotRecord;
         if (client) {
-          created = await client.call<SnapshotRecord>("snapshot.create", {
+          created = await client.call("snapshot.create", {
             gitCommit,
             files,
           });
@@ -1306,7 +1303,7 @@ export function createProgram(): Command {
           const client = await getRunningDaemonClient(repoRoot);
           let created: ArtifactRecord;
           if (client) {
-            created = await client.call<ArtifactRecord>("artifact.register", payload);
+            created = await client.call("artifact.register", payload);
           } else {
             const service = IssueQService.open(repoRoot);
             try {
@@ -1400,7 +1397,7 @@ export function createProgram(): Command {
 
           let output: EventReadOutput;
           if (client) {
-            output = await client.call<EventReadOutput>("event.read", payload);
+            output = await client.call("event.read", payload);
           } else {
             const readonly = !shouldRouteWrite;
             const service = IssueQService.open(repoRoot, { readonly });

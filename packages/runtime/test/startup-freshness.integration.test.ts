@@ -17,7 +17,7 @@ describe("fresh startup inputs", () => {
     const adapters = new AdapterRegistry(); adapters.register(adapter);
     const daemon = new SupervisorDaemon({ repoRoot: repo, adapters, scheduler: { enabled: false } });
     scope.defer(() => daemon.stop()); await daemon.start();
-    const run = await DaemonClient.forRepo(repo).call<AgentRunRecord>("run.spawn", { taskId: "T" });
+    const run = await DaemonClient.forRepo(repo).call("run.spawn", { taskId: "T" });
     expect(run.status).toBe("RUNNING"); expect(service.getTask("T").status).toBe("EXECUTING");
     expect(service.readEvents({ limit: 500, advanceCursor: false }).events.filter(event => event.type === "TASK_STATE_CHANGED" && event.payload["to"] === "ACTION_READY")).toHaveLength(1);
   });
@@ -28,7 +28,7 @@ describe("fresh startup inputs", () => {
     const adapter = new ControlledAdapter({ onStart: () => { service.transitionTask("T", "BLOCKED"); service.transitionTask("T", "READY"); } });
     const adapters = new AdapterRegistry(); adapters.register(adapter);
     const daemon = new SupervisorDaemon({ repoRoot: repo, adapters, scheduler: { enabled: false } }); scope.defer(() => daemon.stop()); await daemon.start();
-    const run = await DaemonClient.forRepo(repo).call<AgentRunRecord>("run.spawn", { taskId: "T" });
+    const run = await DaemonClient.forRepo(repo).call("run.spawn", { taskId: "T" });
     expect(run.status).toBe("RUNNING"); expect(service.getTask("T").status).toBe("EXECUTING");
   });
 

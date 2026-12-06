@@ -8,7 +8,7 @@ IssueQ 借鉴现代 CPU 的 **Out-of-Order Execution（乱序执行）**、**RCU
 
 ---
 
-## 当前状态（0.4 基线 / Milestone 3–5 已完成，未发布）
+## 当前状态（0.5 本地 Tag / Core Review 加固中）
 
 项目已完成 **Milestone 0（最小执行闭环，Tag `0.1`）**、**Milestone 1（乱序任务调度器，Tag `0.2`）** 与 **Milestone 2（两阶段推测准备与 RCU Snapshot，Tag `0.3`）**，详见 `RELEASE_NOTE.md`：
 
@@ -247,9 +247,10 @@ pnpm release --prepare 0.4  # 新版本：运行全部门禁，并按待创建�
 
 - [RELEASE_NOTE.md](./RELEASE_NOTE.md) — 各里程碑发布摘要与阶段性 Checkpoint 记录
 - [DESIGN.md](./DESIGN.md) — 整体分层架构、三套状态机、SQLite 表结构、乱序调度与推测执行设计
-- [TODO.md](./TODO.md) — 分阶段实施路线（Milestone 0 ~ 3 与生态封装）
+- [TODO.md](./TODO.md) — 尚未完成的核心加固与按需生态封装
 - [AGENTS.md](./AGENTS.md) — 面向 Coding Agent 的仓库开发约束与工程约定
 - [docs/TESTING.md](./docs/TESTING.md) — 测试分层、TDD 循环、测试类型检查、覆盖率与 CI
 - [docs/CONFIGURATION.md](./docs/CONFIGURATION.md) — 配置校验、热更新与重启范围
 - [docs/MAINTENANCE.md](./docs/MAINTENANCE.md) — 诊断、磁盘配额与 GC 保留策略
+- [docs/RPC.md](./docs/RPC.md) — 强类型 RPC、共享 Daemon 发现与启动边界
 - [docs/面向Coding_Agent的异步乱序多Agent执行引擎.md](./docs/面向Coding_Agent的异步乱序多Agent执行引擎.md) — 原始概念与理论构想

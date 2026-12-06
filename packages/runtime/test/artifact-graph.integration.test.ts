@@ -62,7 +62,7 @@ describe("actual Artifact subgraph recomputation and Action consumption", () => 
     expect(service.artifactGraph.getHeads("T").aggregate!.version).toBe(2);
     expect(service.artifactGraph.getHeads("T").right!.version).toBe(2);
     await change("deferred.txt", "D2");
-    const run = await client.call<AgentRunRecord>("run.spawn", { taskId: "T" });
+    const run = await client.call("run.spawn", { taskId: "T" });
     const request = controlled.requests.find(item => item.runId === run.id)!;
     const input = JSON.parse(fs.readFileSync(request.env!["ISSUEQ_ACTION_INPUT_PATH"]!, "utf8")) as ActionInputManifest;
     expect(input.artifacts.map(artifact => [artifact.logicalKey, fs.readFileSync(artifact.contentPath, "utf8")])).toEqual([["aggregate", "aggregate"], ["left", "L2"], ["right", "R2"]]);
@@ -82,7 +82,7 @@ describe("actual Artifact subgraph recomputation and Action consumption", () => 
 
   it("rejects a late patch after repository inputs move, preserving old versions and releasing its pin", async () => {
     const { repo, service, client, controlled, prepare, change } = await fixture(); await prepare(); await change("left.txt", "L2");
-    const run = await client.call<AgentRunRecord>("task.prepare", { taskId: "T" });
+    const run = await client.call("task.prepare", { taskId: "T" });
     fs.writeFileSync(path.join(repo, "right.txt"), "R2"); await runGit(repo, ["add", "right.txt"]); await runGit(repo, ["commit", "-m", "move input during patch"]);
     await controlled.complete("T", "prep");
     await waitFor(() => service.getRun(run.id), worker => worker.status === "FAILED");

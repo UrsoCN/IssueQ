@@ -2,6 +2,14 @@
 
 本文档归档已完成的里程碑；未完成工作仅保留在 `TODO.md`。版本与 Tag 规则见 `README.md` 与 `AGENTS.md`。
 
+## 未发布 — Review H5 共用 RPC 与启动发现（2026-12-06）
+
+- **端到端契约**：统一 `RPC_METHODS` 输入 / 输出 / readonly，强类型 handler 全覆盖，Client 推导类型且双端校验；旧 `<TResult>` 调用迁移，实验 wire 使用显式 `callRaw`。补齐只读 Runs / Prep / Integration prerequisites 查询，维护期间可用，不推进事件；tick 返回完成后的状态。
+- **共享发现与有界启动**：Runtime 接管 Git root / PID Socket 发现及调用方提供的 launcher，真实路径合并 symlink 别名，失败可重试；整体期限覆盖探测 / 挂起 launcher / readiness，超时发出协作 abort，不杀已启动 daemon。不兼容 peer 阻止重复启动，长 Socket 旧元数据仍可发现。契约与所有权见 `docs/RPC.md`。
+- **验收**：新增 24 个回归，66 文件 / 352 用例、build / typecheck / lint / 覆盖率及 release 门禁（OpenCode / DeepSeek Harness 真实 Coding → QA）通过。H5 从 TODO 移除，H6 待完成；未创建 Tag 或执行远程操作。
+
+---
+
 ## 未发布 — Review H4 热路径与启动新鲜性（2026-12-06）
 
 - **减少重复工作**：Snapshot 创建只验证输入一次，引用记账走标量路径，公共完整返回仍验证持久化清单；新建 Prep 输入复用本次 Git 文件扫描，缓存 / 手动输入继续核验。有效性检查共享单次图数据、批量读取结果 Run，保留旧 inputKey；没有执行结果时跳过图加载。

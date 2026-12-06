@@ -20,7 +20,7 @@ async function fixture(limits: Record<string, unknown> = {}) {
   scope.defer(() => supervisor.stop());
   await supervisor.start();
   const client = DaemonClient.forRepo(repo);
-  const spawn = (taskId: string, extra = {}) => client.call<AgentRunRecord>("run.spawn", { taskId, ...extra });
+  const spawn = (taskId: string, extra = {}) => client.call("run.spawn", { taskId, ...extra });
   return { service, controlled, client, spawn, adapters };
 }
 
@@ -94,7 +94,7 @@ describe("Shared worker admission", () => {
     finally { spy.mockRestore(); }
     expect(controlled.requests).toHaveLength(0);
     expect(service.listActiveRuns()).toHaveLength(0);
-    const status = await client.call<WorkflowStatusOutput>("workflow.status");
+    const status = await client.call("workflow.status");
     expect(status.scoreboard.roles.coding.active).toBe(0);
     expect(status.scoreboard.worktrees.active).toBe(0);
     expect(service.getTask("A").status).toBe("READY");
@@ -108,7 +108,7 @@ describe("Shared worker admission", () => {
     adapters.register({ name: "coding-only", capabilities: ["coding"], start: (request) => controlled.start(request) });
     await expect(client.call("qa.submit", { taskId: "A", adapter: "coding-only" })).rejects.toMatchObject({ code: "ADAPTER_ERROR" });
     expect(service.listActiveRuns()).toHaveLength(0);
-    expect((await client.call<WorkflowStatusOutput>("workflow.status")).scoreboard.worktrees.active).toBe(0);
+    expect((await client.call("workflow.status")).scoreboard.worktrees.active).toBe(0);
   });
 
   it("retries a timed-out client while Adapter startup is pending without a duplicate process", async () => {
@@ -120,7 +120,7 @@ describe("Shared worker admission", () => {
     adapters.register({ name: "slow", capabilities: ["coding"], start: async (request) => { await gate; return controlled.start(request); } });
     const input = { taskId: "A", adapter: "slow", idempotencyKey: "timeout-retry" };
     await expect(client.call("run.spawn", input, 50)).rejects.toMatchObject({ code: "DAEMON_UNAVAILABLE" });
-    const retry = client.call<AgentRunRecord>("run.spawn", input);
+    const retry = client.call("run.spawn", input);
     release();
     const run = await retry;
     expect(service.listActiveRuns().map((active) => active.id)).toEqual([run.id]);

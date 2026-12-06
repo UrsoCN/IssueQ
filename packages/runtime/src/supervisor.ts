@@ -6,7 +6,6 @@ import {
   IssueQService,
   ResourceScoreboard,
   isTerminalAgentRunStatus,
-  isTerminalQARunStatus,
   snapshotResourceHash,
 } from "@issueq/core";
 import {
@@ -22,48 +21,25 @@ import {
   runGit,
 } from "@issueq/git";
 import {
-  ArtifactListInputSchema,
-  GcInputSchema,
-  ArtifactRegisterInputSchema,
-  CompletionListInputSchema,
-  IntegrationRequestInputSchema,
-  IntegrationGetInputSchema,
-  IntegrationListInputSchema,
-  IntegrationApproveInputSchema,
-  EventReadInputSchema,
   IssueQError,
+  RPC_METHODS,
+  isRpcMethod,
+  parseRpcInput,
+  parseRpcOutput,
+  type RpcHandlers,
+  type RpcMethod,
+  type RpcOutput,
   JsonRpcRequestSchema,
   PreparationReportSchema,
   ReprepareInputManifestSchema,
-  WorkflowMetricsInputSchema,
   QAReportSchema,
-  QaGetInputSchema,
-  QaListInputSchema,
   QaSubmitInputSchema,
-  RunCancelInputSchema,
   RunSpawnInputSchema,
-  RunStatusInputSchema,
-  SnapshotCreateInputSchema,
-  SnapshotGetInputSchema,
-  SnapshotListInputSchema,
-  TaskCreateInputSchema,
-  TaskDepAddInputSchema,
-  TaskDepCheckInputSchema,
-  TaskDepListInputSchema,
-  TaskDepRemoveInputSchema,
-  TaskGetInputSchema,
-  TaskListInputSchema,
   TaskPrepareInputSchema,
-  TaskUpdateInputSchema,
-  TaskAutomationInputSchema,
-  TaskRedoInputSchema,
   RepairInputManifestSchema,
-  TaskValidateInputSchema,
   toIssueQError,
   type AgentRole,
   type AgentRunRecord,
-  type AgentRunStatus,
-  type DaemonStatusOutput,
   type IssueQueueItem,
   type JsonRpcResponse,
   type PreparedManifest,
@@ -71,11 +47,9 @@ import {
   type QAReport,
   type QAVerdict,
   type RunFinalization,
-  type SchedulerTickOutput,
   type SnapshotRecord,
   type TaskRecord,
   type TaskStatus,
-  type WorkflowStatusOutput,
 } from "@issueq/protocol";
 import { prepareReprepareInput, assertReprepareInputCurrent } from "./reprepare-input.js";
 import {
@@ -101,15 +75,6 @@ import { prepareActionInput, verifyActionArtifacts } from "./action-input.js";
 import { collectGarbage, getStorageStatus, refreshWorktreeAccounting } from "./maintenance.js";
 import { IntegrationCoordinator } from "./integration.js";
 import type { IntegrationRecord } from "@issueq/protocol";
-
-// Queries never participate in mutation drains. event.read is deliberately excluded:
-// its optional named cursor advances durable state (event.wait will remain read-only).
-const READONLY_RPC_METHODS = new Set([
-  "daemon.status", "workflow.status", "workflow.metrics", "config.show", "config.validate",
-  "run.status", "task.get", "task.list", "task.dep.list", "task.dep.check", "completion.list",
-  "qa.get", "qa.list", "snapshot.get", "snapshot.list", "artifact.list", "scheduler.status",
-  "integration.get", "integration.list",
-]);
 
 export interface SupervisorSchedulerOptions {
   enabled?: boolean;
@@ -759,7 +724,8 @@ export class SupervisorDaemon {
   }
 
   private dispatch(method: string, params: unknown): Promise<unknown> {
-    const readonly = READONLY_RPC_METHODS.has(method);
+    if (!isRpcMethod(method)) return Promise.reject(new IssueQError("INVALID_INPUT", `Unknown RPC method: ${method}`));
+    const readonly = RPC_METHODS[method].readonly;
     if (!readonly && this.maintenanceRunning) return Promise.reject(new IssueQError("RESOURCE_LIMIT", "Maintenance or delivery is applying; retry after mutation barrier"));
     const promise = this.dispatchMethod(method, params);
     if (!readonly) {
@@ -796,225 +762,94 @@ export class SupervisorDaemon {
     }
   }
 
-  private async dispatchMethod(method: string, params: unknown): Promise<unknown> {
-    switch (method) {
-      case "workflow.metrics": return this.service.metrics.query(WorkflowMetricsInputSchema.parse(params ?? {}));
-      case "gc": {
-        const { apply } = GcInputSchema.parse(params ?? {});
-        if (!apply) return collectGarbage(this.service);
-        return this.exclusiveMutation(() => collectGarbage(this.service, true));
+  private readonly rpcHandlers: RpcHandlers = {
+    "workflow.metrics": input => this.service.metrics.query(input),
+    "gc": ({ apply }) => apply ? this.exclusiveMutation(() => collectGarbage(this.service, true)) : collectGarbage(this.service),
+    "config.validate": () => { this.service.readConfig(); return { valid: true }; },
+    "config.show": () => this.service.getConfigStatus(),
+    "daemon.status": () => ({ running: true, pid: process.pid, socketPath: this.socketPath, startedAt: this.startedAt, activeRuns: this.activeRuns.size }),
+    "daemon.stop": () => {
+      setTimeout(() => { void this.stop().then(() => process.exit(0)); }, 20);
+      return { stopping: true };
+    },
+    "task.create": input => { const task = this.service.createTask(input); this.schedulerLoop.notify(); return task; },
+    "task.get": ({ taskId }) => this.service.getTask(taskId),
+    "task.list": input => this.service.listTasks(input),
+    "task.update": input => { const task = this.service.updateTask(input); this.schedulerLoop.notify(); return task; },
+    "task.automation": input => { const task = this.service.controlTaskAutomation(input); this.schedulerLoop.notify(); return task; },
+    "task.redo": async input => { const task = this.service.redoTask(input); await this.syncTaskCommitRef(task.id); this.schedulerLoop.notify(); return task; },
+    "task.dep.add": input => { const dependency = this.service.addTaskDependency(input); this.schedulerLoop.notify(); return dependency; },
+    "task.dep.remove": input => { const removed = this.service.removeTaskDependency(input); this.schedulerLoop.notify(); return removed; },
+    "task.dep.list": input => this.service.listTaskDependencies(input),
+    "task.dep.check": input => this.service.checkTaskDependencies(input.taskId, input.depStage, { requireQaForDependencies: this.requireQaForDependencies }),
+    "task.prepare": input => this.prepareTask(input),
+    "task.preparation.get": ({ taskId }) => this.service.getTaskPreparation(taskId),
+    "task.validate": async input => { const result = await this.validateTaskInput(input.taskId, input.targetSnapshotId); this.schedulerLoop.notify(); return result; },
+    "scheduler.start": () => this.schedulerLoop.start(),
+    "scheduler.pause": () => this.schedulerLoop.pause(),
+    "scheduler.status": () => this.schedulerLoop.getState(),
+    "scheduler.tick": async () => {
+      const dispatched = await this.schedulerLoop.tick({ force: true });
+      return { state: this.schedulerLoop.getState(), dispatched };
+    },
+    "completion.list": input => this.service.listCompletionBuffer(input),
+    "snapshot.create": async input => {
+      let files = input.files;
+      if (!Object.keys(files).length && await isGitRepo(this.service.paths.repoRoot)) {
+        try { files = await captureGitFileHashes(this.service.paths.repoRoot, input.gitCommit); }
+        catch (error) { this.service.recordDiagnostic({ stage: "snapshot_capture" }, error); }
       }
-      case "config.validate":
-        this.service.readConfig();
-        return { valid: true };
-      case "config.show":
-        return this.service.getConfigStatus();
-      case "daemon.status": {
-        const status: DaemonStatusOutput = {
-          running: true,
-          pid: process.pid,
-          socketPath: this.socketPath,
-          startedAt: this.startedAt,
-          activeRuns: this.activeRuns.size,
-        };
-        return status;
+      return this.service.createSnapshot({ ...input, files });
+    },
+    "snapshot.get": ({ snapshotId }) => this.service.getSnapshot(snapshotId),
+    "snapshot.list": ({ limit }) => this.service.listSnapshots(limit),
+    "artifact.register": input => this.service.registerArtifact(input),
+    "artifact.list": input => this.service.listArtifacts(input),
+    "workflow.status": async () => {
+      refreshWorktreeAccounting(this.service, this.scoreboard);
+      return {
+        integrations: this.service.integrations.list(), automation: this.service.getTaskAutomationStatus(),
+        diagnostics: this.service.listDiagnostics(),
+        dependencyBlockers: this.service.getDependencyBlockers({ requireQaForDependencies: this.requireQaForDependencies }),
+        storage: await getStorageStatus(this.service),
+        daemon: { running: true, pid: process.pid, socketPath: this.socketPath, startedAt: this.startedAt, activeRuns: this.activeRuns.size },
+        scheduler: this.schedulerLoop.getState(), scoreboard: this.scoreboard.getSnapshot(),
+        queue: this.schedulerLoop.getQueueSnapshot(), activeRuns: this.service.listActiveRuns(),
+        completionBuffer: this.service.listCompletionBuffer({ limit: 50 }), taskCounts: this.service.getTaskStatusCounts(),
+      };
+    },
+    "run.spawn": input => this.spawnRun(input),
+    "run.status": ({ runId }) => this.service.getRun(runId),
+    "run.list": input => this.service.listRuns(input),
+    "run.cancel": ({ runId }) => this.cancelRun(runId),
+    "qa.submit": input => this.submitQa(input),
+    "qa.get": ({ qaRunId }) => this.service.getQARun(qaRunId),
+    "qa.list": input => this.service.listQARuns(input),
+    "integration.request": async input => {
+      const rootCommit = await getHeadCommit(this.service.paths.repoRoot);
+      if (!rootCommit) throw new IssueQError("GIT_ERROR", "Integration requires a committed Git HEAD");
+      const record = this.service.integrations.request(input, { rootCommit });
+      void this.integrationCoordinator.drain(); return record;
+    },
+    "integration.get": ({ integrationId }) => this.service.integrations.get(integrationId),
+    "integration.list": input => this.service.integrations.list(input),
+    "integration.prerequisites": ({ integrationId }) => this.service.integrations.getPrerequisites(integrationId),
+    "integration.approve": async input => {
+      const record = this.service.integrations.get(input.integrationId);
+      if (record.candidate && !record.delivery?.appliedAt) {
+        try { await this.integrationCoordinator.assertTarget(record); }
+        catch (error) { this.service.integrations.fail(record.id, "approval_binding_changed", { message: toIssueQError(error).message }, true); throw error; }
       }
-      case "daemon.stop": {
-        setTimeout(() => {
-          void this.stop().then(() => process.exit(0));
-        }, 20);
-        return { stopping: true };
-      }
-      case "task.create": {
-        const created = this.service.createTask(TaskCreateInputSchema.parse(params));
-        this.schedulerLoop.notify();
-        return created;
-      }
-      case "task.get": {
-        const { taskId } = TaskGetInputSchema.parse(params);
-        return this.service.getTask(taskId);
-      }
-      case "task.list":
-        return this.service.listTasks(TaskListInputSchema.parse(params ?? {}));
-      case "task.update": {
-        const updated = this.service.updateTask(TaskUpdateInputSchema.parse(params));
-        this.schedulerLoop.notify();
-        return updated;
-      }
-      case "task.automation": {
-        const updated = this.service.controlTaskAutomation(TaskAutomationInputSchema.parse(params));
-        this.schedulerLoop.notify();
-        return updated;
-      }
-      case "task.redo": {
-        const updated = this.service.redoTask(TaskRedoInputSchema.parse(params));
-        await this.syncTaskCommitRef(updated.id);
-        this.schedulerLoop.notify();
-        return updated;
-      }
-      case "task.dep.add": {
-        const dep = this.service.addTaskDependency(
-          TaskDepAddInputSchema.parse(params),
-        );
-        this.schedulerLoop.notify();
-        return dep;
-      }
-      case "task.dep.remove": {
-        const removed = this.service.removeTaskDependency(
-          TaskDepRemoveInputSchema.parse(params),
-        );
-        this.schedulerLoop.notify();
-        return removed;
-      }
-      case "task.dep.list":
-        return this.service.listTaskDependencies(
-          TaskDepListInputSchema.parse(params ?? {}),
-        );
-      case "task.dep.check": {
-        const parsed = TaskDepCheckInputSchema.parse(params);
-        return this.service.checkTaskDependencies(
-          parsed.taskId,
-          parsed.depStage,
-          { requireQaForDependencies: this.requireQaForDependencies },
-        );
-      }
-      case "task.prepare":
-        return this.prepareTask(TaskPrepareInputSchema.parse(params));
-      case "task.validate": {
-        const parsed = TaskValidateInputSchema.parse(params);
-        const result = await this.validateTaskInput(
-          parsed.taskId,
-          parsed.targetSnapshotId,
-        );
-        this.schedulerLoop.notify();
-        return result;
-      }
-      case "scheduler.start":
-        return this.schedulerLoop.start();
-      case "scheduler.pause":
-        return this.schedulerLoop.pause();
-      case "scheduler.status":
-        return this.schedulerLoop.getState();
-      case "scheduler.tick": {
-        const dispatched = await this.schedulerLoop.tick({ force: true });
-        const result: SchedulerTickOutput = {
-          state: this.schedulerLoop.getState(),
-          dispatched,
-        };
-        return result;
-      }
-      case "completion.list":
-        return this.service.listCompletionBuffer(
-          CompletionListInputSchema.parse(params ?? {}),
-        );
-      case "snapshot.create": {
-        const parsed = SnapshotCreateInputSchema.parse(params);
-        let files = parsed.files;
-        if (
-          Object.keys(files).length === 0 &&
-          (await isGitRepo(this.service.paths.repoRoot))
-        ) {
-          try {
-            files = await captureGitFileHashes(
-              this.service.paths.repoRoot,
-              parsed.gitCommit,
-            );
-          } catch (error) {
-            this.service.recordDiagnostic({ stage: "snapshot_capture" }, error);
-          }
-        }
-        return this.service.createSnapshot({
-          ...parsed,
-          files,
-        });
-      }
-      case "snapshot.get": {
-        const { snapshotId } = SnapshotGetInputSchema.parse(params);
-        return this.service.getSnapshot(snapshotId);
-      }
-      case "snapshot.list": {
-        const { limit } = SnapshotListInputSchema.parse(params ?? {});
-        return this.service.listSnapshots(limit);
-      }
-      case "artifact.register":
-        return this.service.registerArtifact(
-          ArtifactRegisterInputSchema.parse(params),
-        );
-      case "artifact.list":
-        return this.service.listArtifacts(
-          ArtifactListInputSchema.parse(params ?? {}),
-        );
-      case "workflow.status": {
-        refreshWorktreeAccounting(this.service, this.scoreboard);
-        const daemon: DaemonStatusOutput = {
-          running: true,
-          pid: process.pid,
-          socketPath: this.socketPath,
-          startedAt: this.startedAt,
-          activeRuns: this.activeRuns.size,
-        };
-        const status: WorkflowStatusOutput = {
-          integrations: this.service.integrations.list(),
-          automation: this.service.getTaskAutomationStatus(),
-          diagnostics: this.service.listDiagnostics(),
-          dependencyBlockers: this.service.getDependencyBlockers({ requireQaForDependencies: this.requireQaForDependencies }),
-          storage: await getStorageStatus(this.service),
-          daemon,
-          scheduler: this.schedulerLoop.getState(),
-          scoreboard: this.scoreboard.getSnapshot(),
-          queue: this.schedulerLoop.getQueueSnapshot(),
-          activeRuns: this.service.listActiveRuns(),
-          completionBuffer: this.service.listCompletionBuffer({ limit: 50 }),
-          taskCounts: this.service.getTaskStatusCounts(),
-        };
-        return status;
-      }
-      case "run.spawn":
-        return this.spawnRun(RunSpawnInputSchema.parse(params));
-      case "run.status": {
-        const { runId } = RunStatusInputSchema.parse(params);
-        return this.service.getRun(runId);
-      }
-      case "run.cancel": {
-        const { runId } = RunCancelInputSchema.parse(params);
-        return this.cancelRun(runId);
-      }
-      case "qa.submit":
-        return this.submitQa(QaSubmitInputSchema.parse(params));
-      case "qa.get": {
-        const { qaRunId } = QaGetInputSchema.parse(params);
-        return this.service.getQARun(qaRunId);
-      }
-      case "qa.list":
-        return this.service.listQARuns(QaListInputSchema.parse(params ?? {}));
-      case "integration.request": {
-        const input = IntegrationRequestInputSchema.parse(params);
-        const rootCommit = await getHeadCommit(this.service.paths.repoRoot);
-        if (!rootCommit) throw new IssueQError("GIT_ERROR", "Integration requires a committed Git HEAD");
-        const record = this.service.integrations.request(input, { rootCommit });
-        void this.integrationCoordinator.drain();
-        return record;
-      }
-      case "integration.get":
-        return this.service.integrations.get(IntegrationGetInputSchema.parse(params).integrationId);
-      case "integration.list":
-        return this.service.integrations.list(IntegrationListInputSchema.parse(params ?? {}));
-      case "integration.approve": {
-        const input = IntegrationApproveInputSchema.parse(params);
-        const record = this.service.integrations.get(input.integrationId);
-        if (record.candidate && !record.delivery?.appliedAt) {
-          try { await this.integrationCoordinator.assertTarget(record); }
-          catch (error) { this.service.integrations.fail(record.id, "approval_binding_changed", { message: toIssueQError(error).message }, true); throw error; }
-        }
-        const approved = this.service.integrations.approve(input);
-        void this.integrationCoordinator.drain();
-        return approved;
-      }
-      case "event.read":
-        return this.service.readEvents(EventReadInputSchema.parse(params ?? {}));
-      default:
-        throw new IssueQError("INVALID_INPUT", `Unknown RPC method: ${method}`);
-    }
+      const approved = this.service.integrations.approve(input);
+      void this.integrationCoordinator.drain(); return approved;
+    },
+    "event.read": input => this.service.readEvents(input),
+  };
+
+  private async dispatchMethod<M extends RpcMethod>(method: M, params: unknown): Promise<RpcOutput<M>> {
+    const input = parseRpcInput(method, params);
+    const result = await this.rpcHandlers[method](input);
+    return parseRpcOutput(method, result);
   }
 
   private buildScheduledInstructions(task: TaskRecord): string {

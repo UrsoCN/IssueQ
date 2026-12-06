@@ -58,7 +58,7 @@ describe("receipt-backed integration SIGKILL recovery", () => {
     scope.defer(async () => { if (child.pid) await terminateProcessTree(child.pid, { preferProcessGroup: false, graceMs: 100 }); });
     await waitFor(() => fs.existsSync(ready), Boolean, 5000, `daemon readiness: ${stderr}`);
     const client = DaemonClient.forRepo(repo);
-    const requested = await client.call<IntegrationRecord>("integration.request", { taskId: "A", ciCommand: [process.execPath, "-e", "process.exit(0)"] });
+    const requested = await client.call("integration.request", { taskId: "A", ciCommand: [process.execPath, "-e", "process.exit(0)"] });
     if (point !== "ci-exit") {
       const checked = await waitFor(() => service.integrations.get(requested.id), record => record.status === "WAITING_APPROVAL", 5000);
       await client.call("integration.approve", { integrationId: checked.id, candidateCommit: checked.candidate!.commit, validationId: checked.validation!.id, approver: "reviewer" }, 1000).catch(() => {});

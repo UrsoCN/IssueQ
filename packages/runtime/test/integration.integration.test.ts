@@ -18,20 +18,20 @@ async function fixture() {
   async function code(taskId: string, instructions: string, dependencies: string[] = []) {
     service.createTask({ id: taskId, title: taskId });
     for (const dependency of dependencies) service.addTaskDependency({ taskId, dependsOnTaskId: dependency, depStage: "action" });
-    const run = await client.call<AgentRunRecord>("run.spawn", { taskId, adapter: "shell", instructions });
+    const run = await client.call("run.spawn", { taskId, adapter: "shell", instructions });
     await waitFor(() => service.getRun(run.id), record => record.status === "COMPLETED", 5000);
-    const qa = await client.call<QaSubmitOutput>("qa.submit", { taskId, adapter: "mock" });
+    const qa = await client.call("qa.submit", { taskId, adapter: "mock" });
     await waitFor(() => service.getQARun(qa.qaRun.id), record => record.status === "PASSED", 5000);
     return service.getTask(taskId);
   }
   async function request(taskId: string, command = ciCommand, target = targetRef) {
-    return client.call<IntegrationRecord>("integration.request", { taskId, targetRef: target, ciCommand: command });
+    return client.call("integration.request", { taskId, targetRef: target, ciCommand: command });
   }
   async function ready(integrationId: string) {
     return waitFor(() => service.integrations.get(integrationId), record => ["WAITING_APPROVAL", "FAILED", "STALE"].includes(record.status), 5000, "candidate CI");
   }
   async function approve(record: IntegrationRecord) {
-    return client.call<IntegrationRecord>("integration.approve", { integrationId: record.id, candidateCommit: record.candidate!.commit, validationId: record.validation!.id, approver: "reviewer" });
+    return client.call("integration.approve", { integrationId: record.id, candidateCommit: record.candidate!.commit, validationId: record.validation!.id, approver: "reviewer" });
   }
   return { repo, service, daemon, client, code, request, ready, approve };
 }

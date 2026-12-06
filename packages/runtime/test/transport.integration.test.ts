@@ -56,12 +56,21 @@ describe("RPC transport reliability", () => {
       socket.write(response.subarray(0, split));
       setTimeout(() => socket.end(response.subarray(split)), 20);
     }));
-    expect(await client.call("daemon.status")).toBe(value);
+    expect(await client.callRaw("daemon.status")).toBe(value);
   });
 
   it("rejects a response with a mismatched request ID", async () => {
     const client = await fakeServer(socket => socket.once("data", () => socket.end(JSON.stringify({ jsonrpc: "2.0", id: "wrong", result: true }) + "\n")));
     await expect(client.call("daemon.status")).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+  });
+
+  it("validates typed method results while keeping raw transport explicit", async () => {
+    const client = await fakeServer(socket => socket.once("data", chunk => {
+      const { id } = JSON.parse(chunk.toString());
+      socket.end(JSON.stringify({ jsonrpc: "2.0", id, result: { running: true } }) + "\n");
+    }));
+    await expect(client.call("daemon.status")).rejects.toMatchObject({ code: "INTERNAL_ERROR" });
+    expect(await client.callRaw("daemon.status")).toEqual({ running: true });
   });
 
   it("decodes split request UTF-8 and accepts several frames on a connection", async () => {

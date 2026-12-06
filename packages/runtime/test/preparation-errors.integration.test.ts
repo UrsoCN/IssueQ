@@ -21,7 +21,7 @@ async function fixture(report?: (request: AgentRequest) => void, git = true) {
   scope.defer(() => supervisor.stop());
   await supervisor.start();
   const client = DaemonClient.forRepo(repo);
-  const prepare = (input = {}) => client.call<AgentRunRecord>("task.prepare", { taskId: "A", ...input });
+  const prepare = (input = {}) => client.call("task.prepare", { taskId: "A", ...input });
   return { repo, service, controlled, client, prepare };
 }
 

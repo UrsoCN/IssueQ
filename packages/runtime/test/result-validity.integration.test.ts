@@ -31,7 +31,7 @@ async function fixture() {
   service.addTaskDependency({ taskId: "B", dependsOnTaskId: "A" });
   service.addTaskDependency({ taskId: "C", dependsOnTaskId: "B" });
   const client = DaemonClient.forRepo(repo);
-  const spawn = (taskId: string, role = "coding") => client.call<AgentRunRecord>("run.spawn", { taskId, role });
+  const spawn = (taskId: string, role: "coding" | "repair" = "coding") => client.call("run.spawn", { taskId, role });
   const finish = async (taskId: string, role: "coding" | "repair" = "coding") => {
     await worker.complete(taskId, role);
     return waitFor(() => service.getTask(taskId), task => task.status === "QA_PENDING");
@@ -44,7 +44,7 @@ describe("dependent execution result validity", () => {
   it("invalidates completed and executing descendants and never publishes a late obsolete result", async () => {
     const { service, client, worker, spawn, finish } = await fixture();
     const b = await spawn("B"); await finish("B");
-    const qa = await client.call<{ qaRun: { id: string } }>("qa.submit", { taskId: "B" });
+    const qa = await client.call("qa.submit", { taskId: "B" });
     await worker.complete("B", "qa");
     await waitFor(() => service.getTask("B"), task => task.status === "QA_PASSED");
     const c = await spawn("C");
@@ -72,7 +72,7 @@ describe("dependent execution result validity", () => {
     const original = await spawn("B"); await finish("B");
     await client.call("task.dep.remove", { taskId: "B", dependsOnTaskId: "A", depStage: "action" });
     expect(service.getTask("B")).toMatchObject({ status: "BLOCKED", result: { valid: false, reason: "dependency_edges_changed" } });
-    const redo = await client.call<TaskRecord>("task.redo", { taskId: "B" });
+    const redo = await client.call("task.redo", { taskId: "B" });
     expect(redo).toMatchObject({ status: "READY", headCommit: null, currentQaRunId: null, result: { valid: true, runId: null } });
     expect(service.getTaskPreparation("B")).toBeNull();
     const fresh = await spawn("B"); await finish("B");

@@ -39,7 +39,7 @@ async function fixture(adapter: AgentAdapter = new ControlledAdapter({ prepManif
   const head = (await getHeadCommit(repo))!;
   const snapshot = service.createSnapshot({ gitCommit: head, files: await captureGitFileHashes(repo, head) });
   for (const id of ["A", "B"]) service.createTask({ id, title: id });
-  const prepare = (taskId: string) => client.call<AgentRunRecord>("task.prepare", { taskId, adapter: adapter.name, snapshotId: snapshot.id });
+  const prepare = (taskId: string) => client.call("task.prepare", { taskId, adapter: adapter.name, snapshotId: snapshot.id });
   return { service, client, supervisor, snapshot, prepare };
 }
 
@@ -73,7 +73,7 @@ describe("Run-owned pins and one-time finalization", () => {
       await waitFor(() => service.getRun(a.id), (run) => run.status === "TIMEOUT");
     }
     adapter.finish(a.id);
-    await waitFor(() => client.call<WorkflowStatusOutput>("workflow.status"), (status) => status.scoreboard.roles.prep.active === 1);
+    await waitFor(() => client.call("workflow.status"), (status) => status.scoreboard.roles.prep.active === 1);
     expect(service.getSnapshot(snapshot.id)).toMatchObject({ refCount: 1, gcEligible: false });
     expect(service.getRun(a.id).status).toBe(mode === "cancel" ? "CANCELLED" : "TIMEOUT");
     expect(service.getRun(b.id).status).toBe("RUNNING");
